@@ -1312,21 +1312,26 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			return
 		case specEnv:
 			// The process receives the value intact. A *PATH value is a
-			// path list (NAME=value); a value that is a URL is read whole,
-			// so & ( ) ' inside a file URL do not split it. Any other
-			// value is scanned word by word below (it may hold options).
+			// path list (NAME=value). A value spelled as a URL is read
+			// whole too, so & ( ) ' inside a file URL do not split it.
+			// Its words still count below: an unquoted $ARGS expansion
+			// splits it (file:///src --output /p), and so may options.
 			if isPathListName(key) {
 				consider(key + "=" + value)
 				return
 			}
-			if kind, _ := classifyURL(value); kind != notURL {
+			if looksLikeURL(value) {
 				consider(value)
-				return
 			}
 		case specEnvList:
 			// One word, spaces included: consider still takes the value
-			// after each = and every :-separated part (PATH=/a:/b).
+			// after each = and every :-separated part (PATH=/a:/b). A
+			// value spelled as a URL is read by its words too, as for an
+			// env map (file:///src --output /p expanded unquoted).
 			consider(value)
+			if name, v, ok := strings.Cut(value, "="); ok && !isPathListName(name) && looksLikeURL(v) {
+				forEachWord(v, 0, consider)
+			}
 			return
 		case specCommand:
 			forEachWord(value, 0, consider)
@@ -1446,6 +1451,13 @@ func classifyURL(s string) (urlKind, string) {
 // hasFileScheme reports whether s starts with the file: scheme.
 func hasFileScheme(s string) bool {
 	return len(s) >= 5 && strings.EqualFold(s[:5], "file:")
+}
+
+// looksLikeURL reports whether s is spelled as a URL, as a WHATWG parser
+// would see it (classifyURL decides what it reaches).
+func looksLikeURL(s string) bool {
+	cleaned := whatwgClean(s)
+	return hasFileScheme(cleaned) || urlScheme.MatchString(cleaned)
 }
 
 // whatwgClean is s as a WHATWG URL parser first sees it: leading and

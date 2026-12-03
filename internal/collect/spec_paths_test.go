@@ -160,9 +160,11 @@ func TestSpecPathReferencesFileURLsAndPathListsProtect(t *testing.T) {
 // part of its path, and an option string is still read word by word.
 func TestSpecPathReferencesEnvMapValues(t *testing.T) {
 	for spec, want := range map[string]string{
-		"env:\n  SOURCE: 'file:///work/workspace-bin/model&current/input'\nstages:\n  - cmd: nightly\n":  "/work/workspace-bin/model&current/input",
-		"env:\n  SOURCE: \"file:///work/workspace-bin/it's (1)/input\"\nstages:\n  - cmd: nightly\n":     "/work/workspace-bin/it's (1)/input",
-		"env:\n  RSYNC_ARGS: '--log-file=/work/backup.log --exclude=*.tmp'\nstages:\n  - cmd: nightly\n": "/work/backup.log",
+		"env:\n  SOURCE: 'file:///work/workspace-bin/model&current/input'\nstages:\n  - cmd: nightly\n":             "/work/workspace-bin/model&current/input",
+		"env:\n  SOURCE: \"file:///work/workspace-bin/it's (1)/input\"\nstages:\n  - cmd: nightly\n":                "/work/workspace-bin/it's (1)/input",
+		"env:\n  RSYNC_ARGS: '--log-file=/work/backup.log --exclude=*.tmp'\nstages:\n  - cmd: nightly\n":            "/work/backup.log",
+		"env:\n  CURL_ARGS: 'file:///tmp/source --output /work/out/result'\nstages:\n  - cmd: curl -q $CURL_ARGS\n": "/work/out/result",
+		"env:\n  - CURL_ARGS=file:///tmp/source --output /work/out/result\nstages:\n  - cmd: curl -q $CURL_ARGS\n":  "/work/out/result",
 	} {
 		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
 		if err != nil || len(unresolved) != 0 {
