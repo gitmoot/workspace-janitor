@@ -99,7 +99,8 @@ func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 		"quoted-target/", "quoted-target\"/", "future/", "tick/", "tock`ed/rules.md", "tock/", "url-only/rules.md",
 		"file-url/rules.md", "literal /", "shadow/rules.md", "second/rules.md", "url-query/rules.md", "notfile/rules.md",
 		"percent encoded/rules.md", "padded/", "padded /", "emph-victim/rules.md", "adj-local/rules.md", "dash-quoted/",
-		"dash-second/rules.md", "rel./", "rel/", "padded2/", "padded2 /", "pct two/rules.md")
+		"dash-second/rules.md", "rel./", "rel/", "padded2/", "padded2 /", "pct two/rules.md", "v6-victim/rules.md",
+		"paren(v2)/rules.md", "paren(v2/", "paren2(v2)/rules.md", "paren2(v2/", "absent/", "padded3/", "padded3 /")
 	spec := "stages:\n" +
 		"  - cmd: bash \"$OUT/run.sh\" \"$description/x.sh\"\n" +
 		"  - agent: omp\n" +
@@ -120,6 +121,8 @@ func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 		"      See **https:/W/emph-victim/rules.md** and [remote](https://example.invalid/)[local](W/adj-local/rules.md).\n" +
 		"      Read \"W/dash-quoted\"\u2014then W/dash-second/rules.md and finally \"done\".\n" +
 		"      [release](<file:///W/rel.>), **` W/padded2 `** and <file:W/pct%20two/rules.md#top>.\n" +
+		"      See [v6](https://[::1]:8080/search?path=W/v6-victim/rules.md) and [gone](<file:///W/absent.>).\n" +
+		"      Both [a](<file:///W/paren(v2)/rules.md>) and [b](file:///W/paren2(v2)/rules.md); \\` then ` W/padded3 `.\n" +
 		"description: W/from-description\n"
 	spec = strings.ReplaceAll(spec, "///W/", "//W/")
 	spec = strings.ReplaceAll(spec, "W/", w+"/")
@@ -139,7 +142,7 @@ func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 		"customers'/rules.md", "release.assets/rules.md", "kv/rules.md", "nbsp/rules.md", long, "ordinary/rules.md", "leading",
 		"quoted-target", "future.v2", "tock`ed/rules.md", "file-url/rules.md", "literal /" + w + "/shadow/rules.md",
 		"second/rules.md", "percent encoded/rules.md", "padded", "adj-local/rules.md", "dash-quoted", "dash-second/rules.md",
-		"rel.", "padded2", "pct two/rules.md"} {
+		"rel.", "padded2", "pct two/rules.md", "paren(v2)/rules.md", "paren2(v2)/rules.md", "absent.", "padded3"} {
 		if !exact[filepath.Join(w, want)] {
 			t.Errorf("missing %q from the prose", want)
 		}
@@ -147,7 +150,7 @@ func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 	for _, wrong := range []string{"release", "quoted-target\"", "future", "from-prose/run.sh", "from-description/x.sh",
 		"tick", "tock", "url-only/rules.md", "url-only", "shadow/rules.md", "shadow", "literal ", "url-query/rules.md",
 		"url-query", "notfile/rules.md", "notfile", "padded ", "percent%20encoded", "emph-victim/rules.md", "emph-victim",
-		"rel", "padded2 "} {
+		"rel", "padded2 ", "v6-victim/rules.md", "v6-victim", "paren(v2", "paren2(v2", "absent", "padded3 "} {
 		if exact[filepath.Join(w, wrong)] {
 			t.Errorf("prose produced %q", wrong)
 		}

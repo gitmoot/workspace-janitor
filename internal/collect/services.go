@@ -846,13 +846,12 @@ func prosePaths(text string) []string {
 }
 
 // proseURL reports whether the "/" at line[i] follows a URL scheme: any
-// scheme followed by "//", or "file:". The URL runs to the next space or
-// one of <>"`)] (Markdown and angle-bracket delimiters). It returns the
-// local path a hostless or localhost file URL names, decoded, without
-// query or fragment; trailing sentence punctuation is dropped only when
-// the path with it does not exist and the path without it does (with
-// neither existing, both are returned). It also returns the index just
-// past the URL.
+// scheme followed by "//", or "file:". It returns the local path a
+// hostless or localhost file URL names, decoded, without query or
+// fragment, and the index just past the URL (see proseURLEnd). Within
+// angle brackets the URL is taken as written; otherwise trailing sentence
+// punctuation is dropped only when the path with it does not exist and the
+// path without it does (with neither existing, both are returned).
 func proseURL(line string, i int) ([]string, int, bool) {
 	if i < 2 || line[i-1] != ':' {
 		return nil, 0, false
@@ -869,25 +868,65 @@ func proseURL(line string, i int) ([]string, int, bool) {
 	if scheme == "" || (!file && !strings.HasPrefix(line[i:], "//")) {
 		return nil, 0, false
 	}
-	end := len(line)
-	if stop := strings.IndexFunc(line[i:], func(r rune) bool { return unicode.IsSpace(r) || strings.ContainsRune("<>\"`)]", r) }); stop >= 0 {
-		end = i + stop
-	}
+	end, bounded := proseURLEnd(line, start, i)
 	if !file {
 		return nil, end, true
 	}
+	tokens := []string{line[start:end]}
+	if !bounded {
+		tokens = append(tokens, strings.TrimRight(line[start:end], ".,;:!?'*"))
+	}
 	var named []string
-	for _, token := range []string{line[start:end], strings.TrimRight(line[start:end], ".,;:!?'*")} {
+	for _, token := range tokens {
 		u, err := url.Parse(token)
 		if err != nil || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) || !strings.HasPrefix(u.Path, "/") || slices.Contains(named, u.Path) {
 			continue
 		}
-		if _, err := os.Lstat(u.Path); err == nil {
+		if _, err := os.Lstat(u.Path); err == nil || bounded {
 			return []string{u.Path}, end, true
 		}
 		named = append(named, u.Path)
 	}
 	return named, end, true
+}
+
+// proseURLEnd returns where the URL whose scheme starts at line[start]
+// ends, and whether its end is explicit. A URL right after "<" (a Markdown
+// angle-bracket destination or autolink) ends at the next ">". Otherwise
+// it ends at a space or one of <>"`], or at a ")" with no "(" open in the
+// URL (a Markdown destination may hold balanced parentheses); a bracketed
+// IPv6 authority ("//[::1]") is part of the URL.
+func proseURLEnd(line string, start, i int) (int, bool) {
+	if start > 0 && line[start-1] == '<' {
+		if end := strings.IndexByte(line[i:], '>'); end >= 0 {
+			return i + end, true
+		}
+	}
+	j := i
+	if strings.HasPrefix(line[i:], "//[") {
+		if end := strings.IndexByte(line[i:], ']'); end >= 0 {
+			j = i + end + 1
+		}
+	}
+	depth := 0
+	for ; j < len(line); j++ {
+		switch c := line[j]; {
+		case c == '(':
+			depth++
+		case c == ')':
+			if depth == 0 {
+				return j, false
+			}
+			depth--
+		case c < utf8.RuneSelf && (unicode.IsSpace(rune(c)) || strings.IndexByte("<>\"`]", c) >= 0):
+			return j, false
+		case c >= utf8.RuneSelf:
+			if r, _ := utf8.DecodeRuneInString(line[j:]); unicode.IsSpace(r) {
+				return j, false
+			}
+		}
+	}
+	return len(line), false
 }
 
 func isASCIIAlpha(b byte) bool { return 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z' }
@@ -928,9 +967,12 @@ func codeSpans(line string) map[int]codeSpan {
 	var spans map[int]codeSpan
 	for r := 0; r < len(starts); {
 		open, n := starts[r], widths[r]
+		if escapes := open - len(strings.TrimRight(line[:open], `\`)); escapes%2 == 1 {
+			open, n = open+1, n-1 // a backslash-escaped backtick is literal
+		}
 		same := byWidth[n]
 		k, _ := slices.BinarySearch(same, open+n)
-		if k == len(same) {
+		if n == 0 || k == len(same) {
 			r++
 			continue
 		}
