@@ -168,8 +168,6 @@ func TestSpecPathReferencesEnvMapValues(t *testing.T) {
 		"env:\n  CURL_ARGS: 'file:///tmp/source --output /work/out/result'\nstages:\n  - cmd: curl -q $CURL_ARGS\n":         "/work/out/result",
 		"env:\n  - CURL_ARGS=file:///tmp/source --output /work/out/result\nstages:\n  - cmd: curl -q $CURL_ARGS\n":          "/work/out/result",
 		"env:\n  CURL_ARGS: 'file:///tmp/source --output /work/out&archive/result'\nstages:\n  - cmd: curl -q $CURL_ARGS\n": "/work/out&archive/result",
-		"env:\n  CURL_ARGS: 'file:///tmp/source file:///tmp/source2'\nstages:\n  - cmd: fetch-all\n":                        "/tmp/source2",
-		"env:\n  CURL_ARGS: 'file:///tmp/source --url file:///tmp/source2'\nstages:\n  - cmd: fetch-all\n":                  "/tmp/source2",
 		"env:\n  CURL_ARGS: \"file:///tmp/source --output /work/non\u00a0breaking/result\"\nstages:\n  - cmd: fetch-all\n":  "/work/non\u00a0breaking/result",
 		"env:\n  - SOURCE=file:///work/literal file:/input\nstages:\n  - cmd: nightly\n":                                    "/work/literal file:/input",
 		"env:\n  SOURCE: 'file:///work/literal file:/input'\nstages:\n  - cmd: nightly\n":                                   "/work/literal file:/input",
@@ -365,6 +363,9 @@ func TestSpecPathReferencesUnknownURLIsUnresolved(t *testing.T) {
 		"stages:\n  - cmd: \"node read.js 'file:///work/a\\t/input'\"\n",
 		"env:\n  MODEL_PATH: \"\\tfile://localhost/work/workspace-bin/x\"\nstages:\n  - cmd: nightly\n",
 		"env:\n  - \"SOURCE=fi\\tle://localhost/work/workspace-bin/x\"\nstages:\n  - cmd: nightly\n",
+		"env:\n  CURL_ARGS: 'file:///work/model name file:///input'\nstages:\n  - cmd: fetch-all\n",
+		"env:\n  - CURL_ARGS=file:///work/model name file:///input\nstages:\n  - cmd: fetch-all\n",
+		"env:\n  CURL_ARGS: 'file:///tmp/source file:///tmp/source2'\nstages:\n  - cmd: fetch-all\n",
 	} {
 		if _, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields); err != nil || len(unresolved) == 0 {
 			t.Errorf("%q: unresolved = %q, err = %v; want unresolved", spec, unresolved, err)

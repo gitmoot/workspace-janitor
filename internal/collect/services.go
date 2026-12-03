@@ -1312,25 +1312,14 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	// a file URL do not split it. Expanded unquoted it splits on the
 	// default IFS bytes only (space, tab, newline; & ; ( ) and U+00A0 stay
 	// data), and each field is one argument (file:///src --output /p).
-	// The intact reading always counts when it lands somewhere; its
-	// ambiguity is ignored only when two or more fields are URLs, because
-	// then the empty segments come from a later URL's "//" and the value
-	// is an argument list (file:///a --url file:///b). Each field is
-	// still read on its own, so an ambiguous field still fails closed.
+	// Both readings always count: nothing in the spec says which one the
+	// program sees, so an ambiguous intact file URL is unresolved even when
+	// its fields read cleanly (file:///a file:///b fails closed; #284).
 	considerURLValue := func(value string) {
+		consider(value)
 		fields := strings.FieldsFunc(value, func(r rune) bool { return r == ' ' || r == '\t' || r == '\n' })
 		if len(fields) == 1 && fields[0] == value {
-			consider(value)
 			return
-		}
-		urlFields := 0
-		for _, field := range fields {
-			if looksLikeURL(field) {
-				urlFields++
-			}
-		}
-		if kind, _ := classifyURL(value); kind != ambiguousFileURL || urlFields < 2 {
-			consider(value)
 		}
 		for _, field := range fields {
 			considerExpanded(field, hasDotComponent(field))
