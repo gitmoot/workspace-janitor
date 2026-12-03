@@ -12,18 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/gitmoot/workspace-janitor/internal/core"
 )
 
-const (
-	// maxDockerResponseBytes bounds the Docker Engine container listing.
-	maxDockerResponseBytes = 32 << 20
-	// dockerRequestTimeout bounds the listing when no command timeout is
-	// configured.
-	dockerRequestTimeout = 10 * time.Second
-)
+// maxDockerResponseBytes bounds the Docker Engine container listing.
+const maxDockerResponseBytes = 32 << 20
 
 // Compose labels Docker Compose sets on every container of a project.
 const (
@@ -53,19 +47,22 @@ type dockerContainer struct {
 // running martian_admin_db, was reported idle and not in use). A stopped
 // container counts too: its project is restarted from that directory.
 //
-// The Docker Engine API is asked once, read-only, over its unix socket. A
-// missing socket means the host has no Docker; any other failure leaves this
-// source unknown, which refuses removals.
+// A bind mount makes everything under its source visible in the container,
+// so it protects that subtree. Paths are kept exactly as Docker reports
+// them (only cleaned) and, when a symlink leads elsewhere, protected as
+// resolved as well.
+//
+// The Docker Engine API is asked once, read-only, over its unix socket,
+// within the collector's deadline. A missing socket means the host has no
+// Docker; any other failure, an ambiguous Compose label or a path whose
+// symlinks cannot be resolved leaves this source unknown, which refuses
+// removals.
 func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorReport) []Reference {
 	socket := opts.ServiceSources.DockerSocket
 	if socket == "" {
 		return nil
 	}
-	timeout := opts.Limits.CommandTimeout
-	if timeout <= 0 {
-		timeout = dockerRequestTimeout
-	}
-	containers, err := listDockerContainers(ctx, socket, timeout)
+	containers, err := listDockerContainers(ctx, socket)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			report.Detail = appendDetail(report.Detail, "no Docker socket at "+socket)
@@ -85,8 +82,7 @@ func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorRepo
 		if state == "" {
 			state = "unknown state"
 		}
-		add := func(path, signal, label string) {
-			path = strings.TrimSpace(path)
+		add := func(path, signal, label string, subtree bool) {
 			if !filepath.IsAbs(path) {
 				return
 			}
@@ -94,46 +90,100 @@ func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorRepo
 			if path == "/" {
 				return
 			}
-			refs = append(refs, Reference{
-				Path:       path,
-				Source:     core.SourceService,
-				Protection: core.ProtectServiceReference,
-				Signal:     signal,
-				Detail:     fmt.Sprintf("docker container %s (%s) %s", name, state, label),
-			})
+			detail := fmt.Sprintf("docker container %s (%s) %s", name, state, label)
+			refs = append(refs, Reference{Path: path, Source: core.SourceService, Protection: core.ProtectServiceReference,
+				Signal: signal, Detail: detail, Subtree: subtree})
+			resolved, err := resolveExisting(path)
+			if err != nil {
+				noteUnreadable(report, fmt.Sprintf("could not resolve the %s %q of docker container %s: %v", label, path, name, err))
+				return
+			}
+			if resolved != path && resolved != "/" {
+				refs = append(refs, Reference{Path: resolved, Source: core.SourceService, Protection: core.ProtectServiceReference,
+					Signal: signal, Detail: detail + " through " + path, Subtree: subtree})
+			}
 		}
-		add(container.Labels[composeWorkingDirLabel], "docker_compose_working_dir", "compose working_dir")
-		for _, file := range strings.Split(container.Labels[composeConfigFilesLabel], ",") {
-			add(file, "docker_compose_file", "compose config file")
-		}
-		for _, file := range strings.Split(container.Labels[composeEnvFileLabel], ",") {
-			add(file, "docker_compose_env_file", "compose environment file")
+		add(container.Labels[composeWorkingDirLabel], "docker_compose_working_dir", "compose working_dir", false)
+		for _, list := range []struct{ label, signal, what string }{
+			{composeConfigFilesLabel, "docker_compose_file", "compose config file"},
+			{composeEnvFileLabel, "docker_compose_env_file", "compose environment file"},
+		} {
+			paths, err := composePaths(container.Labels[list.label])
+			if err != nil {
+				noteUnreadable(report, fmt.Sprintf("could not read label %s of docker container %s: %v", list.label, name, err))
+				continue
+			}
+			for _, path := range paths {
+				add(path, list.signal, list.what, false)
+			}
 		}
 		for _, mount := range container.Mounts {
 			if mount.Type == "bind" {
-				add(mount.Source, "docker_bind_mount", "bind mount")
+				add(mount.Source, "docker_bind_mount", "bind mount", true)
 			}
 		}
 	}
 	return refs
 }
 
+// composePaths splits a Compose list label (config_files, environment_file)
+// into its paths. Compose joins them with unescaped commas, and a comma may
+// also be part of a path:
+//
+//   - a fragment that is not absolute cannot begin a path, so it continues
+//     the previous one ("/work/config,blue/compose.yml" is one path);
+//   - an absolute fragment begins a new path, unless the previous path
+//     followed by a comma exists on disk: then the fragment could continue
+//     it as well (a directory "a," holding the rest) and the label is
+//     ambiguous;
+//   - a label whose first fragment is not absolute cannot be resolved.
+//
+// An ambiguous or unresolvable label is an error, never a partial list.
+func composePaths(label string) ([]string, error) {
+	if label == "" {
+		return nil, nil
+	}
+	fragments := strings.Split(label, ",")
+	if !filepath.IsAbs(fragments[0]) {
+		return nil, fmt.Errorf("%q does not begin with an absolute path", label)
+	}
+	paths := []string{fragments[0]}
+	for _, fragment := range fragments[1:] {
+		last := &paths[len(paths)-1]
+		if !filepath.IsAbs(fragment) {
+			*last += "," + fragment
+			continue
+		}
+		switch _, err := os.Lstat(*last + ","); {
+		case err == nil:
+			return nil, fmt.Errorf("%q is ambiguous: %q exists, so %q may continue it", label, *last+",", fragment)
+		case !errors.Is(err, fs.ErrNotExist):
+			return nil, fmt.Errorf("%q: %w", label, err)
+		}
+		paths = append(paths, fragment)
+	}
+	return paths, nil
+}
+
 // listDockerContainers asks the Docker Engine at socket for every container,
-// running or not, within timeout and maxDockerResponseBytes. A missing socket
-// returns an error matching fs.ErrNotExist.
-func listDockerContainers(ctx context.Context, socket string, timeout time.Duration) ([]dockerContainer, error) {
+// running or not, within ctx and maxDockerResponseBytes. Only the first
+// answer counts: a redirect is not followed, and anything but 200 with a
+// JSON array fails. A missing socket returns an error matching
+// fs.ErrNotExist.
+func listDockerContainers(ctx context.Context, socket string) ([]dockerContainer, error) {
 	if _, err := os.Stat(socket); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	client := &http.Client{Transport: &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var dialer net.Dialer
-			return dialer.DialContext(ctx, "unix", socket)
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(ctx, "unix", socket)
+			},
+			DisableKeepAlives: true,
 		},
-		DisableKeepAlives: true,
-	}}
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/containers/json?all=1", nil)
 	if err != nil {
 		return nil, err
@@ -156,6 +206,11 @@ func listDockerContainers(ctx context.Context, socket string, timeout time.Durat
 	var containers []dockerContainer
 	if err := json.Unmarshal(body, &containers); err != nil {
 		return nil, fmt.Errorf("could not parse the container listing: %w", err)
+	}
+	// JSON null decodes into a nil slice without error; [] decodes into an
+	// empty, non-nil one.
+	if containers == nil {
+		return nil, errors.New("the container listing is not a JSON array")
 	}
 	return containers, nil
 }

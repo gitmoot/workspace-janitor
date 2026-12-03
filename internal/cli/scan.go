@@ -161,16 +161,11 @@ func runScan(ctx context.Context, e *env, args []string, opts scanOptions) error
 		GitmootDatabase: policy.Gitmoot.Database,
 		ProcRoot:        policy.Collectors.ProcRoot,
 		ProjectMarkers:  policy.Classification.ProjectMarkers,
-		ServiceSources: collect.ServiceSources{
-			SystemdDirs: policy.Collectors.SystemdDirs,
-			CronPaths:   policy.Collectors.CronPaths,
-			PM2Dumps:    policy.Collectors.PM2Dumps,
-			ConfigFiles: policy.Collectors.ConfigFiles, GitmootPipelines: policy.Gitmoot.Database, StagehandDirs: policy.Collectors.StagehandDirs, StagehandStateDir: policy.Collectors.StagehandStateDir, DockerSocket: policy.Collectors.DockerSocket, InventoryRoots: inventoryRootPaths(policy), ObservedRoots: observedRootPaths(policy),
-		},
-		AgentSources: e.agentSources,
-		Herdr:        policy.Collectors.Herdr,
-		Prior:        prior,
-		PriorScanID:  priorID,
+		ServiceSources:  serviceSources(policy),
+		AgentSources:    e.agentSources,
+		Herdr:           policy.Collectors.Herdr,
+		Prior:           prior,
+		PriorScanID:     priorID,
 	})
 	if err != nil {
 		return err
@@ -274,6 +269,23 @@ func scanRoots(policy config.Policy, args []string, opts scanOptions) ([]collect
 		specs = append(specs, spec)
 	}
 	return specs, nil
+}
+
+// serviceSources lists where the service collector looks, for a scan and
+// for the removal recheck alike, so both consult the same sources.
+func serviceSources(policy config.Policy) collect.ServiceSources {
+	return collect.ServiceSources{
+		SystemdDirs:       policy.Collectors.SystemdDirs,
+		CronPaths:         policy.Collectors.CronPaths,
+		PM2Dumps:          policy.Collectors.PM2Dumps,
+		ConfigFiles:       policy.Collectors.ConfigFiles,
+		GitmootPipelines:  policy.Gitmoot.Database,
+		StagehandDirs:     policy.Collectors.StagehandDirs,
+		StagehandStateDir: policy.Collectors.StagehandStateDir,
+		DockerSocket:      policy.Collectors.DockerSocket,
+		InventoryRoots:    inventoryRootPaths(policy),
+		ObservedRoots:     observedRootPaths(policy),
+	}
 }
 
 // inventoryRootPaths lists every policy root, whatever this command scans:
