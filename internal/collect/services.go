@@ -741,8 +741,8 @@ func gatherStagehandDatabase(ctx context.Context, opts *Options, report *core.Co
 	return refs
 }
 
-// specField classifies a spec field that specPathReferences must not read
-// as shell text.
+// specField classifies a spec field for specPathReferences; the zero value
+// is shell text.
 type specField int
 
 const (
@@ -752,6 +752,10 @@ const (
 	// shell: they are not read at all, so they name no path, set no
 	// variable and leave nothing unresolved.
 	specProse
+	// specEnv fields are the entries of an env map: each sets exactly the
+	// variable its key declares, and its value is searched for paths but is
+	// not shell text, so a NAME=value word in it sets nothing.
+	specEnv
 )
 
 // stagehandFields are the stagehand spec fields that are not shell text:
@@ -769,7 +773,7 @@ var stagehandFields = map[string]specField{
 // it is never a literal or prose field.
 func specFieldOf(fields map[string]specField, parent, key string) specField {
 	if isEnvMap(parent) {
-		return 0
+		return specEnv
 	}
 	return fields[strings.ToLower(key)]
 }
@@ -1150,19 +1154,18 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	for name, value := range runtime {
 		setVar(name, value)
 	}
-	// One classification gate for both discovery rules. A literal or
-	// prose field never sets a variable, neither as a map entry (NAME:
-	// value) nor through a NAME=value word in it. An env map entry sets
-	// exactly its declared name: its value is not shell text, so a
-	// NAME=value word inside it sets nothing.
+	// One classification gate for both discovery rules: only an env map
+	// entry binds its key, and only shell text binds a NAME=value word. A
+	// literal or prose field, or any other map key (cwd: /x), binds
+	// nothing.
 	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, entry bool) {
-		if specFieldOf(fields, parent, key) != 0 {
+		switch specFieldOf(fields, parent, key) {
+		case specLiteral, specProse:
 			return
-		}
-		if entry {
-			setVar(key, value)
-		}
-		if isEnvMap(parent) {
+		case specEnv:
+			if entry {
+				setVar(key, value)
+			}
 			return
 		}
 		forEachWord(value, 0, func(word string) {
