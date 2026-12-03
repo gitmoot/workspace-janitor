@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -56,34 +57,70 @@ stages:
 // (live 2026-12-03: orgstudio-video.yaml's prompt made every stale-report
 // reply fail closed). Backticks, apostrophes and $ in it are ordinary
 // characters: they must not leave the spec unresolved or set a variable,
-// while an absolute path written in it still protects that path.
+// while an absolute path written in it still protects that path, whole
+// when quoted or in a code span, spaces and $ or [ included.
 func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 	spec := "stages:\n" +
-		"  - cmd: bash \"$OUT/run.sh\"\n" +
+		"  - cmd: bash \"$OUT/run.sh\" \"$description/x.sh\"\n" +
 		"  - agent: omp\n" +
 		"    prompt: |\n" +
 		"      Read `edit-inputs.json` (TikTok/Reels): `final_state`/`role`, the shot's last frame.\n" +
 		"      Then compare it with (/work/brief/rules.md). OUT=/work/from-prose isn't a variable;\n" +
-		"      neither is $(date)/x or `hook`/y.\n" +
-		"description: costs $5/run; see /work/docs.\n"
+		"      neither is $(date)/x or `hook`/y. Read \"/work/release assets/rules.md\",\n" +
+		"      '/work/single quoted/a.md', `/work/code span/$x[1].md` and /work/cost$5[a].md.\n" +
+		"description: /work/from-description\n"
 	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(unresolved) != 1 || unresolved[0] != "$OUT/run.sh" {
-		t.Fatalf("unresolved = %q, want only the command's $OUT/run.sh", unresolved)
+	if !slices.Equal(unresolved, []string{"$OUT/run.sh", "$description/x.sh"}) {
+		t.Fatalf("unresolved = %q, want only the command's $OUT/run.sh and $description/x.sh", unresolved)
 	}
 	exact := map[string]bool{}
 	for _, ref := range refs {
 		exact[ref.Path] = true
 	}
-	for _, want := range []string{"/work/brief/rules.md", "/work/docs"} {
+	for _, want := range []string{"/work/brief/rules.md", "/work/release assets/rules.md", "/work/single quoted/a.md",
+		"/work/code span/$x[1].md", "/work/cost$5[a].md", "/work/from-description"} {
 		if !exact[want] {
 			t.Errorf("missing %q from the prose: %+v", want, refs)
 		}
 	}
-	if exact["/work/from-prose/run.sh"] {
-		t.Errorf("a NAME=value in a prompt set a variable: %+v", refs)
+	for _, leaked := range []string{"/work/from-prose/run.sh", "/work/from-description/x.sh", "/work/release"} {
+		if exact[leaked] {
+			t.Errorf("prose produced %q: %+v", leaked, refs)
+		}
+	}
+}
+
+// An env map entry is an environment variable whatever its name: one named
+// like a prose field still sets the variable a command uses.
+func TestSpecPathReferencesEnvEntryNamedLikeProseIsAVariable(t *testing.T) {
+	spec := "env:\n  description: /work/env-desc\nstages:\n  - cmd: bash \"$description/run.sh\"\n"
+	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+	if err != nil || len(unresolved) != 0 {
+		t.Fatalf("unresolved = %q, err = %v", unresolved, err)
+	}
+	for _, ref := range refs {
+		if ref.Path == "/work/env-desc/run.sh" {
+			return
+		}
+	}
+	t.Fatalf("env entry not used as a variable: %+v", refs)
+}
+
+// A literal prose path containing the run-id marker is not run-dependent:
+// it is protected as written, never folded into the run directory.
+func TestStagehandProsePathIsNotFoldedAsRunDependent(t *testing.T) {
+	report := &core.CollectorReport{Status: core.CollectorRan}
+	path := "/work/" + stagehandRunPlaceholder + "-notes/a.md"
+	spec := "stages:\n  - agent: omp\n    prompt: read `" + path + "` first\n"
+	refs := stagehandSpecRefs(spec, "d", nil, "/runs", "/work/source", "spec", nil, report)
+	if report.Status != core.CollectorRan || report.Unknowns != 0 {
+		t.Fatalf("prose path marked the source partial: %+v", report)
+	}
+	if len(refs) != 1 || refs[0].Path != path || refs[0].Subtree {
+		t.Fatalf("want %s protected as written: %+v", path, refs)
 	}
 }
 

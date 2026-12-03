@@ -1536,7 +1536,10 @@ rules as the quarantine and expiry rechecks. The filesystem, process and
 service collectors must have run (skipped counts as incomplete). Gitmoot must
 have run or found no Gitmoot home. Registered-agent evidence must have run when
 agent sources are configured. Otherwise the report says the observation is
-incomplete, no entry is suggested for archiving, and every reply is refused.
+incomplete, no entry is suggested for archiving, and every release is
+refused. A keep is still recorded when it is otherwise valid (current entry,
+owner evidence available, replying role allowed): keeping removes nothing, so
+it needs no not-in-use evidence.
 
 Each entry shows its path, size (`deep`, `lower_bound` or `metadata`), Git
 state (`merged`, `pushed`, `unpushed`, `dirty`, `not_git` or `unknown`), owner

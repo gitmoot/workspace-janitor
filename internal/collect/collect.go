@@ -410,9 +410,11 @@ type Reference struct {
 	WorkspaceArchive *core.WorkspaceArchiveBinding `json:"workspace_archive,omitempty"`
 	// specKey is the pipeline spec field the path came from. unclean marks
 	// a path spelled with a "." or ".." component (in the spec or in a
-	// substituted value) or not clean once expanded.
+	// substituted value) or not clean once expanded. literal marks a path
+	// written as is in prose, never derived from a runner variable.
 	specKey string
 	unclean bool
+	literal bool
 }
 
 // attachReferences records each reference on every entry that contains it,
