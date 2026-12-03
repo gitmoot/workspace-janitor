@@ -774,27 +774,43 @@ func specFieldOf(fields map[string]specField, parent, key string) specField {
 	return fields[strings.ToLower(key)]
 }
 
-// proseQuoted matches a code span or quoted text that starts with "/":
-// in prose, such a span is one literal path, spaces included.
-var proseQuoted = regexp.MustCompile("`(/[^`\n]*)`|\"(/[^\"\n]*)\"|'(/[^'\n]*)'")
+// prosePathStop are the characters that may end a path written in prose:
+// whitespace, quotes and code-span backticks, brackets and punctuation.
+// Each may also be part of a real path, so prosePaths cuts at every one of
+// them and keeps every cut.
+const prosePathStop = " \t\r`'\"()[]{}<>,;:!?."
 
-// prosePaths returns the absolute paths written literally in prose: every
-// quoted or code span starting with "/", taken whole, and every other
-// whitespace-separated word starting with "/" once surrounding brackets and
-// trailing punctuation are trimmed. Nothing is expanded: $, *, [ and
-// backslashes are ordinary characters.
+// maxProsePrefixes bounds the candidate paths taken from one "/" in prose.
+const maxProsePrefixes = 64
+
+// prosePaths returns every absolute path prose may name, as written: no
+// expansion, so $, *, [ and backslashes are ordinary characters. A path
+// starts at a "/" that does not continue a word (at the start, or after a
+// space, quote, backtick, bracket or punctuation: a Markdown link target,
+// a code span, a quoted or bracketed path) and ends at the end of its line
+// or at any later stop character. Where it ends cannot be known (a path
+// may hold spaces, quotes or brackets), so every cut counts: the
+// over-protection of a cut that names nothing is harmless, a missed path
+// is not.
 func prosePaths(text string) []string {
 	var paths []string
-	for _, match := range proseQuoted.FindAllStringSubmatch(text, -1) {
-		for _, group := range match[1:] {
-			if group != "" {
-				paths = append(paths, group)
+	for i := 0; i < len(text); i++ {
+		if text[i] != '/' || (i > 0 && !strings.ContainsRune(prosePathStop+"\n", rune(text[i-1]))) {
+			continue
+		}
+		line := text[i:]
+		if end := strings.IndexByte(line, '\n'); end >= 0 {
+			line = line[:end]
+		}
+		taken := 0
+		for j := 1; j < len(line) && taken < maxProsePrefixes; j++ {
+			if strings.IndexByte(prosePathStop, line[j]) >= 0 {
+				paths = append(paths, line[:j])
+				taken++
 			}
 		}
-	}
-	for _, word := range strings.Fields(proseQuoted.ReplaceAllString(text, " ")) {
-		if path := strings.TrimRight(strings.TrimLeft(word, "`'\"([{<"), "`'\")]}>,.;:!?"); strings.HasPrefix(path, "/") {
-			paths = append(paths, path)
+		if taken < maxProsePrefixes {
+			paths = append(paths, strings.TrimRight(line, " \t\r"))
 		}
 	}
 	return paths
@@ -818,7 +834,7 @@ func stagehandSpecRefs(spec, detail string, runtime map[string]string, runsDir, 
 	}
 	// Stagehand reads these fields literally: no shell or variable
 	// expansion, so $, ` and a leading ~ are ordinary characters here.
-	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string) {
+	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, _ bool) {
 		if specFieldOf(stagehandFields, parent, key) != specLiteral || value == "" {
 			return
 		}
@@ -1171,14 +1187,15 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	for name, value := range runtime {
 		setVar(name, value)
 	}
-	walkConfigMaps(docs, "", func(parent, key, value string) {
-		if specFieldOf(fields, parent, key) != specProse {
-			setVar(key, value)
-		}
-	})
-	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string) {
+	// One classification gate for both discovery rules: a prose string
+	// never sets a variable, either as a map entry (NAME: value) or through
+	// a NAME=value word in it.
+	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, entry bool) {
 		if specFieldOf(fields, parent, key) == specProse {
 			return
+		}
+		if entry {
+			setVar(key, value)
 		}
 		forEachWord(value, 0, func(word string) {
 			if name, val, ok := strings.Cut(word, "="); ok {
@@ -1248,7 +1265,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	// A path field's whole value is one path and may contain spaces
 	// (cwd: /a b). A command field is shell text: only its words count, or a
 	// whole command line would be read as one long path.
-	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string) {
+	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, _ bool) {
 		currentKey = key
 		switch specFieldOf(fields, parent, key) {
 		case specLiteral:
@@ -1492,52 +1509,34 @@ var commandKeys = map[string]bool{
 // walkConfigKeyedStrings calls visit with every string value (and map key)
 // in a decoded configuration document, the map key it sits under, and the
 // key its map sits under (parent); list items inherit their list's keys.
-func walkConfigKeyedStrings(node any, parent, key string, visit func(parent, key, value string)) {
+// entry is true for a string that is itself a map entry's value, not a list
+// item or a map key.
+func walkConfigKeyedStrings(node any, parent, key string, visit func(parent, key, value string, entry bool)) {
 	switch value := node.(type) {
 	case string:
-		visit(parent, key, value)
+		visit(parent, key, value, false)
 	case map[string]any:
 		for name, child := range value {
-			visit(key, "", name)
+			visit(key, "", name, false)
+			if text, ok := child.(string); ok {
+				visit(key, name, text, true)
+				continue
+			}
 			walkConfigKeyedStrings(child, key, name, visit)
 		}
 	case map[any]any:
 		for name, child := range value {
-			text, _ := name.(string)
+			text, isText := name.(string)
 			walkConfigKeyedStrings(name, key, "", visit)
+			if childText, ok := child.(string); ok && isText {
+				visit(key, text, childText, true)
+				continue
+			}
 			walkConfigKeyedStrings(child, key, text, visit)
 		}
 	case []any:
 		for _, child := range value {
 			walkConfigKeyedStrings(child, parent, key, visit)
-		}
-	}
-}
-
-// walkConfigMaps calls visit with every string-valued entry of every map in
-// a decoded configuration document and the key its map sits under.
-func walkConfigMaps(node any, parent string, visit func(parent, key, value string)) {
-	switch value := node.(type) {
-	case map[string]any:
-		for key, child := range value {
-			if text, ok := child.(string); ok {
-				visit(parent, key, text)
-			}
-			walkConfigMaps(child, key, visit)
-		}
-	case map[any]any:
-		for key, child := range value {
-			name, ok := key.(string)
-			if ok {
-				if text, ok := child.(string); ok {
-					visit(parent, name, text)
-				}
-			}
-			walkConfigMaps(child, name, visit)
-		}
-	case []any:
-		for _, child := range value {
-			walkConfigMaps(child, parent, visit)
 		}
 	}
 }
