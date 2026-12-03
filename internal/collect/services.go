@@ -1254,7 +1254,9 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	}
 	// considerExpanded reads one expanded word: seg is the word, then the
 	// value after each "=" in turn; name is the text before that "=".
-	considerExpanded := func(expanded string) {
+	// dotted says whether the word's spelling had a "." or ".." component.
+	considerExpanded := func(expanded string, dotted bool) {
+		currentDotted = dotted
 		seg, name, inValue := expanded, "", false
 		for {
 			kind, local := classifyURL(seg)
@@ -1292,7 +1294,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	}
 	consider := func(word string) {
 		expansions, dotted := expandWord(word, vars)
-		currentDotted = dotted || hasDotComponent(word)
+		dotted = dotted || hasDotComponent(word)
 		for _, expanded := range expansions {
 			// An expansion still present may hold any value, including "..",
 			// so no part of the word bounds where it points: unresolved.
@@ -1302,28 +1304,36 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 				}
 				continue
 			}
-			considerExpanded(expanded)
+			considerExpanded(expanded, dotted)
 		}
 	}
 	// considerURLValue reads an env value spelled as a URL both ways it
 	// reaches a program. Quoted ("$V") it is one value, so & ( ) ' inside
-	// a file URL do not split it. Expanded unquoted it splits on blanks
-	// only (& ; ( ) stay data), and each field is one argument
-	// (file:///src --output /p). A value whose fields are all URLs is an
-	// argument list, never one URL with empty segments.
+	// a file URL do not split it. Expanded unquoted it splits on the
+	// default IFS bytes only (space, tab, newline; & ; ( ) and U+00A0 stay
+	// data), and each field is one argument (file:///src --output /p).
+	// The intact reading always counts when it lands somewhere; its
+	// ambiguity is ignored only when two or more fields are URLs, because
+	// then the empty segments come from a later URL's "//" and the value
+	// is an argument list (file:///a --url file:///b). Each field is
+	// still read on its own, so an ambiguous field still fails closed.
 	considerURLValue := func(value string) {
-		fields := strings.Fields(value)
+		fields := strings.FieldsFunc(value, func(r rune) bool { return r == ' ' || r == '\t' || r == '\n' })
 		if len(fields) == 1 && fields[0] == value {
 			consider(value)
 			return
 		}
-		allURLs := len(fields) > 1 && !slices.ContainsFunc(fields, func(field string) bool { return !looksLikeURL(field) })
-		if !allURLs {
+		urlFields := 0
+		for _, field := range fields {
+			if looksLikeURL(field) {
+				urlFields++
+			}
+		}
+		if kind, _ := classifyURL(value); kind != ambiguousFileURL || urlFields < 2 {
 			consider(value)
 		}
 		for _, field := range fields {
-			currentDotted = hasDotComponent(field)
-			considerExpanded(field)
+			considerExpanded(field, hasDotComponent(field))
 		}
 	}
 	// A path field's whole value is one path and may contain spaces

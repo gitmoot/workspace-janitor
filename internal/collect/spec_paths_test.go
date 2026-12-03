@@ -169,6 +169,10 @@ func TestSpecPathReferencesEnvMapValues(t *testing.T) {
 		"env:\n  - CURL_ARGS=file:///tmp/source --output /work/out/result\nstages:\n  - cmd: curl -q $CURL_ARGS\n":          "/work/out/result",
 		"env:\n  CURL_ARGS: 'file:///tmp/source --output /work/out&archive/result'\nstages:\n  - cmd: curl -q $CURL_ARGS\n": "/work/out&archive/result",
 		"env:\n  CURL_ARGS: 'file:///tmp/source file:///tmp/source2'\nstages:\n  - cmd: fetch-all\n":                        "/tmp/source2",
+		"env:\n  CURL_ARGS: 'file:///tmp/source --url file:///tmp/source2'\nstages:\n  - cmd: fetch-all\n":                  "/tmp/source2",
+		"env:\n  CURL_ARGS: \"file:///tmp/source --output /work/non\u00a0breaking/result\"\nstages:\n  - cmd: fetch-all\n":  "/work/non\u00a0breaking/result",
+		"env:\n  - SOURCE=file:///work/literal file:/input\nstages:\n  - cmd: nightly\n":                                    "/work/literal file:/input",
+		"env:\n  SOURCE: 'file:///work/literal file:/input'\nstages:\n  - cmd: nightly\n":                                   "/work/literal file:/input",
 		"env:\n  - API_URL=https://example.invalid/v1?format=json&pattern=/assets/*.js\nstages:\n  - cmd: nightly\n":        "",
 		"env:\n  API_URL: \"\\thttps://example.invalid/v1?pattern=/assets/*.js\"\nstages:\n  - cmd: nightly\n":              "",
 	} {
