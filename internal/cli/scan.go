@@ -165,7 +165,7 @@ func runScan(ctx context.Context, e *env, args []string, opts scanOptions) error
 			SystemdDirs: policy.Collectors.SystemdDirs,
 			CronPaths:   policy.Collectors.CronPaths,
 			PM2Dumps:    policy.Collectors.PM2Dumps,
-			ConfigFiles: policy.Collectors.ConfigFiles, GitmootPipelines: policy.Gitmoot.Database, StagehandDirs: policy.Collectors.StagehandDirs, StagehandStateDir: policy.Collectors.StagehandStateDir, InventoryRoots: inventoryRootPaths(policy), ObservedRoots: observedRootPaths(policy),
+			ConfigFiles: policy.Collectors.ConfigFiles, GitmootPipelines: policy.Gitmoot.Database, StagehandDirs: policy.Collectors.StagehandDirs, StagehandStateDir: policy.Collectors.StagehandStateDir, DockerSocket: policy.Collectors.DockerSocket, InventoryRoots: inventoryRootPaths(policy), ObservedRoots: observedRootPaths(policy),
 		},
 		AgentSources: e.agentSources,
 		Herdr:        policy.Collectors.Herdr,

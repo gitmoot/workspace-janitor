@@ -253,6 +253,10 @@ type Collectors struct {
 	// StagehandStateDir is stagehand's state directory; $STAGEHAND_WORK in
 	// a spec is a run's work directory under it.
 	StagehandStateDir string `yaml:"stagehand_state_dir" json:"stagehand_state_dir"`
+	// DockerSocket is the Docker Engine API socket; every container's
+	// compose project directory, compose and environment files and bind
+	// mount sources are blocking service references. Empty disables it.
+	DockerSocket string `yaml:"docker_socket" json:"docker_socket"`
 	// Herdr, when set, asks herdr which OMP session each live agent resumes
 	// (owner, 2026-11-18): a session under SessionRoots that one names is
 	// never archived, quarantined or expired. Herdr configured but not
@@ -868,6 +872,7 @@ func DefaultPolicy(p Paths) Policy {
 			ConfigFiles:       []string{},
 			StagehandDirs:     []string{"/etc/stagehand/pipelines"},
 			StagehandStateDir: "/var/lib/stagehand",
+			DockerSocket:      "/var/run/docker.sock",
 		},
 		Classification: Classification{
 			ProjectMarkers:   []string{".git", "go.mod", "package.json", "Cargo.toml", "pyproject.toml"},
@@ -1078,6 +1083,9 @@ func (p *Policy) normalize(paths Paths, defaults Policy) core.FieldErrors {
 		p.Collectors.CronPaths[i] = expand(fmt.Sprintf("collectors.cron_paths[%d]", i), p.Collectors.CronPaths[i])
 	}
 	p.Collectors.StagehandStateDir = expand("collectors.stagehand_state_dir", p.Collectors.StagehandStateDir)
+	if p.Collectors.DockerSocket != "" {
+		p.Collectors.DockerSocket = expand("collectors.docker_socket", p.Collectors.DockerSocket)
+	}
 	for i := range p.Collectors.StagehandDirs {
 		p.Collectors.StagehandDirs[i] = expand(fmt.Sprintf("collectors.stagehand_dirs[%d]", i), p.Collectors.StagehandDirs[i])
 	}
@@ -1584,6 +1592,9 @@ func (p *Policy) Validate() core.FieldErrors {
 	}
 	if dir := p.Collectors.StagehandStateDir; dir != "" && !core.IsCanonicalPath(dir) {
 		errs.Add("collectors.stagehand_state_dir", "must be an absolute path, got %q", dir)
+	}
+	if socket := p.Collectors.DockerSocket; socket != "" && !core.IsCanonicalPath(socket) {
+		errs.Add("collectors.docker_socket", "must be an absolute path or empty, got %q", socket)
 	}
 	if herdr := p.Collectors.Herdr; herdr != nil {
 		if !core.IsCanonicalPath(herdr.Binary) {

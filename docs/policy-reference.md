@@ -16,9 +16,37 @@ The policy defaults to `<config-dir>/policy.yaml`; `--policy` overrides `JANITOR
 | `owners` | Decision owner role of arbitrary paths, for reports and `explain` only. Never approves, releases, protects or unprotects anything. See [decision owners](#decision-owners). |
 | `caches` | Exact declared cache roots; `action` is `keep`, `quarantine`, `delete_candidate`, or `investigate`. Omitted action means `investigate`; TTL/size bounds need complete evidence for directories. Dedicated irreversible prune has further restrictions. |
 | `jev` | Disabled by default; model, endpoint, key **environment variable name**, request bounds, thresholds, caching and redaction. See [privacy](privacy.md). |
-| `collectors`, `limits`, `safety` | Explicit collector sources, bounded work/timeouts, and destination headroom. `allow_cross_filesystem_quarantine` does not enable a copy path: the Linux action engine still refuses cross-filesystem quarantine. `limits.archive_verify_timeout` (default `30m`, at most `24h`) bounds each full workspace archive verification on its own; see [workspace archive local expiry](#workspace-archive-local-expiry). `collectors.herdr` (off by default) protects OMP sessions live herdr agents resume; see [live herdr agent sessions](#live-herdr-agent-sessions). |
+| `collectors`, `limits`, `safety` | Explicit collector sources, bounded work/timeouts, and destination headroom. `allow_cross_filesystem_quarantine` does not enable a copy path: the Linux action engine still refuses cross-filesystem quarantine. `limits.archive_verify_timeout` (default `30m`, at most `24h`) bounds each full workspace archive verification on its own; see [workspace archive local expiry](#workspace-archive-local-expiry). `collectors.herdr` (off by default) protects OMP sessions live herdr agents resume; see [live herdr agent sessions](#live-herdr-agent-sessions). `collectors.docker_socket` (default `/var/run/docker.sock`) protects what Docker containers use; see [Docker containers](#docker-containers). |
 
 Safety is a first-precedence veto. Protected paths/canonical roots precede explicit cache rules, then built-in classification and investigate fallback. Within a tier, safer action wins, independently of YAML order. No policy field waives a core protection or enables generic direct deletion. `follow_symlinks` changes discovery, not symlink-containment safety. `delete_candidate` needs an exact cache rule and, for official pruning, a dedicated owned/idle cache plus an approved action, configured absolute supported executable, and a distinct confirmed `apply --prune` call. `retention.delete_enabled` alone never expires an item; a confirmed expiry also needs elapsed retention and fresh complete checks.
+
+## Docker containers
+
+A container's processes run with their working directory and root inside the
+container, so the process collector never sees the host directory a Compose
+project runs from. The service collector therefore asks the Docker Engine API
+at `collectors.docker_socket` (default `/var/run/docker.sock`) once per scan,
+read-only: `GET /containers/json?all=1` over the unix socket, within
+`limits.command_timeout` and a 32 MiB response bound. For every container,
+running or stopped (a stopped Compose project restarts from its directory),
+these absolute paths are blocking service references:
+
+| Container data | Signal |
+| --- | --- |
+| Label `com.docker.compose.project.working_dir` | `docker_compose_working_dir` |
+| Each comma-separated path of label `com.docker.compose.project.config_files` | `docker_compose_file` |
+| Each comma-separated path of label `com.docker.compose.project.environment_file` | `docker_compose_env_file` |
+| `Source` of each `bind` mount (volumes are skipped) | `docker_bind_mount` |
+
+The evidence names the container and its state, for example `docker container
+app_db (running) compose working_dir`. `/` is never a reference. A socket that
+does not exist means the host has no Docker: nothing is referenced and the
+evidence stays complete. Any other failure (permission denied, refused
+connection, timeout, an answer other than 200, a body that does not parse or
+exceeds the bound) leaves the service evidence incomplete, which refuses every
+removal and makes `report stale` suggest nothing. Run the janitor as a user
+that may read the socket (root or the `docker` group), or set
+`docker_socket: ""` to disable Docker evidence explicitly.
 
 ## Capacity targets
 

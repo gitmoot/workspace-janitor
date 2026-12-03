@@ -7,9 +7,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -550,8 +554,9 @@ func TestStaleReportKeepSuppressesUntilExpiry(t *testing.T) {
 }
 
 // Live-use evidence follows the quarantine/expiry recheck rules: a skipped
-// process collector or a partial Gitmoot collector makes the whole report
-// incomplete, so no entry is suggested for archiving and every release is
+// process collector, a partial Gitmoot collector or an unreadable Docker
+// socket makes the whole report incomplete, so no entry is suggested for
+// archiving and every release is
 // refused, even for items that would otherwise pass. A keep is still
 // recorded: keeping removes nothing, so it needs no not-in-use evidence.
 func TestStaleReportIncompleteLiveUseEvidenceRefusesReleasesOnly(t *testing.T) {
@@ -575,6 +580,12 @@ func TestStaleReportIncompleteLiveUseEvidenceRefusesReleasesOnly(t *testing.T) {
 			if _, err := db.Exec(`DROP TABLE cleanup_obligations`); err != nil {
 				t.Fatal(err)
 			}
+		}},
+		{"docker unreadable", "services", func(t *testing.T, x *staleFixture) {
+			docker := newFakeDocker(t)
+			docker.failing()
+			x.dockerSocket = docker.socket
+			x.write(t)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -864,4 +875,106 @@ func TestReportKeepWithholdsExpiryOfArchivedItem(t *testing.T) {
 		t.Fatal("a kept, already archived item was proposed for quarantine")
 	}
 	x.preserved(t, x.source)
+}
+
+// fakeDocker answers GET /containers/json on a unix socket with body, or
+// with a server error when fail is set.
+type fakeDocker struct {
+	socket string
+	mu     sync.Mutex
+	body   string
+	fail   bool
+}
+
+func newFakeDocker(t *testing.T) *fakeDocker {
+	t.Helper()
+	// Not t.TempDir: a unix socket path must stay under 108 bytes.
+	dir, err := os.MkdirTemp("", "docker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	d := &fakeDocker{socket: filepath.Join(dir, "docker.sock"), body: "[]"}
+	listener, err := net.Listen("unix", d.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.fail || r.URL.Path != "/containers/json" {
+			http.Error(w, "fake docker failure", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(d.body))
+	}))
+	_ = server.Listener.Close()
+	server.Listener = listener
+	server.Start()
+	t.Cleanup(server.Close)
+	return d
+}
+
+func (d *fakeDocker) serve(body string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.body = body
+}
+
+func (d *fakeDocker) failing() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.fail = true
+}
+
+// Issue #119: a container's processes run inside the container, so the
+// compose project directory it was started from is only known to Docker. A
+// stopped container counts too: its project restarts from that directory.
+func TestStaleReportDockerComposeWorkingDirIsInUse(t *testing.T) {
+	for _, state := range []string{"running", "exited"} {
+		t.Run(state, func(t *testing.T) {
+			docker := newFakeDocker(t)
+			x := newStaleFixture(t)
+			x.dockerSocket = docker.socket
+			x.write(t)
+			compose := x.scratch(t, "compose", map[string]string{"compose.yml": "services: {}\n"})
+			for _, path := range []string{x.source, compose} {
+				backdate(t, path, categoryIdleAge)
+			}
+			container, err := json.Marshal([]map[string]any{{
+				"Id": "0123456789ab", "Names": []string{"/app_db"}, "State": state,
+				"Labels": map[string]string{"com.docker.compose.project.working_dir": compose},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			docker.serve(string(container))
+
+			report := x.stale(t)
+			if !strings.HasPrefix(report.InUseEvidence, "complete") {
+				t.Fatalf("in-use evidence = %q", report.InUseEvidence)
+			}
+			if _, _, ok := staleListed(report, x.source); !ok {
+				t.Fatalf("idle unused item missing: %+v", report.Groups)
+			}
+			if _, entry, ok := staleListed(report, compose); ok {
+				t.Fatalf("compose working_dir of a %s container listed as not in use: %+v", state, entry)
+			}
+			if report.Counts.InUse != 1 || report.Counts.Listed != 1 {
+				t.Fatalf("counts = %+v, want 1 in use, 1 listed", report.Counts)
+			}
+			if code, stderr := x.reply(t, "release", compose, "--role", "coordinator"); code == ExitOK || !strings.Contains(stderr, "in use") {
+				t.Fatalf("release of a compose working_dir: exit=%d %s", code, stderr)
+			}
+
+			docker.serve("[]")
+			report = x.stale(t)
+			if _, _, ok := staleListed(report, compose); !ok {
+				t.Fatalf("idle directory without a container missing: %+v", report.Groups)
+			}
+			if report.Counts.InUse != 0 || report.Counts.Listed != 2 {
+				t.Fatalf("counts = %+v, want 0 in use, 2 listed", report.Counts)
+			}
+		})
+	}
 }
