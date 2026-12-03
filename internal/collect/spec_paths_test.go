@@ -98,7 +98,8 @@ func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 		"customers'/rules.md", "nbsp/rules.md", "kv/rules.md", long+"/", "from-description/", "ordinary/rules.md", "leading/",
 		"quoted-target/", "quoted-target\"/", "future/", "tick/", "tock`ed/rules.md", "tock/", "url-only/rules.md",
 		"file-url/rules.md", "literal /", "shadow/rules.md", "second/rules.md", "url-query/rules.md", "notfile/rules.md",
-		"percent encoded/rules.md", "padded/", "padded /")
+		"percent encoded/rules.md", "padded/", "padded /", "emph-victim/rules.md", "adj-local/rules.md", "dash-quoted/",
+		"dash-second/rules.md", "rel./", "rel/", "padded2/", "padded2 /", "pct two/rules.md")
 	spec := "stages:\n" +
 		"  - cmd: bash \"$OUT/run.sh\" \"$description/x.sh\"\n" +
 		"  - agent: omp\n" +
@@ -116,6 +117,9 @@ func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 		"      One name: \"W/literal /W/shadow/rules.md\".\n" +
 		"      [remote](https://example.invalid/search?path=W/url-query/rules.md) and notfile:///W/notfile/rules.md;\n" +
 		"      (file:///W/percent%20encoded/rules.md#top) and ` W/padded ` too.\n" +
+		"      See **https:/W/emph-victim/rules.md** and [remote](https://example.invalid/)[local](W/adj-local/rules.md).\n" +
+		"      Read \"W/dash-quoted\"\u2014then W/dash-second/rules.md and finally \"done\".\n" +
+		"      [release](<file:///W/rel.>), **` W/padded2 `** and <file:W/pct%20two/rules.md#top>.\n" +
 		"description: W/from-description\n"
 	spec = strings.ReplaceAll(spec, "///W/", "//W/")
 	spec = strings.ReplaceAll(spec, "W/", w+"/")
@@ -134,14 +138,16 @@ func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 		"cost$5[a].md", "from-description", "padded span/rules.md", "tick`ed/notes.md", "release[1]", "linked-notes/rules.md",
 		"customers'/rules.md", "release.assets/rules.md", "kv/rules.md", "nbsp/rules.md", long, "ordinary/rules.md", "leading",
 		"quoted-target", "future.v2", "tock`ed/rules.md", "file-url/rules.md", "literal /" + w + "/shadow/rules.md",
-		"second/rules.md", "percent encoded/rules.md", "padded"} {
+		"second/rules.md", "percent encoded/rules.md", "padded", "adj-local/rules.md", "dash-quoted", "dash-second/rules.md",
+		"rel.", "padded2", "pct two/rules.md"} {
 		if !exact[filepath.Join(w, want)] {
 			t.Errorf("missing %q from the prose", want)
 		}
 	}
 	for _, wrong := range []string{"release", "quoted-target\"", "future", "from-prose/run.sh", "from-description/x.sh",
 		"tick", "tock", "url-only/rules.md", "url-only", "shadow/rules.md", "shadow", "literal ", "url-query/rules.md",
-		"url-query", "notfile/rules.md", "notfile", "padded ", "percent%20encoded"} {
+		"url-query", "notfile/rules.md", "notfile", "padded ", "percent%20encoded", "emph-victim/rules.md", "emph-victim",
+		"rel", "padded2 "} {
 		if exact[filepath.Join(w, wrong)] {
 			t.Errorf("prose produced %q", wrong)
 		}
@@ -203,7 +209,9 @@ func TestProsePathsFindsEmbeddedPathsProperty(t *testing.T) {
 			close = open
 			runes = slices.DeleteFunc(slices.Clone(nameRunes), func(r rune) bool { return string(r) == open })
 		} else if strings.Contains(open, "`") {
-			// A code span ends at its closing backtick run.
+			// A code span ends at its closing backtick run, after its
+			// padding: its names never hold a backtick.
+			close = " " + strings.TrimSpace(open)
 			runes = slices.DeleteFunc(slices.Clone(nameRunes), func(r rune) bool { return r == '`' })
 		}
 		root := t.TempDir()
