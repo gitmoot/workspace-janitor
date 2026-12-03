@@ -14,8 +14,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 	"github.com/gitmoot/workspace-janitor/internal/core"
@@ -751,8 +749,8 @@ const (
 	// specLiteral fields name one file the caller resolves itself.
 	specLiteral specField = iota + 1
 	// specProse fields are text for a person or an agent, never run by a
-	// shell: only literal absolute paths written in them count, and quotes,
-	// backticks or $ in them are ordinary characters.
+	// shell: they are not read at all, so they name no path, set no
+	// variable and leave nothing unresolved.
 	specProse
 )
 
@@ -774,302 +772,6 @@ func specFieldOf(fields map[string]specField, parent, key string) specField {
 		return 0
 	}
 	return fields[strings.ToLower(key)]
-}
-
-// proseStop reports whether r may end a path component written in prose:
-// any Unicode space, or a quote, backtick, bracket or punctuation mark.
-// Each may also be part of a real name.
-func proseStop(r rune) bool {
-	return unicode.IsSpace(r) || strings.ContainsRune("`'\"()[]{}<>,;:!?.", r)
-}
-
-// proseStart reports whether r, the rune before a "/", lets a path start
-// there: a stop rune or "=" (key=/path), but not a letter or digit, so
-// TikTok/Reels names no path.
-func proseStart(r rune) bool {
-	return proseStop(r) || r == '='
-}
-
-// maxNameBytes is the longest file name (NAME_MAX): no real component is
-// longer, which bounds the cuts tried for one component.
-const maxNameBytes = 255
-
-// prosePaths returns the absolute paths prose names, read as written: no
-// expansion, so $, *, [ and backslashes are ordinary characters. A path
-// starts at a "/" at the start of a line or after a stop rune or "=".
-//
-// A URL (scheme://..., or file:...) runs to the next space or URL
-// delimiter (see proseURL): nothing in it is a local path, except a file
-// URL with no host or localhost, which names its decoded path.
-//
-// A path that opens a Markdown code span or a quoted string is taken whole
-// up to its closer, existing or not, and the scan resumes after the closer
-// (see codeSpans and proseQuoted). Otherwise where each component ends is ambiguous
-// (a name may hold spaces, quotes, brackets or dots), so the filesystem
-// decides: component by component, the longest cut at a stop rune, or up
-// to the next "/" or end of line, that names an existing entry is taken,
-// and the path continues past a "/" only from a whole component. Once a
-// component exists under no cut, its cuts (at most NAME_MAX bytes) are
-// returned under the existing directory: they name nothing yet, so they
-// protect only that directory.
-func prosePaths(text string) []string {
-	var paths []string
-	for line := range strings.SplitSeq(text, "\n") {
-		spans := codeSpans(line)
-		for i := 0; i < len(line); i++ {
-			if line[i] != '/' {
-				continue
-			}
-			before, _ := utf8.DecodeLastRuneInString(line[:i])
-			if i > 0 && !proseStart(before) {
-				continue
-			}
-			if span, ok := spans[i]; ok {
-				paths = append(paths, span.path)
-				i = span.end - 1
-				continue
-			}
-			if named, next, ok := proseURL(line, i); ok {
-				paths = append(paths, named...)
-				i = next - 1
-				continue
-			}
-			if path, next, ok := proseQuoted(line, i); ok && strings.Trim(path, "/") != "" {
-				paths = append(paths, path)
-				i = next - 1
-				continue
-			}
-			paths = append(paths, prosePathAt(line[i:])...)
-		}
-	}
-	return paths
-}
-
-// proseURL reports whether the "/" at line[i] follows a URL scheme: any
-// scheme followed by "//", or "file:". It returns the local path a
-// hostless or localhost file URL names, decoded, without query or
-// fragment, and the index just past the URL (see proseURLEnd). Within
-// angle brackets the URL is taken as written; otherwise trailing sentence
-// punctuation is dropped only when the path with it does not exist and the
-// path without it does (with neither existing, both are returned).
-func proseURL(line string, i int) ([]string, int, bool) {
-	if i < 2 || line[i-1] != ':' {
-		return nil, 0, false
-	}
-	start := i - 1
-	for start > 0 && (isASCIIAlnum(line[start-1]) || strings.IndexByte("+-.", line[start-1]) >= 0) {
-		start--
-	}
-	for start < i-1 && !isASCIIAlpha(line[start]) {
-		start++
-	}
-	scheme := line[start : i-1]
-	file := strings.EqualFold(scheme, "file")
-	if scheme == "" || (!file && !strings.HasPrefix(line[i:], "//")) {
-		return nil, 0, false
-	}
-	end, bounded := proseURLEnd(line, start, i)
-	if !file {
-		return nil, end, true
-	}
-	tokens := []string{line[start:end]}
-	if !bounded {
-		tokens = append(tokens, strings.TrimRight(line[start:end], ".,;:!?'*"))
-	}
-	var named []string
-	for _, token := range tokens {
-		u, err := url.Parse(token)
-		if err != nil || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) || !strings.HasPrefix(u.Path, "/") || slices.Contains(named, u.Path) {
-			continue
-		}
-		if _, err := os.Lstat(u.Path); err == nil || bounded {
-			return []string{u.Path}, end, true
-		}
-		named = append(named, u.Path)
-	}
-	return named, end, true
-}
-
-// proseURLEnd returns where the URL whose scheme starts at line[start]
-// ends, and whether its end is explicit. A URL right after "<" (a Markdown
-// angle-bracket destination or autolink) ends at the next ">". Otherwise
-// it ends at a space or one of <>"`], or at a ")" with no "(" open in the
-// URL (a Markdown destination may hold balanced parentheses); a bracketed
-// IPv6 authority ("//[::1]") is part of the URL.
-func proseURLEnd(line string, start, i int) (int, bool) {
-	if start > 0 && line[start-1] == '<' {
-		if end := strings.IndexByte(line[i:], '>'); end >= 0 {
-			return i + end, true
-		}
-	}
-	j := i
-	if strings.HasPrefix(line[i:], "//[") {
-		if end := strings.IndexByte(line[i:], ']'); end >= 0 {
-			j = i + end + 1
-		}
-	}
-	depth := 0
-	for ; j < len(line); j++ {
-		switch c := line[j]; {
-		case c == '(':
-			depth++
-		case c == ')':
-			if depth == 0 {
-				return j, false
-			}
-			depth--
-		case c < utf8.RuneSelf && (unicode.IsSpace(rune(c)) || strings.IndexByte("<>\"`]", c) >= 0):
-			return j, false
-		case c >= utf8.RuneSelf:
-			if r, _ := utf8.DecodeRuneInString(line[j:]); unicode.IsSpace(r) {
-				return j, false
-			}
-		}
-	}
-	return len(line), false
-}
-
-func isASCIIAlpha(b byte) bool { return 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z' }
-
-func isASCIIAlnum(b byte) bool { return isASCIIAlpha(b) || '0' <= b && b <= '9' }
-
-// codeSpan is the path a Markdown code span holds and the index just past
-// its closing backtick run.
-type codeSpan struct {
-	path string
-	end  int
-}
-
-// codeSpans pairs the backtick runs of line as Markdown does: a run of n
-// backticks opens a span that the next run of exactly n closes (runs of
-// other lengths inside are content); with no such run it is literal text.
-// Content that starts and ends with a space, and is not only spaces, drops
-// one space on each side. It returns the spans whose content is an
-// absolute path, keyed by the index of that path's leading "/". Runs are
-// indexed by length, so pairing costs O(r log r) for r runs.
-func codeSpans(line string) map[int]codeSpan {
-	first := strings.IndexByte(line, '`')
-	if first < 0 {
-		return nil
-	}
-	var starts, widths []int
-	byWidth := map[int][]int{}
-	for j := first; ; {
-		width := len(line[j:]) - len(strings.TrimLeft(line[j:], "`"))
-		starts, widths = append(starts, j), append(widths, width)
-		byWidth[width] = append(byWidth[width], j)
-		next := strings.IndexByte(line[j+width:], '`')
-		if next < 0 {
-			break
-		}
-		j += width + next
-	}
-	var spans map[int]codeSpan
-	for r := 0; r < len(starts); {
-		open, n := starts[r], widths[r]
-		if escapes := open - len(strings.TrimRight(line[:open], `\`)); escapes%2 == 1 {
-			open, n = open+1, n-1 // a backslash-escaped backtick is literal
-		}
-		same := byWidth[n]
-		k, _ := slices.BinarySearch(same, open+n)
-		if n == 0 || k == len(same) {
-			r++
-			continue
-		}
-		closer := same[k]
-		content, at := line[open+n:closer], open+n
-		if len(content) >= 2 && content[0] == ' ' && content[len(content)-1] == ' ' && strings.Trim(content, " ") != "" {
-			content, at = content[1:len(content)-1], at+1
-		}
-		if strings.HasPrefix(content, "/") && strings.Trim(content, "/") != "" {
-			if spans == nil {
-				spans = map[int]codeSpan{}
-			}
-			spans[at] = codeSpan{path: content, end: closer + n}
-		}
-		r, _ = slices.BinarySearch(starts, closer+n)
-	}
-	return spans
-}
-
-// proseQuoted reads the path at line[i] when it opens a quoted string: the
-// path, the index just past the closing quote, and whether one was found.
-// The opening quote must not follow a letter or digit, so an apostrophe
-// inside a name opens nothing. The string closes at the next same quote
-// unless a letter, digit, "/" or another quote follows it; only that first
-// candidate is tried, so each opener costs at most the distance to it.
-func proseQuoted(line string, i int) (string, int, bool) {
-	if i == 0 || (line[i-1] != '"' && line[i-1] != '\'') {
-		return "", 0, false
-	}
-	quote := line[i-1]
-	if r, _ := utf8.DecodeLastRuneInString(line[:i-1]); i > 1 && (unicode.IsLetter(r) || unicode.IsDigit(r)) {
-		return "", 0, false
-	}
-	j := strings.IndexByte(line[i:], quote)
-	if j < 0 {
-		return "", 0, false
-	}
-	j += i
-	after, _ := utf8.DecodeRuneInString(line[j+1:])
-	if j+1 < len(line) && (unicode.IsLetter(after) || unicode.IsDigit(after) || strings.ContainsRune("/\"'`", after)) {
-		return "", 0, false
-	}
-	return line[i:j], j + 1, true
-}
-
-// prosePathAt reads the unquoted path that starts at the "/" opening line
-// (see prosePaths). Repeated separators are one, as for the kernel.
-func prosePathAt(line string) []string {
-	dir := ""
-	for strings.HasPrefix(line, "/") {
-		segment := line[1:]
-		if end := strings.IndexByte(segment, '/'); end >= 0 {
-			segment = segment[:end]
-		}
-		if segment == "" {
-			line = line[1:]
-			continue
-		}
-		var cuts []int
-		for j, r := range segment {
-			if j > maxNameBytes {
-				break
-			}
-			if j > 0 && proseStop(r) {
-				cuts = append(cuts, j)
-			}
-		}
-		if len(segment) <= maxNameBytes {
-			cuts = append(cuts, len(segment))
-		}
-		chosen := -1
-		for k := len(cuts) - 1; k >= 0; k-- {
-			if _, err := os.Lstat(dir + "/" + segment[:cuts[k]]); err == nil {
-				chosen = cuts[k]
-				break
-			}
-		}
-		if chosen < 0 {
-			var paths []string
-			for _, cut := range cuts {
-				paths = append(paths, dir+"/"+segment[:cut])
-			}
-			if dir != "" {
-				paths = append(paths, dir)
-			}
-			return paths
-		}
-		dir += "/" + segment[:chosen]
-		if chosen < len(segment) {
-			break
-		}
-		line = line[1+chosen:]
-	}
-	if dir == "" {
-		return nil
-	}
-	return []string{dir}
 }
 
 // stagehandSpecRefs extracts the references of one stagehand spec and folds
@@ -1113,7 +815,7 @@ func stagehandSpecRefs(spec, detail string, runtime map[string]string, runsDir, 
 		noteUnreadable(report, fmt.Sprintf("%s uses paths that cannot be resolved: %s", label, strings.Join(unresolved, " ")))
 	}
 	for _, ref := range found {
-		if ref.literal || !strings.Contains(ref.Path, stagehandRunPlaceholder) {
+		if !strings.Contains(ref.Path, stagehandRunPlaceholder) {
 			refs = append(refs, ref)
 			continue
 		}
@@ -1402,9 +1104,8 @@ func readDirBudgeted(ctx context.Context, dir string, budget *int, visit func(os
 //     treat the whole source as unknown.
 //
 // fields names fields that are not shell text: specLiteral fields the
-// caller resolves itself, literally, and specProse fields, whose literal
-// absolute paths count but which never set a variable or leave a path
-// unresolved.
+// caller resolves itself, literally, and specProse fields, which are not
+// read at all.
 func specPathReferences(spec, signal, detail string, runtime map[string]string, fields map[string]specField) ([]Reference, []string, error) {
 	var docs []any
 	decoder := yaml.NewDecoder(strings.NewReader(spec))
@@ -1466,12 +1167,10 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	// spelling, before any expansion or in a substituted value, has a "."
 	// or ".." component.
 	var currentDotted bool
-	// emit records one reference. A literal path, written as is in prose,
-	// is never run-dependent or unclean, however spelled.
-	emit := func(path string, literal bool) {
+	emit := func(path string) {
 		if p := filepath.Clean(path); filepath.IsAbs(p) && p != "/" {
 			refs = append(refs, Reference{Path: p, Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: signal, Detail: detail, specKey: currentKey,
-				unclean: !literal && (currentDotted || path != p), literal: literal})
+				unclean: currentDotted || path != p})
 		}
 	}
 	// add applies the shell's pathname expansions to one candidate: braces,
@@ -1484,7 +1183,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			return
 		}
 		for _, path := range paths {
-			emit(path, false)
+			emit(path)
 		}
 	}
 	consider := func(word string) {
@@ -1520,12 +1219,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, _ bool) {
 		currentKey = key
 		switch specFieldOf(fields, parent, key) {
-		case specLiteral:
-			return
-		case specProse:
-			for _, path := range prosePaths(value) {
-				emit(path, true)
-			}
+		case specLiteral, specProse:
 			return
 		}
 		if whole := strings.TrimSpace(value); !commandKeys[strings.ToLower(key)] && strings.HasPrefix(whole, "/") && !strings.Contains(whole, "\n") {
