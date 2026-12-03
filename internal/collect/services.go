@@ -758,6 +758,13 @@ const (
 	// variable its key declares, and its value is searched for paths but is
 	// not shell text, so a NAME=value word in it sets nothing.
 	specEnv
+	// specEnvList fields hold the items of an env list (env: [NAME=value]):
+	// each item sets NAME to everything after its first "=", spaces
+	// included. A scalar under the same key (env: NAME=value) sets nothing.
+	specEnvList
+	// specCommand fields are shell commands (commandKeys): their words are
+	// paths, and their NAME=value words set variables.
+	specCommand
 )
 
 // stagehandFields are the stagehand spec fields that are not shell text:
@@ -772,12 +779,22 @@ var stagehandFields = map[string]specField{
 
 // specFieldOf classifies the value of key in a map that sits under parent.
 // An entry of an env map is an environment variable whatever its name, so
-// it is never a literal or prose field.
+// it is never a literal, prose or command field; fields overrides the
+// command and env-list defaults.
 func specFieldOf(fields map[string]specField, parent, key string) specField {
 	if isEnvMap(parent) {
 		return specEnv
 	}
-	return fields[strings.ToLower(key)]
+	if field := fields[strings.ToLower(key)]; field != 0 {
+		return field
+	}
+	if commandKeys[strings.ToLower(key)] {
+		return specCommand
+	}
+	if isEnvMap(key) {
+		return specEnvList
+	}
+	return 0
 }
 
 // isEnvMap reports whether a map under key parent is an environment map,
@@ -1104,8 +1121,10 @@ func readDirBudgeted(ctx context.Context, dir string, budget *int, visit func(os
 //     honoured; whitespace and ; & | < > ( ) separate words). A quoted word
 //     that is itself a command (sh -c '...') is split again.
 //   - Variables are expanded from what the spec states: NAME=value words
-//     anywhere in it, string entries of YAML maps (env: blocks), and
-//     ${NAME:-default} fallbacks. HOME is the janitor's own HOME: pipelines
+//     in command fields, env map entries (env: {NAME: value}), env list
+//     items (env: [NAME=value], the whole rest after "="), and
+//     ${NAME:-default} fallbacks. No other value sets a variable. HOME is
+//     the janitor's own HOME: pipelines
 //     on this host run as the same user. runtime adds variables the runner
 //     itself sets.
 //   - Each expanded word counts, as does the value after every = and each
@@ -1156,29 +1175,24 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	for name, value := range runtime {
 		setVar(name, value)
 	}
-	// One classification gate for both discovery rules: only an env map
-	// entry binds its key, and only a command value (commandKeys) or an
-	// env list item (env: [NAME=value]) binds a NAME=value word. A literal
-	// or prose field and any other value (cwd: /x, even a directory named
-	// like NAME=value) bind nothing.
+	// One classification gate for every binding rule (see specField).
 	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, entry bool) {
 		switch specFieldOf(fields, parent, key) {
-		case specLiteral, specProse:
-			return
 		case specEnv:
 			if entry {
 				setVar(key, value)
 			}
-			return
-		}
-		if !commandKeys[strings.ToLower(key)] && !isEnvMap(key) {
-			return
-		}
-		forEachWord(value, 0, func(word string) {
-			if name, val, ok := strings.Cut(word, "="); ok {
+		case specEnvList:
+			if name, val, ok := strings.Cut(value, "="); ok && !entry {
 				setVar(name, val)
 			}
-		})
+		case specCommand:
+			forEachWord(value, 0, func(word string) {
+				if name, val, ok := strings.Cut(word, "="); ok {
+					setVar(name, val)
+				}
+			})
+		}
 	})
 	var refs []Reference
 	var unresolved []string
@@ -1236,13 +1250,22 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	// A path field's whole value is one path and may contain spaces
 	// (cwd: /a b). A command field is shell text: only its words count, or a
 	// whole command line would be read as one long path.
-	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, _ bool) {
+	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, entry bool) {
 		currentKey = key
 		switch specFieldOf(fields, parent, key) {
 		case specLiteral, specProse:
 			return
+		case specEnvList:
+			// An item's value is one word, spaces included.
+			if _, val, ok := strings.Cut(value, "="); ok && !entry {
+				consider(val)
+				return
+			}
+		case specCommand:
+			forEachWord(value, 0, consider)
+			return
 		}
-		if whole := strings.TrimSpace(value); !commandKeys[strings.ToLower(key)] && strings.HasPrefix(whole, "/") && !strings.Contains(whole, "\n") {
+		if whole := strings.TrimSpace(value); strings.HasPrefix(whole, "/") && !strings.Contains(whole, "\n") {
 			consider(whole)
 		}
 		forEachWord(value, 0, consider)
