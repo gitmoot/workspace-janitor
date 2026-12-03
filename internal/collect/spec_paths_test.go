@@ -153,12 +153,73 @@ func TestSpecPathReferencesFileURLsAndPathListsProtect(t *testing.T) {
 	}
 }
 
-// Seeded property pass over URL, file URL and PATH values in env lists and
-// commands: remote URLs never leave the spec unresolved or protect a path,
-// and the file URL and PATH directories mixed in are always protected.
+// File URL forms curl reads locally protect their path; decoded bytes are
+// literal, never a glob; an env map PATH is a path list like PATH=...
+func TestSpecPathReferencesLocalFileURLForms(t *testing.T) {
+	for spec, want := range map[string]string{
+		"stages:\n  - cmd: curl file://127.0.0.1/work/workspace-bin/nightly\n":  "/work/workspace-bin/nightly",
+		"stages:\n  - cmd: curl file:/work/workspace-bin/nightly\n":             "/work/workspace-bin/nightly",
+		"stages:\n  - cmd: curl file:///work/workspace-bin/a%3Fb\n":             "/work/workspace-bin/a?b",
+		"env:\n  PATH: 'bin://work/workspace-bin'\nstages:\n  - cmd: nightly\n": "/work/workspace-bin",
+	} {
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		if err != nil || len(unresolved) != 0 {
+			t.Errorf("%q: unresolved = %q, err = %v", spec, unresolved, err)
+			continue
+		}
+		if !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == want }) {
+			t.Errorf("%q: refs = %+v, want %s", spec, refs, want)
+		}
+	}
+}
+
+// A path spelled through a symlink protects where the kernel lands, with
+// a ".." applied after the symlink is followed.
+func TestSpecPathReferencesFollowSymlinks(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkout := filepath.Join(base, "checkout")
+	if err := os.MkdirAll(filepath.Join(checkout, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "input"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(base, "outside")
+	if err := os.Mkdir(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(checkout, filepath.Join(outside, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(checkout, "sub"), filepath.Join(outside, "current")); err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range []string{
+		"stages:\n  - cmd: curl --url=file://" + outside + "/alias/input\n",
+		"stages:\n  - cmd: curl file://" + outside + "/current/%2e%2e/input\n",
+		"stages:\n  - cmd: cat " + outside + "/alias/input\n",
+	} {
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		if err != nil || len(unresolved) != 0 {
+			t.Errorf("%q: unresolved = %q, err = %v", spec, unresolved, err)
+			continue
+		}
+		if !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == filepath.Join(checkout, "input") }) {
+			t.Errorf("%q: refs = %+v, want %s", spec, refs, filepath.Join(checkout, "input"))
+		}
+	}
+}
+
+// Seeded property pass over network URL, file URL and PATH values in env
+// lists and commands: network URLs never leave the spec unresolved or
+// protect a path, and the file URL and PATH directories mixed in are
+// always protected.
 func TestSpecPathReferencesURLProperty(t *testing.T) {
 	rng := rand.New(rand.NewPCG(2026, 12))
-	schemes := []string{"https", "http", "s3", "git+ssh", "ftp", "bin"}
+	schemes := []string{"https", "http", "s3", "git+ssh", "ftp", "redis"}
 	hosts := []string{"example.invalid", "[::1]", "[::1]:8080", "user:pw@host:22", "10.0.0.1:9000"}
 	pieces := []string{"/v1", "/assets/*.js", "?pattern=/assets/*.js", "?redirect=/work/elsewhere/nightly", "#/x", "?a=b=c", "/x:y", "/[a]", "?q=*", "/a%20b"}
 	pick := func(list []string) string { return list[rng.IntN(len(list))] }
@@ -202,6 +263,95 @@ func TestSpecPathReferencesURLProperty(t *testing.T) {
 		if !protected {
 			t.Fatalf("%q: refs = %+v, want %s", spec, refs, dir)
 		}
+	}
+}
+
+// An unknown URL scheme reaches something unknown: the spec is unresolved.
+func TestSpecPathReferencesUnknownURLIsUnresolved(t *testing.T) {
+	for _, spec := range []string{
+		"stages:\n  - cmd: fetch --src=vault://work/workspace-bin\n",
+		"env:\n  - SRC=file://fileserver/work/workspace-bin\nstages:\n  - cmd: nightly\n",
+		"stages:\n  - cmd: open file:relative/x\n",
+	} {
+		if _, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields); err != nil || len(unresolved) == 0 {
+			t.Errorf("%q: unresolved = %q, err = %v; want unresolved", spec, unresolved, err)
+		}
+	}
+}
+
+// Seeded property pass (jarvis 603644): whatever spelling and delivery a
+// spec uses to reach a live workspace (plain, through a symlink, "..",
+// file URLs, quotes, env maps and lists, PATH, sh -c, URLs around it),
+// the workspace is protected or the spec is unresolved. Never neither.
+func TestSpecPathReferencesNeverHideAWorkspace(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := filepath.Join(base, "work space", "checkout")
+	for _, dir := range []string{filepath.Join(ws, "sub"), filepath.Join(base, "links")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(ws, "run.sh"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "links", "alias")
+	current := filepath.Join(base, "links", "current")
+	for link, target := range map[string]string{alias: ws, current: filepath.Join(ws, "sub")} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	escape := func(p string) string { return strings.ReplaceAll(p, " ", "%20") }
+	rng := rand.New(rand.NewPCG(603644, 2026))
+	pick := func(list []string) string { return list[rng.IntN(len(list))] }
+	paths := []string{ws + "/run.sh", alias + "/run.sh", current + "/../run.sh", ws, alias, current + "/.."}
+	noise := []string{"", "cd /tmp && ", "curl https://example.invalid/?x=1 && ", "API=https://h/v1?q=/a/*.js "}
+	unresolvedCases := 0
+	for i := range 400 {
+		path := pick(paths)
+		url := pick([]string{"file://", "file://localhost", "file://127.0.0.1", "file:"}) + escape(path)
+		if strings.Contains(path, "/..") && rng.IntN(2) == 0 {
+			url = strings.ReplaceAll(url, "..", "%2e%2e")
+		}
+		var spec string
+		switch rng.IntN(8) {
+		case 0:
+			spec = fmt.Sprintf("stages:\n  - cmd: %q\n", pick(noise)+"bash '"+path+"'")
+		case 1:
+			spec = fmt.Sprintf("stages:\n  - cmd: %q\n", pick(noise)+`bash "`+path+`"`)
+		case 2:
+			spec = fmt.Sprintf("env:\n  WS: %q\nstages:\n  - cmd: %q\n", path, pick(noise)+`bash "$WS"`)
+		case 3:
+			spec = fmt.Sprintf("env:\n  - %q\nstages:\n  - cmd: %q\n", "WS="+path, pick(noise)+`bash "${WS}/x"`)
+		case 4:
+			spec = fmt.Sprintf("env:\n  - %q\nstages:\n  - cmd: run.sh\n", "PATH=/usr/bin:"+path)
+		case 5:
+			spec = fmt.Sprintf("stages:\n  - cmd: %q\n", pick(noise)+"curl '--url="+url+"'")
+		case 6:
+			spec = fmt.Sprintf("env:\n  - %q\nstages:\n  - cmd: nightly\n", "SRC="+url)
+		default:
+			spec = fmt.Sprintf("stages:\n  - cmd: %q\n", pick(noise)+`sh -c "cat '`+path+`'"`)
+		}
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		if err != nil {
+			t.Fatalf("%q: %v", spec, err)
+		}
+		if len(unresolved) > 0 {
+			unresolvedCases++
+			t.Logf("case %d %q: unresolved %q", i, spec, unresolved)
+			continue
+		}
+		if !slices.ContainsFunc(refs, func(ref Reference) bool { return core.PathWithin(ref.Path, ws) }) {
+			t.Fatalf("case %d %q: refs = %+v, want protection of %s", i, spec, refs, ws)
+		}
+	}
+	// Every generated form is resolvable: a pass that only went unresolved
+	// would prove nothing.
+	if unresolvedCases != 0 {
+		t.Fatalf("%d of 400 cases were unresolved, want 0", unresolvedCases)
 	}
 }
 

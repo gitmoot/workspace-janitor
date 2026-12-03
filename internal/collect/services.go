@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/user"
@@ -14,8 +15,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/BurntSushi/toml"
+	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
 	"gopkg.in/yaml.v3"
 )
@@ -1216,9 +1219,20 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	// or ".." component.
 	var currentDotted bool
 	emit := func(path string) {
-		if p := filepath.Clean(path); filepath.IsAbs(p) && p != "/" {
-			refs = append(refs, Reference{Path: p, Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: signal, Detail: detail, specKey: currentKey,
-				unclean: currentDotted || path != p})
+		p := filepath.Clean(path)
+		if !filepath.IsAbs(p) || p == "/" {
+			return
+		}
+		refs = append(refs, Reference{Path: p, Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: signal, Detail: detail, specKey: currentKey,
+			unclean: currentDotted || path != p})
+		// The program opens the spelled path, so the kernel follows its
+		// symlinks: protect where it really lands too. Where that cannot
+		// be established, the spec may reach anything: unresolved.
+		real, ok := realSpelledPath(path)
+		if !ok {
+			unresolved = append(unresolved, path)
+		} else if real != p && real != "/" {
+			refs = append(refs, Reference{Path: real, Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: signal, Detail: detail + " (through " + p + ")", specKey: currentKey})
 		}
 	}
 	// add applies the shell's pathname expansions to one candidate: braces,
@@ -1250,9 +1264,13 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			// turn; name is the text before that "=".
 			seg, name, inValue := expanded, "", false
 			for {
-				if local, isURL := urlLocalPath(seg); isURL && !pathListName.MatchString(name) {
-					if local != "" {
-						add(local)
+				if kind, local := classifyURL(seg); kind != notURL && !isPathListName(name) {
+					switch kind {
+					case localFileURL:
+						// Percent-decoded bytes, never a shell pattern.
+						emit(local)
+					case unknownURL:
+						unresolved = append(unresolved, seg)
 					}
 					break
 				}
@@ -1278,6 +1296,12 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 		switch specFieldOf(fields, parent, key, origin) {
 		case specLiteral, specProse:
 			return
+		case specEnv:
+			// env: {PATH: ...} declares the same list as PATH=... does.
+			if isPathListName(key) {
+				consider(key + "=" + value)
+				return
+			}
 		case specEnvList:
 			// One word, spaces included: consider still takes the value
 			// after each = and every :-separated part (PATH=/a:/b).
@@ -1299,9 +1323,6 @@ var (
 	shellName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	// urlScheme matches the start of a URL (RFC 3986 scheme then //).
 	urlScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
-	// pathListName matches a variable that holds a :-separated directory
-	// list (PATH, LD_LIBRARY_PATH, PYTHONPATH, ...).
-	pathListName = regexp.MustCompile(`^(?:[A-Za-z_][A-Za-z0-9_]*)?PATH$`)
 	// shellParam matches ${NAME}, ${NAME:-default}, ${NAME-default},
 	// ${NAME:=default} and $NAME.
 	shellParam = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-=]([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
@@ -1309,27 +1330,105 @@ var (
 	unresolvedExpansion = regexp.MustCompile("\\$|`")
 )
 
-// urlLocalPath reports whether s is a URL and, for a file URL on this host
-// (file:///p, file://localhost/p), the path it names. A remote URL names
-// no host path; its query and fragment are not paths either.
-func urlLocalPath(s string) (string, bool) {
-	if !urlScheme.MatchString(s) {
-		return "", false
+// isPathListName reports whether name is a variable holding a :-separated
+// directory list (PATH, LD_LIBRARY_PATH, PYTHONPATH, ...).
+func isPathListName(name string) bool {
+	return shellName.MatchString(name) && strings.HasSuffix(name, "PATH")
+}
+
+// urlKind classifies a scheme://... (or file:) value.
+type urlKind int
+
+const (
+	notURL urlKind = iota
+	// networkURL names a resource on a network service, never a host path.
+	networkURL
+	// localFileURL is a file URL on this host; it names its path.
+	localFileURL
+	// unknownURL is any other URL: what it reaches is unknown.
+	unknownURL
+)
+
+// networkSchemes are URL schemes whose target is a network service.
+var networkSchemes = map[string]bool{
+	"http": true, "https": true, "ws": true, "wss": true, "ftp": true, "ftps": true, "sftp": true, "ssh": true,
+	"git": true, "git+ssh": true, "git+https": true, "s3": true, "gs": true, "postgres": true, "postgresql": true,
+	"mysql": true, "redis": true, "rediss": true, "mongodb": true, "mongodb+srv": true, "amqp": true, "amqps": true,
+	"smtp": true, "smtps": true, "imap": true, "imaps": true, "ldap": true, "ldaps": true, "tcp": true, "udp": true,
+	"grpc": true, "nats": true, "kafka": true, "docker": true, "oci": true, "rtmp": true, "rtsp": true,
+}
+
+// classifyURL reports what kind of URL s is and, for a file URL on this
+// host (file:/p, file:///p, file://localhost/p, file://127.0.0.1/p,
+// file://[::1]/p), the percent-decoded path it names. A network URL names
+// no host path (its query and fragment are not paths either); a file URL
+// for another host, a relative file URL and an unknown scheme are
+// unknown, never silently empty.
+func classifyURL(s string) (urlKind, string) {
+	if len(s) < 5 || !strings.EqualFold(s[:5], "file:") {
+		if !urlScheme.MatchString(s) {
+			return notURL, ""
+		}
+		scheme, _, _ := strings.Cut(s, "://")
+		if networkSchemes[strings.ToLower(scheme)] {
+			return networkURL, ""
+		}
+		return unknownURL, ""
 	}
-	scheme, rest, _ := strings.Cut(s, "://")
-	if !strings.EqualFold(scheme, "file") {
-		return "", true
+	path := s[5:]
+	if authority, ok := strings.CutPrefix(path, "//"); ok {
+		host, rest, _ := strings.Cut(authority, "/")
+		switch strings.ToLower(host) {
+		case "", "localhost", "127.0.0.1", "[::1]":
+		default:
+			return unknownURL, ""
+		}
+		path = "/" + rest
 	}
-	host, path, _ := strings.Cut(rest, "/")
-	if host != "" && !strings.EqualFold(host, "localhost") {
-		return "", true
+	if !strings.HasPrefix(path, "/") {
+		return unknownURL, ""
 	}
-	path, _, _ = strings.Cut("/"+path, "?")
+	path, _, _ = strings.Cut(path, "?")
 	path, _, _ = strings.Cut(path, "#")
 	if unescaped, err := url.PathUnescape(path); err == nil {
 		path = unescaped
 	}
-	return path, true
+	return localFileURL, path
+}
+
+// realSpelledPath is where the kernel lands when it opens path as spelled:
+// a symlink is followed before a ".." after it is applied. real is "" when
+// the open cannot succeed (a missing directory or a non-directory on the
+// way). A path that does not exist resolves through its existing part
+// (config.ResolvePath), after the part up to its last ".." is resolved
+// the kernel's way. ok is false when the landing place cannot be
+// established: an unreadable component, a symlink loop, too many links.
+func realSpelledPath(path string) (real string, ok bool) {
+	real, err := filepath.EvalSymlinks(path)
+	switch {
+	case err == nil:
+		return real, true
+	case errors.Is(err, syscall.ENOTDIR):
+		return "", true
+	case !errors.Is(err, fs.ErrNotExist):
+		return "", false
+	}
+	parts := strings.Split(path, "/")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if parts[i] != ".." {
+			continue
+		}
+		base, err := filepath.EvalSymlinks(strings.Join(parts[:i+1], "/"))
+		switch {
+		case err == nil:
+			return config.ResolvePath(filepath.Join(base, strings.Join(parts[i+1:], "/")))
+		case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+			return "", true
+		default:
+			return "", false
+		}
+	}
+	return config.ResolvePath(path)
 }
 
 // forEachWord calls visit with every shell word of text, splitting quoted
