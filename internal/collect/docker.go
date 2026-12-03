@@ -154,12 +154,16 @@ func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorRepo
 //   - an absolute fragment begins a new path, unless the previous path
 //     followed by a comma is a directory (or a symlink to one): then the
 //     fragment could continue it as well ("a," holding the rest) and the
-//     label is ambiguous. Anything else there (nothing, a file, a dangling
-//     symlink, a name too long or under a non-directory) cannot hold the
-//     rest, so that reading is impossible;
+//     label is ambiguous. Nothing there, a file, a name too long or one
+//     under a non-directory cannot hold the rest, so that reading is
+//     impossible. A symlink leading nowhere (itself or one on the way to
+//     it) could have held the rest before its target was retired, so both
+//     readings are kept: the joined path is followed to where the link
+//     points like any dangling path (config.ResolvePath);
 //   - a label whose first fragment is not absolute cannot be resolved.
 //
-// An ambiguous or unresolvable label is an error, never a partial list.
+// The result is every path of every possible reading. An ambiguous or
+// unresolvable label is an error, never a partial list.
 func composePaths(label string) ([]string, error) {
 	if label == "" {
 		return nil, nil
@@ -168,22 +172,58 @@ func composePaths(label string) ([]string, error) {
 	if !filepath.IsAbs(fragments[0]) {
 		return nil, fmt.Errorf("%q does not begin with an absolute path", label)
 	}
-	paths := []string{fragments[0]}
+	// open holds the path each possible reading is still spelling.
+	var paths []string
+	open := []string{fragments[0]}
 	for _, fragment := range fragments[1:] {
-		last := &paths[len(paths)-1]
 		if !filepath.IsAbs(fragment) {
-			*last += "," + fragment
+			for i := range open {
+				open[i] += "," + fragment
+			}
 			continue
 		}
-		switch info, err := os.Stat(*last + ","); {
-		case err == nil && info.IsDir():
-			return nil, fmt.Errorf("%q is ambiguous: directory %q exists, so %q may continue it", label, *last+",", fragment)
-		case err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENAMETOOLONG) && !errors.Is(err, syscall.ENOTDIR):
-			return nil, fmt.Errorf("%q: %w", label, err)
+		var next []string
+		for _, last := range open {
+			switch info, err := os.Stat(last + ","); {
+			case err == nil && info.IsDir():
+				return nil, fmt.Errorf("%q is ambiguous: directory %q exists, so %q may continue it", label, last+",", fragment)
+			case err == nil, errors.Is(err, syscall.ENAMETOOLONG), errors.Is(err, syscall.ENOTDIR):
+			case errors.Is(err, fs.ErrNotExist):
+				dangling, err := throughDanglingLink(last + ",")
+				if err != nil {
+					return nil, fmt.Errorf("%q: %w", label, err)
+				}
+				if dangling {
+					next = append(next, last+","+fragment)
+				}
+			default:
+				return nil, fmt.Errorf("%q: %w", label, err)
+			}
+			paths = append(paths, last)
 		}
-		paths = append(paths, fragment)
+		open = append(next, fragment)
 	}
-	return paths, nil
+	return append(paths, open...), nil
+}
+
+// throughDanglingLink reports whether path, which does not exist, is
+// missing only because a symlink on it (path itself or a directory above
+// it) leads nowhere: its deepest existing component is a symlink that does
+// not resolve.
+func throughDanglingLink(path string) (bool, error) {
+	for at := filepath.Clean(path); ; at = filepath.Dir(at) {
+		info, err := os.Lstat(at)
+		switch {
+		case err == nil:
+			if info.Mode()&fs.ModeSymlink == 0 {
+				return false, nil
+			}
+			_, err := os.Stat(at)
+			return err != nil, nil
+		case !errors.Is(err, fs.ErrNotExist):
+			return false, err
+		}
+	}
 }
 
 // rootAlias is a root spelled through a symlink: entries under it are
@@ -191,18 +231,14 @@ func composePaths(label string) ([]string, error) {
 type rootAlias struct{ root, resolved string }
 
 // dockerRootAliases resolves every root entries are observed through
-// (inventory and observed roots, and the roots this collection scans) and
-// returns those whose spelling differs from their real path. A root that
-// cannot be resolved is noted unreadable: a Docker path under its real
-// location could not be matched with the entries spelled under it.
+// (observedRoots) and returns those whose spelling differs from their real
+// path. A root that cannot be resolved is noted unreadable: a Docker path
+// under its real location could not be matched with the entries spelled
+// under it.
 func dockerRootAliases(opts *Options, report *core.CollectorReport) []rootAlias {
-	roots := append(append([]string(nil), opts.ServiceSources.InventoryRoots...), opts.ServiceSources.ObservedRoots...)
-	for _, root := range opts.Roots {
-		roots = append(roots, root.Path)
-	}
 	var aliases []rootAlias
 	seen := map[string]bool{}
-	for _, root := range roots {
+	for _, root := range observedRoots(opts) {
 		root = filepath.Clean(root)
 		if seen[root] {
 			continue

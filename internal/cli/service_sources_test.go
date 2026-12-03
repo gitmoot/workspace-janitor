@@ -4,53 +4,17 @@ package cli
 
 import (
 	"encoding/json"
-	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/gitmoot/workspace-janitor/internal/core"
 )
 
-// dockerFixture serves a Docker Engine container listing on a unix socket;
-// bind sets the bind mount sources of its one running container (none: no
-// container at all).
-type dockerFixture struct {
-	socket string
-	mu     sync.Mutex
-	body   []byte
-}
-
-func newDockerFixture(t *testing.T) *dockerFixture {
-	t.Helper()
-	// A short directory keeps the path within the unix socket length limit.
-	dir, err := os.MkdirTemp("", "docker")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	d := &dockerFixture{socket: filepath.Join(dir, "docker.sock"), body: []byte(`[]`)}
-	listener, err := net.Listen("unix", d.socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		_, _ = w.Write(d.body)
-	}))
-	_ = server.Listener.Close()
-	server.Listener = listener
-	server.Start()
-	t.Cleanup(server.Close)
-	return d
-}
-
-func (d *dockerFixture) bind(t *testing.T, sources ...string) {
+// serveBinds has docker list one running container binding sources (none:
+// no container at all).
+func serveBinds(t *testing.T, docker *fakeDocker, sources ...string) {
 	t.Helper()
 	body := []byte(`[]`)
 	if len(sources) > 0 {
@@ -64,9 +28,7 @@ func (d *dockerFixture) bind(t *testing.T, sources ...string) {
 			t.Fatal(err)
 		}
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.body = body
+	docker.serve(string(body))
 }
 
 // Review of #279: the configured Docker socket is consulted by the scan
@@ -76,7 +38,7 @@ func (d *dockerFixture) bind(t *testing.T, sources ...string) {
 // expiry goes through.
 func TestDockerBindProtectsScanAndRefusesRelease(t *testing.T) {
 	f := newFixture(t)
-	docker := newDockerFixture(t)
+	docker := newFakeDocker(t)
 	f.dockerSocket = docker.socket
 	cache, _, receipt := quarantinedCache(t, f)
 	root := filepath.Dir(cache)
@@ -111,7 +73,7 @@ func TestDockerBindProtectsScanAndRefusesRelease(t *testing.T) {
 		t.Fatal("protected by Docker before any container binds it")
 	}
 
-	docker.bind(t, root)
+	serveBinds(t, docker, root)
 	if entry := scan(); !dockerProtected(entry) {
 		t.Fatalf("%s not protected by the bind mount of %s: %+v", project, root, entry.Protections)
 	}
@@ -127,7 +89,7 @@ func TestDockerBindProtectsScanAndRefusesRelease(t *testing.T) {
 		t.Fatalf("the quarantined copy under a bind mount was deleted: %v", err)
 	}
 
-	docker.bind(t)
+	serveBinds(t, docker)
 	if _, stderr, code := f.run(t, "cycle"); code != ExitOK {
 		t.Fatalf("cycle without the container: %s", stderr)
 	}

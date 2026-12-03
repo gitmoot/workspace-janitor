@@ -594,3 +594,70 @@ func TestDockerComposeCommaNeedsADirectory(t *testing.T) {
 		})
 	}
 }
+
+// Review of #282: a comma-suffixed entry that is a symlink leading nowhere
+// (a retired release directory) could have held the rest of the label, so
+// the joined path is kept beside the split and followed to where the link
+// points; a target that cannot be established leaves the evidence
+// incomplete. Absent under a link that resolves, the entry cannot hold the
+// rest.
+func TestDockerComposeCommaThroughADanglingLink(t *testing.T) {
+	base := dockerFixtureDir(t)
+	workspace := filepath.Join(base, "workspace")
+	deploy := filepath.Join(base, "deploy")
+	mkdirs(t, workspace, deploy)
+	gather := func(t *testing.T, label string) ([]Reference, core.CollectorReport) {
+		t.Helper()
+		return gatherServiceReferences(context.Background(),
+			dockerOptions(fakeDockerSocket(t, dockerListing(t, map[string]string{composeConfigFilesLabel: label}))))
+	}
+	// Each link leads into the workspace, to a directory since retired; the
+	// label is <dir>,/compose.yml.
+	for _, tc := range []struct{ name, link, to, dir, target string }{
+		{"the entry itself", filepath.Join(deploy, "current,"), filepath.Join(workspace, "retired"),
+			filepath.Join(deploy, "current"), filepath.Join(workspace, "retired", "compose.yml")},
+		{"a directory above it", filepath.Join(deploy, "stale"), filepath.Join(workspace, "gone"),
+			filepath.Join(deploy, "stale", "current"), filepath.Join(workspace, "gone", "current,", "compose.yml")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			symlink(t, tc.to, tc.link)
+			joined := tc.dir + ",/compose.yml"
+			refs, report := gather(t, joined)
+			if report.Status != core.CollectorRan || report.Unknowns != 0 {
+				t.Fatalf("report = %+v", report)
+			}
+			for _, path := range []string{tc.dir, "/compose.yml", joined, tc.target} {
+				if _, ok := findReference(refs, path, "docker_compose_file"); !ok {
+					t.Errorf("%s not referenced: %+v", path, refs)
+				}
+			}
+			if missed := unprotected(refs, workspace); len(missed) != 0 {
+				t.Errorf("the workspace holding the retired target is unprotected: %+v", refs)
+			}
+		})
+	}
+	t.Run("target not established", func(t *testing.T) {
+		symlink(t, "missing/../retired", filepath.Join(deploy, "odd,"))
+		_, report := gather(t, filepath.Join(deploy, "odd")+",/compose.yml")
+		if report.Status != core.CollectorPartial || report.Unknowns != 1 || !strings.Contains(report.Detail, "could not resolve the compose config file") {
+			t.Fatalf("report = %+v", report)
+		}
+	})
+	t.Run("absent under a resolving link", func(t *testing.T) {
+		linked := filepath.Join(base, "linked")
+		symlink(t, deploy, linked)
+		first := filepath.Join(linked, "none")
+		refs, report := gather(t, first+",/compose.yml")
+		if report.Status != core.CollectorRan || report.Unknowns != 0 {
+			t.Fatalf("report = %+v", report)
+		}
+		for _, ref := range refs {
+			if strings.Contains(ref.Path, ",") {
+				t.Errorf("joined reading kept for an absent entry: %+v", refs)
+			}
+		}
+		if _, ok := findReference(refs, first, "docker_compose_file"); !ok {
+			t.Errorf("%s not referenced: %+v", first, refs)
+		}
+	})
+}

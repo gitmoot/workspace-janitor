@@ -889,11 +889,19 @@ type stagehandPrefixes struct {
 }
 
 func newStagehandPrefixes(ctx context.Context, opts *Options) *stagehandPrefixes {
-	observed := append(append([]string(nil), opts.ServiceSources.InventoryRoots...), opts.ServiceSources.ObservedRoots...)
+	return &stagehandPrefixes{ctx: ctx, roots: opts.ServiceSources.InventoryRoots, limits: opts.Limits, observed: observedRoots(opts), seen: map[string]string{}}
+}
+
+// observedRoots lists every root entries may be observed through: the
+// policy inventory roots, the other observed roots and the roots this
+// collection scans. Each collector resolves them under its own failure
+// policy (stagehandPrefixes.aliased, dockerRootAliases).
+func observedRoots(opts *Options) []string {
+	roots := append(append([]string(nil), opts.ServiceSources.InventoryRoots...), opts.ServiceSources.ObservedRoots...)
 	for _, root := range opts.Roots {
-		observed = append(observed, root.Path)
+		roots = append(roots, root.Path)
 	}
-	return &stagehandPrefixes{ctx: ctx, roots: opts.ServiceSources.InventoryRoots, limits: opts.Limits, observed: observed, seen: map[string]string{}}
+	return roots
 }
 
 // aliased refuses a proven prefix (which is its own real path) when a
