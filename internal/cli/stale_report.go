@@ -143,8 +143,9 @@ type staleObservation struct {
 	report     staleReport
 	candidates map[string]staleEntry
 	excluded   map[string]string
-	// ownerErr and inUseGap make every reply refuse: an owner or a not-in-use
-	// claim that could not be observed is never assumed.
+	// ownerErr makes every reply refuse and inUseGap every release: an owner
+	// or a not-in-use claim that could not be observed is never assumed. A
+	// keep needs no not-in-use claim, since keeping removes nothing.
 	ownerErr error
 	inUseGap string
 	// observed and collectors describe the collection itself: the entries it
@@ -843,7 +844,7 @@ func runReportReply(ctx context.Context, e *env, kind string, replied []string, 
 	replies := make([]store.ReportReply, 0, len(replied))
 	var refused []string
 	for _, path := range replied {
-		item, why := replyable(obs, policy, path, role)
+		item, why := replyable(obs, policy, kind, path, role)
 		if why != "" {
 			refused = append(refused, why)
 			continue
@@ -917,11 +918,12 @@ func runReportReply(ctx context.Context, e *env, kind string, replied []string, 
 	return err
 }
 
-// replyable returns the observed entry for path, or why role may not reply
-// for it. The reasons are the full report's: not a current entry, owner or
-// in-use evidence unavailable, or role is neither the owner nor (for an
-// unknown owner) the coordinator.
-func replyable(obs staleObservation, policy config.Policy, path, role string) (staleEntry, string) {
+// replyable returns the observed entry for path, or why role may not give
+// a reply of this kind for it. The reasons are the full report's: not a
+// current entry, owner evidence unavailable, in-use evidence unavailable
+// (for a release only), or role is neither the owner nor (for an unknown
+// owner) the coordinator.
+func replyable(obs staleObservation, policy config.Policy, kind, path, role string) (staleEntry, string) {
 	item, ok := obs.candidates[path]
 	if !ok {
 		reason := obs.excluded[path]
@@ -933,7 +935,7 @@ func replyable(obs staleObservation, policy config.Policy, path, role string) (s
 	switch {
 	case obs.ownerErr != nil:
 		return item, fmt.Sprintf("owner evidence is unavailable, so the owner of %s cannot be verified: %v", path, obs.ownerErr)
-	case obs.inUseGap != "":
+	case obs.inUseGap != "" && kind != store.ReportReplyKeep:
 		return item, fmt.Sprintf("%s cannot be verified as not in use: %s", path, obs.inUseGap)
 	case item.Owner == config.UnknownOwner && role != policy.Report.CoordinatorRole:
 		return item, fmt.Sprintf("%s has no known owner; only the coordinator role %s may reply for it, not %s", path, policy.Report.CoordinatorRole, role)

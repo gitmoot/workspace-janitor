@@ -741,9 +741,28 @@ func gatherStagehandDatabase(ctx context.Context, opts *Options, report *core.Co
 	return refs
 }
 
-// stagehandFileKeys are stagehand spec fields that name a file and that
-// stagehand resolves against the pipeline's source directory when relative.
-var stagehandFileKeys = map[string]bool{"prompt_file": true, "env_file": true, "input_file": true, "schema_file": true}
+// specField classifies a spec field that specPathReferences must not read
+// as shell text.
+type specField int
+
+const (
+	// specLiteral fields name one file the caller resolves itself.
+	specLiteral specField = iota + 1
+	// specProse fields are text for a person or an agent, never run by a
+	// shell: only literal absolute paths written in them count, and quotes,
+	// backticks or $ in them are ordinary characters.
+	specProse
+)
+
+// stagehandFields are the stagehand spec fields that are not shell text:
+// the file fields stagehand resolves against the pipeline's source
+// directory when relative, and an agent stage's prompt and a pipeline's
+// description, which stagehand never runs (the prompt goes to the agent
+// as written).
+var stagehandFields = map[string]specField{
+	"prompt_file": specLiteral, "env_file": specLiteral, "input_file": specLiteral, "schema_file": specLiteral,
+	"prompt": specProse, "description": specProse,
+}
 
 // stagehandSpecRefs extracts the references of one stagehand spec and folds
 // run-directory paths into <state>/runs (see gatherStagehand). A relative
@@ -764,7 +783,7 @@ func stagehandSpecRefs(spec, detail string, runtime map[string]string, runsDir, 
 	// Stagehand reads these fields literally: no shell or variable
 	// expansion, so $, ` and a leading ~ are ordinary characters here.
 	walkConfigKeyedStrings(docs, "", func(key, value string) {
-		if !stagehandFileKeys[strings.ToLower(key)] || value == "" {
+		if stagehandFields[strings.ToLower(key)] != specLiteral || value == "" {
 			return
 		}
 		if filepath.IsAbs(value) {
@@ -777,7 +796,7 @@ func stagehandSpecRefs(spec, detail string, runtime map[string]string, runsDir, 
 		}
 		refs = append(refs, Reference{Path: filepath.Join(source, value), Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: "stagehand_path", Detail: detail + " (" + key + ")"})
 	})
-	found, unresolved, err := specPathReferences(spec, "stagehand_path", detail, runtime, stagehandFileKeys)
+	found, unresolved, err := specPathReferences(spec, "stagehand_path", detail, runtime, stagehandFields)
 	if err != nil {
 		noteUnreadable(report, fmt.Sprintf("could not parse %s: %v", label, err))
 		return refs
@@ -1074,9 +1093,11 @@ func readDirBudgeted(ctx context.Context, dir string, budget *int, visit func(os
 //     "..", included. It is returned as unresolved, and the caller must
 //     treat the whole source as unknown.
 //
-// literal names fields the caller resolves itself, literally; they are not
-// read as shell text here.
-func specPathReferences(spec, signal, detail string, runtime map[string]string, literal map[string]bool) ([]Reference, []string, error) {
+// fields names fields that are not shell text: specLiteral fields the
+// caller resolves itself, literally, and specProse fields, whose literal
+// absolute paths count but which never set a variable or leave a path
+// unresolved.
+func specPathReferences(spec, signal, detail string, runtime map[string]string, fields map[string]specField) ([]Reference, []string, error) {
 	var docs []any
 	decoder := yaml.NewDecoder(strings.NewReader(spec))
 	var err error
@@ -1115,7 +1136,10 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 		setVar(name, value)
 	}
 	walkConfigMaps(docs, func(key, value string) { setVar(key, value) })
-	walkConfigStrings(docs, func(value string) {
+	walkConfigKeyedStrings(docs, "", func(key, value string) {
+		if fields[strings.ToLower(key)] == specProse {
+			return
+		}
 		forEachWord(value, 0, func(word string) {
 			if name, val, ok := strings.Cut(word, "="); ok {
 				setVar(name, val)
@@ -1180,7 +1204,17 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	// whole command line would be read as one long path.
 	walkConfigKeyedStrings(docs, "", func(key, value string) {
 		currentKey = key
-		if literal[strings.ToLower(key)] {
+		switch fields[strings.ToLower(key)] {
+		case specLiteral:
+			return
+		case specProse:
+			for _, token := range strings.Fields(value) {
+				path := strings.TrimRight(strings.TrimLeft(token, "`'\"([{<"), "`'\")]}>,.;:!?")
+				if strings.HasPrefix(path, "/") && !strings.ContainsAny(path, "$`*?[") {
+					currentDotted = hasDotComponent(path)
+					addOne(path)
+				}
+			}
 			return
 		}
 		if whole := strings.TrimSpace(value); !commandKeys[strings.ToLower(key)] && strings.HasPrefix(whole, "/") && !strings.Contains(whole, "\n") {

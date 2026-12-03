@@ -52,6 +52,41 @@ stages:
 	}
 }
 
+// A stagehand agent prompt is text for the agent, never run by a shell
+// (live 2026-12-03: orgstudio-video.yaml's prompt made every stale-report
+// reply fail closed). Backticks, apostrophes and $ in it are ordinary
+// characters: they must not leave the spec unresolved or set a variable,
+// while an absolute path written in it still protects that path.
+func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
+	spec := "stages:\n" +
+		"  - cmd: bash \"$OUT/run.sh\"\n" +
+		"  - agent: omp\n" +
+		"    prompt: |\n" +
+		"      Read `edit-inputs.json` (TikTok/Reels): `final_state`/`role`, the shot's last frame.\n" +
+		"      Then compare it with (/work/brief/rules.md). OUT=/work/from-prose isn't a variable;\n" +
+		"      neither is $(date)/x or `hook`/y.\n" +
+		"description: costs $5/run; see /work/docs.\n"
+	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unresolved) != 1 || unresolved[0] != "$OUT/run.sh" {
+		t.Fatalf("unresolved = %q, want only the command's $OUT/run.sh", unresolved)
+	}
+	exact := map[string]bool{}
+	for _, ref := range refs {
+		exact[ref.Path] = true
+	}
+	for _, want := range []string{"/work/brief/rules.md", "/work/docs"} {
+		if !exact[want] {
+			t.Errorf("missing %q from the prose: %+v", want, refs)
+		}
+	}
+	if exact["/work/from-prose/run.sh"] {
+		t.Errorf("a NAME=value in a prompt set a variable: %+v", refs)
+	}
+}
+
 // A path built from a value the spec does not state may point anywhere,
 // ".." included, so no literal prefix bounds it: the collector must treat
 // the whole source as unknown rather than as "no paths".
