@@ -796,19 +796,22 @@ const maxNameBytes = 255
 
 // prosePaths returns the absolute paths prose names, read as written: no
 // expansion, so $, *, [ and backslashes are ordinary characters. A path
-// starts at a "/" at the start of a line or after a stop rune or "=".
+// starts at a "/" at the start of a line or after a stop rune or "=", but
+// not at the "//" of a URL: a scheme's authority and path name nothing
+// here, except file:///path, which names /path.
 //
-// A path right after a quote or backtick ends at the next same quote on
-// its line: the quotes bound it, so it is taken whole, existing or not,
-// and nothing else is read from it. Otherwise where each component ends is
-// ambiguous (a name may hold spaces, quotes, brackets or dots), so the
-// filesystem decides: component by component, the longest cut at a stop
-// rune, or up to the next "/" or end of line, that names an existing entry
-// is taken, and the path continues past a "/" only from a whole component.
-// Once a component exists under no cut, its cuts (at most NAME_MAX bytes)
-// are returned under the existing directory: they name nothing yet, so they
-// protect only that directory. A quote left open on its line bounds
-// nothing.
+// A path right after a quote ends at the next same quote on its line, and
+// one right after a run of n backticks at the next run of exactly n
+// backticks (a Markdown code span): the delimiters bound it, so it is taken
+// whole, existing or not, and the scan resumes after the closing delimiter.
+// Otherwise where each component ends is ambiguous (a name may hold
+// spaces, quotes, brackets or dots), so the filesystem decides: component
+// by component, the longest cut at a stop rune, or up to the next "/" or
+// end of line, that names an existing entry is taken, and the path
+// continues past a "/" only from a whole component. Once a component
+// exists under no cut, its cuts (at most NAME_MAX bytes) are returned under
+// the existing directory: they name nothing yet, so they protect only that
+// directory. A delimiter left open on its line bounds nothing.
 func prosePaths(text string) []string {
 	var paths []string
 	for line := range strings.SplitSeq(text, "\n") {
@@ -820,9 +823,15 @@ func prosePaths(text string) []string {
 			if i > 0 && !proseStart(before) {
 				continue
 			}
-			if i > 0 && strings.ContainsRune("\"'`", before) {
-				if end := strings.IndexRune(line[i:], before); end >= 0 {
-					paths = append(paths, line[i:i+end])
+			if before == ':' && strings.HasPrefix(line[i:], "//") {
+				if !strings.HasSuffix(strings.ToLower(line[:i]), "file:") || !strings.HasPrefix(line[i:], "///") {
+					continue
+				}
+				i += 2
+			} else if i > 0 && strings.ContainsRune("\"'`", before) {
+				if end, width := proseCloser(line, i); end >= 0 {
+					paths = append(paths, line[i:end])
+					i = end + width - 1
 					continue
 				}
 			}
@@ -830,6 +839,34 @@ func prosePaths(text string) []string {
 		}
 	}
 	return paths
+}
+
+// proseCloser finds where the quoted or code-span path starting at
+// line[start] ends: the next same quote, or for an opening run of n
+// backticks the next run of exactly n. It returns that index and the
+// closer's width, or -1.
+func proseCloser(line string, start int) (int, int) {
+	quote := line[start-1]
+	if quote != '`' {
+		end := strings.IndexByte(line[start:], quote)
+		if end < 0 {
+			return -1, 0
+		}
+		return start + end, 1
+	}
+	n := start - len(strings.TrimRight(line[:start], "`"))
+	for j := start; j < len(line); {
+		if line[j] != '`' {
+			j++
+			continue
+		}
+		run := len(line[j:]) - len(strings.TrimLeft(line[j:], "`"))
+		if run == n {
+			return j, n
+		}
+		j += run
+	}
+	return -1, 0
 }
 
 // prosePathAt reads the unquoted path that starts at the "/" opening line
@@ -854,7 +891,7 @@ func prosePathAt(line string) []string {
 				cuts = append(cuts, j)
 			}
 		}
-		if len(segment) > 0 && len(segment) <= maxNameBytes {
+		if len(segment) <= maxNameBytes {
 			cuts = append(cuts, len(segment))
 		}
 		chosen := -1
