@@ -758,9 +758,10 @@ const (
 	// variable its key declares, and its value is searched for paths but is
 	// not shell text, so a NAME=value word in it sets nothing.
 	specEnv
-	// specEnvList fields hold the items of an env list (env: [NAME=value]):
+	// specEnvList fields are the items of an env list (env: [NAME=value]):
 	// each item sets NAME to everything after its first "=", spaces
-	// included. A scalar under the same key (env: NAME=value) sets nothing.
+	// included, and is searched for paths without shell splitting. A
+	// scalar under the same key (env: NAME=value) is not one.
 	specEnvList
 	// specCommand fields are shell commands (commandKeys): their words are
 	// paths, and their NAME=value words set variables.
@@ -777,13 +778,18 @@ var stagehandFields = map[string]specField{
 	"prompt": specProse, "description": specProse,
 }
 
-// specFieldOf classifies the value of key in a map that sits under parent.
-// An entry of an env map is an environment variable whatever its name, so
-// it is never a literal, prose or command field; fields overrides the
-// command and env-list defaults.
-func specFieldOf(fields map[string]specField, parent, key string) specField {
+// specFieldOf classifies a string value of key in a map that sits under
+// parent; entry is the walker's provenance: true for a map entry's own
+// value, false for an item of a list under key. An entry of an env map is
+// an environment variable whatever its name, so it is never a literal,
+// prose or command field; fields overrides the command and env-list
+// defaults.
+func specFieldOf(fields map[string]specField, parent, key string, entry bool) specField {
 	if isEnvMap(parent) {
-		return specEnv
+		if entry {
+			return specEnv
+		}
+		return 0
 	}
 	if field := fields[strings.ToLower(key)]; field != 0 {
 		return field
@@ -791,7 +797,7 @@ func specFieldOf(fields map[string]specField, parent, key string) specField {
 	if commandKeys[strings.ToLower(key)] {
 		return specCommand
 	}
-	if isEnvMap(key) {
+	if isEnvMap(key) && !entry {
 		return specEnvList
 	}
 	return 0
@@ -821,8 +827,8 @@ func stagehandSpecRefs(spec, detail string, runtime map[string]string, runsDir, 
 	}
 	// Stagehand reads these fields literally: no shell or variable
 	// expansion, so $, ` and a leading ~ are ordinary characters here.
-	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, _ bool) {
-		if specFieldOf(stagehandFields, parent, key) != specLiteral || value == "" {
+	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, entry bool) {
+		if specFieldOf(stagehandFields, parent, key, entry) != specLiteral || value == "" {
 			return
 		}
 		if filepath.IsAbs(value) {
@@ -1177,13 +1183,11 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	}
 	// One classification gate for every binding rule (see specField).
 	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, entry bool) {
-		switch specFieldOf(fields, parent, key) {
+		switch specFieldOf(fields, parent, key, entry) {
 		case specEnv:
-			if entry {
-				setVar(key, value)
-			}
+			setVar(key, value)
 		case specEnvList:
-			if name, val, ok := strings.Cut(value, "="); ok && !entry {
+			if name, val, ok := strings.Cut(value, "="); ok {
 				setVar(name, val)
 			}
 		case specCommand:
@@ -1252,15 +1256,14 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	// whole command line would be read as one long path.
 	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, entry bool) {
 		currentKey = key
-		switch specFieldOf(fields, parent, key) {
+		switch specFieldOf(fields, parent, key, entry) {
 		case specLiteral, specProse:
 			return
 		case specEnvList:
-			// An item's value is one word, spaces included.
-			if _, val, ok := strings.Cut(value, "="); ok && !entry {
-				consider(val)
-				return
-			}
+			// One word, spaces included: consider still takes the value
+			// after each = and every :-separated part (PATH=/a:/b).
+			consider(value)
+			return
 		case specCommand:
 			forEachWord(value, 0, consider)
 			return
