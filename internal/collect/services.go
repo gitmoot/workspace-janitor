@@ -1155,9 +1155,10 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 		setVar(name, value)
 	}
 	// One classification gate for both discovery rules: only an env map
-	// entry binds its key, and only shell text binds a NAME=value word. A
-	// literal or prose field, or any other map key (cwd: /x), binds
-	// nothing.
+	// entry binds its key, and only a command value (commandKeys) or an
+	// env list item (env: [NAME=value]) binds a NAME=value word. A literal
+	// or prose field and any other value (cwd: /x, even a directory named
+	// like NAME=value) bind nothing.
 	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, entry bool) {
 		switch specFieldOf(fields, parent, key) {
 		case specLiteral, specProse:
@@ -1166,6 +1167,9 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			if entry {
 				setVar(key, value)
 			}
+			return
+		}
+		if !commandKeys[strings.ToLower(key)] && !isEnvMap(key) {
 			return
 		}
 		forEachWord(value, 0, func(word string) {

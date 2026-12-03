@@ -63,6 +63,7 @@ func TestSpecPathReferencesOnlyShellTextAndEnvKeysSetVariables(t *testing.T) {
 		"prompt_file: OUT=/work/decoy\nstages:\n  - cmd: bash \"$OUT/run.sh\"\n",
 		"env:\n  BUILD_FLAGS: '--define OUT=/work/decoy'\nstages:\n  - cmd: bash \"$OUT/run.sh\"\n",
 		"stages:\n  - cwd: /work/decoy\n    cmd: bash \"$cwd/run.sh\"\n",
+		"stages:\n  - cwd: /work/checkout WORKSPACE=staging\n    cmd: bash \"$WORKSPACE/run.sh\"\n",
 	} {
 		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
 		if err != nil {
