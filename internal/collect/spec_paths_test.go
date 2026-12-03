@@ -115,6 +115,21 @@ func TestSpecPathReferencesEnvListPathProtectsEachDirectory(t *testing.T) {
 	t.Fatalf("references = %+v, want /work/workspace-bin", refs)
 }
 
+// A URL value is not a path list: its colon-separated parts are not host
+// paths, so they neither leave the spec unresolved nor protect anything.
+func TestSpecPathReferencesURLValuesAreNotPathLists(t *testing.T) {
+	for _, spec := range []string{
+		"env:\n  - API_URL=https://example.com/v1?format=json\nstages:\n  - cmd: nightly\n",
+		"env:\n  - API_URL=http://[::1]:8080/v1\nstages:\n  - cmd: nightly\n",
+		"stages:\n  - cmd: curl API_URL=https://example.com/v1?format=json\n",
+	} {
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		if err != nil || len(unresolved) != 0 || len(refs) != 0 {
+			t.Errorf("%q: refs = %+v, unresolved = %q, err = %v; want none", spec, refs, unresolved, err)
+		}
+	}
+}
+
 // A stagehand agent prompt and a pipeline description are text for an
 // agent or a person, never run by a shell (live 2026-12-03:
 // orgstudio-video.yaml's prompt made every stale-report reply fail

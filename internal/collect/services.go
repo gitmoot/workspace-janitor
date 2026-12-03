@@ -779,14 +779,13 @@ var stagehandFields = map[string]specField{
 }
 
 // specFieldOf classifies a string value of key in a map that sits under
-// parent; entry is the walker's provenance: true for a map entry's own
-// value, false for an item of a list under key. An entry of an env map is
+// parent, by where the walker found it (origin). An entry of an env map is
 // an environment variable whatever its name, so it is never a literal,
 // prose or command field; fields overrides the command and env-list
 // defaults.
-func specFieldOf(fields map[string]specField, parent, key string, entry bool) specField {
+func specFieldOf(fields map[string]specField, parent, key string, origin valueOrigin) specField {
 	if isEnvMap(parent) {
-		if entry {
+		if origin == originEntry {
 			return specEnv
 		}
 		return 0
@@ -797,7 +796,7 @@ func specFieldOf(fields map[string]specField, parent, key string, entry bool) sp
 	if commandKeys[strings.ToLower(key)] {
 		return specCommand
 	}
-	if isEnvMap(key) && !entry {
+	if isEnvMap(key) && origin == originListItem {
 		return specEnvList
 	}
 	return 0
@@ -827,8 +826,8 @@ func stagehandSpecRefs(spec, detail string, runtime map[string]string, runsDir, 
 	}
 	// Stagehand reads these fields literally: no shell or variable
 	// expansion, so $, ` and a leading ~ are ordinary characters here.
-	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, entry bool) {
-		if specFieldOf(stagehandFields, parent, key, entry) != specLiteral || value == "" {
+	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, origin valueOrigin) {
+		if specFieldOf(stagehandFields, parent, key, origin) != specLiteral || value == "" {
 			return
 		}
 		if filepath.IsAbs(value) {
@@ -1182,8 +1181,8 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 		setVar(name, value)
 	}
 	// One classification gate for every binding rule (see specField).
-	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, entry bool) {
-		switch specFieldOf(fields, parent, key, entry) {
+	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, origin valueOrigin) {
+		switch specFieldOf(fields, parent, key, origin) {
 		case specEnv:
 			setVar(key, value)
 		case specEnvList:
@@ -1244,8 +1243,12 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 					break
 				}
 				add(after)
-				for _, part := range strings.Split(after, ":") {
-					add(part)
+				// A URL (scheme://...) is not a :-separated path list: its
+				// parts would be read as host paths (//host/x?q, //[).
+				if !urlScheme.MatchString(after) {
+					for _, part := range strings.Split(after, ":") {
+						add(part)
+					}
 				}
 				rest = after
 			}
@@ -1254,9 +1257,9 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	// A path field's whole value is one path and may contain spaces
 	// (cwd: /a b). A command field is shell text: only its words count, or a
 	// whole command line would be read as one long path.
-	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, entry bool) {
+	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, origin valueOrigin) {
 		currentKey = key
-		switch specFieldOf(fields, parent, key, entry) {
+		switch specFieldOf(fields, parent, key, origin) {
 		case specLiteral, specProse:
 			return
 		case specEnvList:
@@ -1278,6 +1281,8 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 
 var (
 	shellName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	// urlScheme matches the start of a URL (RFC 3986 scheme then //).
+	urlScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
 	// shellParam matches ${NAME}, ${NAME:-default}, ${NAME-default},
 	// ${NAME:=default} and $NAME.
 	shellParam = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-=]([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
@@ -1498,37 +1503,46 @@ var commandKeys = map[string]bool{
 	"shell": true, "sh": true, "bash": true, "exec": true, "entrypoint": true, "args": true,
 }
 
+// valueOrigin says where a string sits in a configuration document.
+type valueOrigin int
+
+const (
+	// originScalar is a whole document that is one string.
+	originScalar valueOrigin = iota
+	// originMapKey is the name of a map entry.
+	originMapKey
+	// originEntry is the string value of a map entry.
+	originEntry
+	// originListItem is a string item of a list (at any list depth).
+	originListItem
+)
+
 // walkConfigKeyedStrings calls visit with every string value (and map key)
-// in a decoded configuration document, the map key it sits under, and the
-// key its map sits under (parent); list items inherit their list's keys.
-// entry is true for a string that is itself a map entry's value, not a list
-// item or a map key.
-func walkConfigKeyedStrings(node any, parent, key string, visit func(parent, key, value string, entry bool)) {
+// in a decoded configuration document, the map key it sits under, the key
+// its map sits under (parent), and where it sits (origin); list items
+// inherit their list's keys.
+func walkConfigKeyedStrings(node any, parent, key string, visit func(parent, key, value string, origin valueOrigin)) {
+	walkKeyedStrings(node, parent, key, originScalar, visit)
+}
+
+func walkKeyedStrings(node any, parent, key string, origin valueOrigin, visit func(parent, key, value string, origin valueOrigin)) {
 	switch value := node.(type) {
 	case string:
-		visit(parent, key, value, false)
+		visit(parent, key, value, origin)
 	case map[string]any:
 		for name, child := range value {
-			visit(key, "", name, false)
-			if text, ok := child.(string); ok {
-				visit(key, name, text, true)
-				continue
-			}
-			walkConfigKeyedStrings(child, key, name, visit)
+			visit(key, "", name, originMapKey)
+			walkKeyedStrings(child, key, name, originEntry, visit)
 		}
 	case map[any]any:
 		for name, child := range value {
-			text, isText := name.(string)
-			walkConfigKeyedStrings(name, key, "", visit)
-			if childText, ok := child.(string); ok && isText {
-				visit(key, text, childText, true)
-				continue
-			}
-			walkConfigKeyedStrings(child, key, text, visit)
+			walkKeyedStrings(name, key, "", originMapKey, visit)
+			text, _ := name.(string)
+			walkKeyedStrings(child, key, text, originEntry, visit)
 		}
 	case []any:
 		for _, child := range value {
-			walkConfigKeyedStrings(child, parent, key, visit)
+			walkKeyedStrings(child, parent, key, originListItem, visit)
 		}
 	}
 }
