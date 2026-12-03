@@ -95,7 +95,8 @@ func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 	long += "-x"
 	mkTree(t, w, "brief/rules.md", "release assets/rules.md", "single quoted/a.md", "code span/$x[1].md", "cost$5[a].md",
 		"padded span/rules.md", "tick`ed/notes.md", "release[1]/", "release/", "release.assets/rules.md", "linked-notes/rules.md",
-		"customers'/rules.md", "nbsp/rules.md", "kv/rules.md", long+"/", "from-description/")
+		"customers'/rules.md", "nbsp/rules.md", "kv/rules.md", long+"/", "from-description/", "ordinary/rules.md", "leading/",
+		"quoted-target/", "quoted-target\"/", "future/")
 	spec := "stages:\n" +
 		"  - cmd: bash \"$OUT/run.sh\" \"$description/x.sh\"\n" +
 		"  - agent: omp\n" +
@@ -107,7 +108,8 @@ func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 		"      Also ` W/padded span/rules.md ` and `` W/tick`ed/notes.md `` and W/release[1]\n" +
 		"      and [the rules](W/linked-notes/rules.md) and W/customers'/rules.md before today's plan.\n" +
 		"      Only \"W/release.assets/rules.md\"; set rules_file=W/kv/rules.md; see\u00a0W/nbsp/rules.md\u00a0now.\n" +
-		"      Tags: \"W/" + long + "\".\n" +
+		"      Tags: \"W/" + long + "\". See W//ordinary/rules.md and /W/leading/ too.\n" +
+		"      Read \"W/quoted-target\". Write \"W/future.v2\" later.\n" +
 		"description: W/from-description\n"
 	spec = strings.ReplaceAll(spec, "W/", w+"/")
 	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
@@ -123,12 +125,13 @@ func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 	}
 	for _, want := range []string{"brief/rules.md", "release assets/rules.md", "single quoted/a.md", "code span/$x[1].md",
 		"cost$5[a].md", "from-description", "padded span/rules.md", "tick`ed/notes.md", "release[1]", "linked-notes/rules.md",
-		"customers'/rules.md", "release.assets/rules.md", "kv/rules.md", "nbsp/rules.md", long} {
+		"customers'/rules.md", "release.assets/rules.md", "kv/rules.md", "nbsp/rules.md", long, "ordinary/rules.md", "leading",
+		"quoted-target", "future.v2"} {
 		if !exact[filepath.Join(w, want)] {
 			t.Errorf("missing %q from the prose", want)
 		}
 	}
-	for _, wrong := range []string{"release", "from-prose/run.sh", "from-description/x.sh"} {
+	for _, wrong := range []string{"release", "quoted-target\"", "future", "from-prose/run.sh", "from-description/x.sh"} {
 		if exact[filepath.Join(w, wrong)] {
 			t.Errorf("prose produced %q", wrong)
 		}
@@ -180,14 +183,22 @@ func TestProsePathsFindsEmbeddedPathsProperty(t *testing.T) {
 	letters := []rune("abcxyz")
 	words := []string{"read", "the", "shot's", "TikTok/Reels", "`final_state`/`role`", "it's", "[a](b)", "\"q\"", "k=v"}
 	opens := []string{" ", "(", "`", "`` ", "` ", "\"", "'", "[", "<", "](", "\n", "=", "\u00a0"}
-	closes := []string{" ", ")", "`", " ``", " `", "\"", "'", "]", ">", ".", ",", "\n", "", "\u00a0"}
+	closes := []string{" ", ")", " ``", " `", "]", ">", ".", ",", "\n", "", "\u00a0"}
 	for i := 0; i < 400; i++ {
+		open := opens[rng.IntN(len(opens))]
+		close, runes := closes[rng.IntN(len(closes))], nameRunes
+		if strings.Contains("\"'`", open) {
+			// A quoted path ends at its closing quote: its names never
+			// hold that quote.
+			close = open
+			runes = slices.DeleteFunc(slices.Clone(nameRunes), func(r rune) bool { return string(r) == open })
+		}
 		root := t.TempDir()
 		want := root
 		for part := 0; part < 1+rng.IntN(3); part++ {
 			name := []rune{letters[rng.IntN(len(letters))]}
 			for range rng.IntN(8) {
-				name = append(name, nameRunes[rng.IntN(len(nameRunes))])
+				name = append(name, runes[rng.IntN(len(runes))])
 			}
 			name = append(name, letters[rng.IntN(len(letters))])
 			for j, r := range name {
@@ -198,15 +209,22 @@ func TestProsePathsFindsEmbeddedPathsProperty(t *testing.T) {
 			want = filepath.Join(want, string(name))
 		}
 		mkTree(t, want, "./")
+		written := want
+		if rng.IntN(4) == 0 {
+			written = "/" + strings.ReplaceAll(want, "/", "//") // repeated separators
+		}
 		var text strings.Builder
 		for range rng.IntN(6) {
 			text.WriteString(words[rng.IntN(len(words))] + " ")
 		}
-		text.WriteString(opens[rng.IntN(len(opens))] + want + closes[rng.IntN(len(closes))])
+		text.WriteString(open + written + close)
 		for range rng.IntN(6) {
 			text.WriteString(" " + words[rng.IntN(len(words))])
 		}
 		got := prosePaths(text.String())
+		for k := range got {
+			got[k] = filepath.Clean(got[k])
+		}
 		if !slices.Contains(got, want) {
 			t.Fatalf("case %d: %q not found in %q: %q", i, want, text.String(), got)
 		}

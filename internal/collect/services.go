@@ -797,39 +797,53 @@ const maxNameBytes = 255
 // prosePaths returns the absolute paths prose names, read as written: no
 // expansion, so $, *, [ and backslashes are ordinary characters. A path
 // starts at a "/" at the start of a line or after a stop rune or "=".
-// Where each component ends is ambiguous (a name may hold spaces, quotes,
-// brackets or dots), so the filesystem decides: component by component, the
-// longest cut at a stop rune, or up to the next "/" or end of line, that
-// names an existing entry is taken, and the path continues past a "/" only
-// from a whole component. Once a component exists under no cut, its cuts
-// (at most NAME_MAX bytes) are returned under the existing directory: they
-// name nothing yet, so they protect only that directory.
+//
+// A path right after a quote or backtick ends at the next same quote on
+// its line: the quotes bound it, so it is taken whole, existing or not,
+// and nothing else is read from it. Otherwise where each component ends is
+// ambiguous (a name may hold spaces, quotes, brackets or dots), so the
+// filesystem decides: component by component, the longest cut at a stop
+// rune, or up to the next "/" or end of line, that names an existing entry
+// is taken, and the path continues past a "/" only from a whole component.
+// Once a component exists under no cut, its cuts (at most NAME_MAX bytes)
+// are returned under the existing directory: they name nothing yet, so they
+// protect only that directory. A quote left open on its line bounds
+// nothing.
 func prosePaths(text string) []string {
 	var paths []string
-	for i := 0; i < len(text); i++ {
-		if text[i] != '/' {
-			continue
+	for line := range strings.SplitSeq(text, "\n") {
+		for i := 0; i < len(line); i++ {
+			if line[i] != '/' {
+				continue
+			}
+			before, _ := utf8.DecodeLastRuneInString(line[:i])
+			if i > 0 && !proseStart(before) {
+				continue
+			}
+			if i > 0 && strings.ContainsRune("\"'`", before) {
+				if end := strings.IndexRune(line[i:], before); end >= 0 {
+					paths = append(paths, line[i:i+end])
+					continue
+				}
+			}
+			paths = append(paths, prosePathAt(line[i:])...)
 		}
-		if before, _ := utf8.DecodeLastRuneInString(text[:i]); i > 0 && before != '\n' && !proseStart(before) {
-			continue
-		}
-		line := text[i:]
-		if end := strings.IndexByte(line, '\n'); end >= 0 {
-			line = line[:end]
-		}
-		paths = append(paths, prosePathAt(line)...)
 	}
 	return paths
 }
 
-// prosePathAt reads the path that starts at the "/" opening line (see
-// prosePaths).
+// prosePathAt reads the unquoted path that starts at the "/" opening line
+// (see prosePaths). Repeated separators are one, as for the kernel.
 func prosePathAt(line string) []string {
 	dir := ""
 	for strings.HasPrefix(line, "/") {
 		segment := line[1:]
 		if end := strings.IndexByte(segment, '/'); end >= 0 {
 			segment = segment[:end]
+		}
+		if segment == "" {
+			line = line[1:]
+			continue
 		}
 		var cuts []int
 		for j, r := range segment {
