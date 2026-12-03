@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 	"github.com/gitmoot/workspace-janitor/internal/core"
@@ -774,46 +776,100 @@ func specFieldOf(fields map[string]specField, parent, key string) specField {
 	return fields[strings.ToLower(key)]
 }
 
-// prosePathStop are the characters that may end a path written in prose:
-// whitespace, quotes and code-span backticks, brackets and punctuation.
-// Each may also be part of a real path, so prosePaths cuts at every one of
-// them and keeps every cut.
-const prosePathStop = " \t\r`'\"()[]{}<>,;:!?."
+// proseStop reports whether r may end a path component written in prose:
+// any Unicode space, or a quote, backtick, bracket or punctuation mark.
+// Each may also be part of a real name.
+func proseStop(r rune) bool {
+	return unicode.IsSpace(r) || strings.ContainsRune("`'\"()[]{}<>,;:!?.", r)
+}
 
-// maxProsePrefixes bounds the candidate paths taken from one "/" in prose.
-const maxProsePrefixes = 64
+// proseStart reports whether r, the rune before a "/", lets a path start
+// there: a stop rune or "=" (key=/path), but not a letter or digit, so
+// TikTok/Reels names no path.
+func proseStart(r rune) bool {
+	return proseStop(r) || r == '='
+}
 
-// prosePaths returns every absolute path prose may name, as written: no
+// maxNameBytes is the longest file name (NAME_MAX): no real component is
+// longer, which bounds the cuts tried for one component.
+const maxNameBytes = 255
+
+// prosePaths returns the absolute paths prose names, read as written: no
 // expansion, so $, *, [ and backslashes are ordinary characters. A path
-// starts at a "/" that does not continue a word (at the start, or after a
-// space, quote, backtick, bracket or punctuation: a Markdown link target,
-// a code span, a quoted or bracketed path) and ends at the end of its line
-// or at any later stop character. Where it ends cannot be known (a path
-// may hold spaces, quotes or brackets), so every cut counts: the
-// over-protection of a cut that names nothing is harmless, a missed path
-// is not.
+// starts at a "/" at the start of a line or after a stop rune or "=".
+// Where each component ends is ambiguous (a name may hold spaces, quotes,
+// brackets or dots), so the filesystem decides: component by component, the
+// longest cut at a stop rune, or up to the next "/" or end of line, that
+// names an existing entry is taken, and the path continues past a "/" only
+// from a whole component. Once a component exists under no cut, its cuts
+// (at most NAME_MAX bytes) are returned under the existing directory: they
+// name nothing yet, so they protect only that directory.
 func prosePaths(text string) []string {
 	var paths []string
 	for i := 0; i < len(text); i++ {
-		if text[i] != '/' || (i > 0 && !strings.ContainsRune(prosePathStop+"\n", rune(text[i-1]))) {
+		if text[i] != '/' {
+			continue
+		}
+		if before, _ := utf8.DecodeLastRuneInString(text[:i]); i > 0 && before != '\n' && !proseStart(before) {
 			continue
 		}
 		line := text[i:]
 		if end := strings.IndexByte(line, '\n'); end >= 0 {
 			line = line[:end]
 		}
-		taken := 0
-		for j := 1; j < len(line) && taken < maxProsePrefixes; j++ {
-			if strings.IndexByte(prosePathStop, line[j]) >= 0 {
-				paths = append(paths, line[:j])
-				taken++
-			}
-		}
-		if taken < maxProsePrefixes {
-			paths = append(paths, strings.TrimRight(line, " \t\r"))
-		}
+		paths = append(paths, prosePathAt(line)...)
 	}
 	return paths
+}
+
+// prosePathAt reads the path that starts at the "/" opening line (see
+// prosePaths).
+func prosePathAt(line string) []string {
+	dir := ""
+	for strings.HasPrefix(line, "/") {
+		segment := line[1:]
+		if end := strings.IndexByte(segment, '/'); end >= 0 {
+			segment = segment[:end]
+		}
+		var cuts []int
+		for j, r := range segment {
+			if j > maxNameBytes {
+				break
+			}
+			if j > 0 && proseStop(r) {
+				cuts = append(cuts, j)
+			}
+		}
+		if len(segment) > 0 && len(segment) <= maxNameBytes {
+			cuts = append(cuts, len(segment))
+		}
+		chosen := -1
+		for k := len(cuts) - 1; k >= 0; k-- {
+			if _, err := os.Lstat(dir + "/" + segment[:cuts[k]]); err == nil {
+				chosen = cuts[k]
+				break
+			}
+		}
+		if chosen < 0 {
+			var paths []string
+			for _, cut := range cuts {
+				paths = append(paths, dir+"/"+segment[:cut])
+			}
+			if dir != "" {
+				paths = append(paths, dir)
+			}
+			return paths
+		}
+		dir += "/" + segment[:chosen]
+		if chosen < len(segment) {
+			break
+		}
+		line = line[1+chosen:]
+	}
+	if dir == "" {
+		return nil
+	}
+	return []string{dir}
 }
 
 // stagehandSpecRefs extracts the references of one stagehand spec and folds
@@ -1210,16 +1266,12 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	// spelling, before any expansion or in a substituted value, has a "."
 	// or ".." component.
 	var currentDotted bool
-	addOne := func(path string) {
+	// emit records one reference. A literal path, written as is in prose,
+	// is never run-dependent or unclean, however spelled.
+	emit := func(path string, literal bool) {
 		if p := filepath.Clean(path); filepath.IsAbs(p) && p != "/" {
 			refs = append(refs, Reference{Path: p, Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: signal, Detail: detail, specKey: currentKey,
-				unclean: currentDotted || path != p})
-		}
-	}
-	// A prose path is literal: it is never run-dependent, however spelled.
-	addProse := func(path string) {
-		if p := filepath.Clean(path); filepath.IsAbs(p) && p != "/" {
-			refs = append(refs, Reference{Path: p, Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: signal, Detail: detail, specKey: currentKey, literal: true})
+				unclean: !literal && (currentDotted || path != p), literal: literal})
 		}
 	}
 	// add applies the shell's pathname expansions to one candidate: braces,
@@ -1232,7 +1284,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			return
 		}
 		for _, path := range paths {
-			addOne(path)
+			emit(path, false)
 		}
 	}
 	consider := func(word string) {
@@ -1272,7 +1324,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			return
 		case specProse:
 			for _, path := range prosePaths(value) {
-				addProse(path)
+				emit(path, true)
 			}
 			return
 		}

@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"fmt"
 	"github.com/gitmoot/workspace-janitor/internal/core"
 	"math/rand/v2"
 	"os"
@@ -54,26 +55,61 @@ stages:
 	}
 }
 
+// mkTree creates each relative path under root: a name ending in "/" as a
+// directory, any other as a file (with its parents).
+func mkTree(t *testing.T, root string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		path := filepath.Join(root, name)
+		if strings.HasSuffix(name, "/") {
+			if err := os.MkdirAll(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // A stagehand agent prompt is text for the agent, never run by a shell
 // (live 2026-12-03: orgstudio-video.yaml's prompt made every stale-report
 // reply fail closed). Backticks, apostrophes and $ in it are ordinary
 // characters: they must not leave the spec unresolved or set a variable,
 // while an absolute path written in it still protects that path whole,
 // however it is delimited: quoted, in a padded or double-backtick code
-// span, as a Markdown link target, ending in a bracket, or holding an
-// apostrophe.
+// span, as a Markdown link target, after key=, between Unicode spaces,
+// ending in a bracket, holding an apostrophe, or a long name full of
+// brackets. A path never also protects an existing sibling named by a
+// shorter cut (release for release.assets).
 func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
+	w := t.TempDir()
+	long := "clip"
+	for i := 0; i < 23; i++ {
+		long += fmt.Sprintf("[t%d]", i)
+	}
+	long += "-x"
+	mkTree(t, w, "brief/rules.md", "release assets/rules.md", "single quoted/a.md", "code span/$x[1].md", "cost$5[a].md",
+		"padded span/rules.md", "tick`ed/notes.md", "release[1]/", "release/", "release.assets/rules.md", "linked-notes/rules.md",
+		"customers'/rules.md", "nbsp/rules.md", "kv/rules.md", long+"/", "from-description/")
 	spec := "stages:\n" +
 		"  - cmd: bash \"$OUT/run.sh\" \"$description/x.sh\"\n" +
 		"  - agent: omp\n" +
 		"    prompt: |\n" +
 		"      Read `edit-inputs.json` (TikTok/Reels): `final_state`/`role`, the shot's last frame.\n" +
-		"      Then compare it with (/work/brief/rules.md). OUT=/work/from-prose isn't a variable;\n" +
-		"      neither is $(date)/x or `hook`/y. Read \"/work/release assets/rules.md\",\n" +
-		"      '/work/single quoted/a.md', `/work/code span/$x[1].md` and /work/cost$5[a].md.\n" +
-		"      Also ` /work/padded span/rules.md ` and `` /work/tick`ed/notes.md `` and /work/release[1]\n" +
-		"      and [the rules](/work/linked-notes/rules.md) and /work/customers'/rules.md before today's plan.\n" +
-		"description: /work/from-description\n"
+		"      Then compare it with (W/brief/rules.md). OUT=W/from-prose isn't a variable;\n" +
+		"      neither is $(date)/x or `hook`/y. Read \"W/release assets/rules.md\",\n" +
+		"      'W/single quoted/a.md', `W/code span/$x[1].md` and W/cost$5[a].md.\n" +
+		"      Also ` W/padded span/rules.md ` and `` W/tick`ed/notes.md `` and W/release[1]\n" +
+		"      and [the rules](W/linked-notes/rules.md) and W/customers'/rules.md before today's plan.\n" +
+		"      Only \"W/release.assets/rules.md\"; set rules_file=W/kv/rules.md; see\u00a0W/nbsp/rules.md\u00a0now.\n" +
+		"      Tags: \"W/" + long + "\".\n" +
+		"description: W/from-description\n"
+	spec = strings.ReplaceAll(spec, "W/", w+"/")
 	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
 	if err != nil {
 		t.Fatal(err)
@@ -85,16 +121,16 @@ func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 	for _, ref := range refs {
 		exact[ref.Path] = true
 	}
-	for _, want := range []string{"/work/brief/rules.md", "/work/release assets/rules.md", "/work/single quoted/a.md",
-		"/work/code span/$x[1].md", "/work/cost$5[a].md", "/work/from-description", "/work/padded span/rules.md",
-		"/work/tick`ed/notes.md", "/work/release[1]", "/work/linked-notes/rules.md", "/work/customers'/rules.md"} {
-		if !exact[want] {
+	for _, want := range []string{"brief/rules.md", "release assets/rules.md", "single quoted/a.md", "code span/$x[1].md",
+		"cost$5[a].md", "from-description", "padded span/rules.md", "tick`ed/notes.md", "release[1]", "linked-notes/rules.md",
+		"customers'/rules.md", "release.assets/rules.md", "kv/rules.md", "nbsp/rules.md", long} {
+		if !exact[filepath.Join(w, want)] {
 			t.Errorf("missing %q from the prose", want)
 		}
 	}
-	for _, leaked := range []string{"/work/from-prose/run.sh", "/work/from-description/x.sh"} {
-		if exact[leaked] {
-			t.Errorf("prose set a variable: %q", leaked)
+	for _, wrong := range []string{"release", "from-prose/run.sh", "from-description/x.sh"} {
+		if exact[filepath.Join(w, wrong)] {
+			t.Errorf("prose produced %q", wrong)
 		}
 	}
 }
@@ -118,45 +154,50 @@ func TestSpecPathReferencesEnvEntryNamedLikeProseIsAVariable(t *testing.T) {
 // A literal prose path containing the run-id marker is not run-dependent:
 // it is protected as written, never folded into the run directory.
 func TestStagehandProsePathIsNotFoldedAsRunDependent(t *testing.T) {
+	w := t.TempDir()
+	mkTree(t, w, stagehandRunPlaceholder+"-notes/a.md")
 	report := &core.CollectorReport{Status: core.CollectorRan}
-	path := "/work/" + stagehandRunPlaceholder + "-notes/a.md"
+	path := filepath.Join(w, stagehandRunPlaceholder+"-notes/a.md")
 	spec := "stages:\n  - agent: omp\n    prompt: read `" + path + "` first\n"
 	refs := stagehandSpecRefs(spec, "d", nil, "/runs", "/work/source", "spec", nil, report)
 	if report.Status != core.CollectorRan || report.Unknowns != 0 {
 		t.Fatalf("prose path marked the source partial: %+v", report)
 	}
-	found := false
-	for _, ref := range refs {
-		if ref.Subtree || ref.Path == "/runs" {
-			t.Fatalf("prose path folded as run-dependent: %+v", ref)
-		}
-		found = found || ref.Path == path
-	}
-	if !found {
+	if len(refs) != 1 || refs[0].Path != path || refs[0].Subtree {
 		t.Fatalf("want %s protected as written: %+v", path, refs)
 	}
 }
 
-// Seeded property pass over prosePaths: a path made of path characters and
-// stop characters, written in random prose with a random opening and
-// closing delimiter, is always among the cuts, and the output stays bounded
-// by the number of path starts.
+// Seeded property pass over prosePaths: an existing path whose names hold
+// stop runes (spaces, a no-break space, quotes, brackets, dots), written in
+// random prose between a random opening and closing delimiter, is always
+// found whole, even though every shorter cut of each name exists too as a
+// decoy sibling; no existing path that is not the written one or one of
+// its directories is returned; and the output stays bounded.
 func TestProsePathsFindsEmbeddedPathsProperty(t *testing.T) {
 	rng := rand.New(rand.NewPCG(20261203, 1))
-	const pathChars = "abcxyz019_-$*~" + prosePathStop
-	words := []string{"read", "the", "shot's", "TikTok/Reels", "`final_state`/`role`", "it's", "$(date)/x", "[a](b)", "\"q\""}
-	opens := []string{" ", "(", "`", "`` ", "` ", "\"", "'", "[", "<", "](", "\n"}
-	closes := []string{" ", ")", "`", " ``", " `", "\"", "'", "]", ">", ".", ",", "\n", ""}
+	nameRunes := []rune("abcxyz019_-$*~ `'\"()[]{}<>,;:!?.\u00a0")
+	letters := []rune("abcxyz")
+	words := []string{"read", "the", "shot's", "TikTok/Reels", "`final_state`/`role`", "it's", "[a](b)", "\"q\"", "k=v"}
+	opens := []string{" ", "(", "`", "`` ", "` ", "\"", "'", "[", "<", "](", "\n", "=", "\u00a0"}
+	closes := []string{" ", ")", "`", " ``", " `", "\"", "'", "]", ">", ".", ",", "\n", "", "\u00a0"}
 	for i := 0; i < 400; i++ {
-		var path strings.Builder
-		for part := 0; part < 1+rng.IntN(4); part++ {
-			path.WriteByte('/')
-			path.WriteByte("abcxyz"[rng.IntN(6)]) // a component never starts with a stop
-			for range rng.IntN(10) {
-				path.WriteByte(pathChars[rng.IntN(len(pathChars))])
+		root := t.TempDir()
+		want := root
+		for part := 0; part < 1+rng.IntN(3); part++ {
+			name := []rune{letters[rng.IntN(len(letters))]}
+			for range rng.IntN(8) {
+				name = append(name, nameRunes[rng.IntN(len(nameRunes))])
 			}
+			name = append(name, letters[rng.IntN(len(letters))])
+			for j, r := range name {
+				if j > 0 && proseStop(r) {
+					mkTree(t, want, string(name[:j])+"/") // a decoy sibling named by a shorter cut
+				}
+			}
+			want = filepath.Join(want, string(name))
 		}
-		want := strings.TrimRight(path.String(), " \t\r")
+		mkTree(t, want, "./")
 		var text strings.Builder
 		for range rng.IntN(6) {
 			text.WriteString(words[rng.IntN(len(words))] + " ")
@@ -169,8 +210,13 @@ func TestProsePathsFindsEmbeddedPathsProperty(t *testing.T) {
 		if !slices.Contains(got, want) {
 			t.Fatalf("case %d: %q not found in %q: %q", i, want, text.String(), got)
 		}
-		if starts := strings.Count(text.String(), "/"); len(got) > starts*(maxProsePrefixes+1) {
-			t.Fatalf("case %d: %d cuts from %d slashes", i, len(got), starts)
+		for _, path := range got {
+			if _, err := os.Lstat(path); err == nil && core.PathWithin(path, root) && !core.PathWithin(want, path) {
+				t.Fatalf("case %d: %q protects %q, which the prose does not name", i, text.String(), path)
+			}
+		}
+		if starts := strings.Count(text.String(), "/"); len(got) > starts*(maxNameBytes+2) {
+			t.Fatalf("case %d: %d paths from %d slashes", i, len(got), starts)
 		}
 	}
 }
