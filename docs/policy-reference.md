@@ -27,26 +27,39 @@ container, so the process collector never sees the host directory a Compose
 project runs from. The service collector therefore asks the Docker Engine API
 at `collectors.docker_socket` (default `/var/run/docker.sock`) once per scan,
 read-only: `GET /containers/json?all=1` over the unix socket, within
-`limits.command_timeout` and a 32 MiB response bound. For every container,
-running or stopped (a stopped Compose project restarts from its directory),
-these absolute paths are blocking service references:
+`limits.command_timeout` (the services collector's deadline; the request adds
+none of its own) and a 32 MiB response bound. A redirect is not followed: only
+the first answer counts. For every container, running or stopped (a stopped
+Compose project restarts from its directory), these absolute paths are blocking
+service references:
 
 | Container data | Signal |
 | --- | --- |
 | Label `com.docker.compose.project.working_dir` | `docker_compose_working_dir` |
-| Each comma-separated path of label `com.docker.compose.project.config_files` | `docker_compose_file` |
-| Each comma-separated path of label `com.docker.compose.project.environment_file` | `docker_compose_env_file` |
-| `Source` of each `bind` mount (volumes are skipped) | `docker_bind_mount` |
+| Each path of label `com.docker.compose.project.config_files` | `docker_compose_file` |
+| Each path of label `com.docker.compose.project.environment_file` | `docker_compose_env_file` |
+| `Source` of each `bind` mount (volumes are skipped), with everything under it | `docker_bind_mount` |
+
+Paths are taken exactly as Docker reports them, whitespace included, and only
+cleaned; `collectors.docker_socket` is likewise used verbatim. A path spelled
+through a symlink is protected both as reported and as resolved (the deepest
+existing part is resolved, so a missing path still protects where it would
+be). Compose joins the paths of a list label with unescaped commas, and a path
+may contain a comma: a fragment that is not absolute continues the previous
+path (`/work/config,blue/compose.yml` is one path), and an absolute fragment
+starts a new one unless the previous path followed by a comma exists on disk.
 
 The evidence names the container and its state, for example `docker container
-app_db (running) compose working_dir`. `/` is never a reference. A socket that
-does not exist means the host has no Docker: nothing is referenced and the
-evidence stays complete. Any other failure (permission denied, refused
-connection, timeout, an answer other than 200, a body that does not parse or
-exceeds the bound) leaves the service evidence incomplete, which refuses every
-removal and makes `report stale` suggest nothing. Run the janitor as a user
-that may read the socket (root or the `docker` group), or set
-`docker_socket: ""` to disable Docker evidence explicitly.
+app_db (running) compose working_dir`; a resolved path adds `through` and the
+reported one. `/` is never a reference. A socket that does not exist means the
+host has no Docker: nothing is referenced and the evidence stays complete. Any
+other failure (permission denied, refused connection, timeout, an answer other
+than 200, a body that is not a JSON array or exceeds the bound, a list label
+that does not begin with an absolute path or could be split two ways, a path
+whose symlinks cannot be resolved) leaves the service evidence incomplete,
+which refuses every removal and makes `report stale` suggest nothing. Run the
+janitor as a user that may read the socket (root or the `docker` group), or
+set `docker_socket: ""` to disable Docker evidence explicitly.
 
 ## Capacity targets
 

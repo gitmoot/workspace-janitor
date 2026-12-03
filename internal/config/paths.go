@@ -174,10 +174,16 @@ func EnsureDir(dirs ...string) error {
 	return nil
 }
 
-// ExpandPath expands a leading "~" against home and cleans the result.
+// ExpandPath expands a leading "~" against home and cleans the result,
+// ignoring surrounding whitespace.
 // "~user" is rejected: resolving another account's home is never implicit.
 func ExpandPath(p, home string) (string, error) {
-	p = strings.TrimSpace(p)
+	return expandLiteralPath(strings.TrimSpace(p), home)
+}
+
+// expandLiteralPath is ExpandPath for a path whose every character counts:
+// surrounding whitespace is kept as part of it.
+func expandLiteralPath(p, home string) (string, error) {
 	if p == "" {
 		return "", fmt.Errorf("path must not be empty")
 	}

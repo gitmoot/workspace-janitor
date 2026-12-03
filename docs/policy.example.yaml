@@ -431,8 +431,9 @@ collectors:
   # Docker Engine API socket, asked once per scan (GET /containers/json?all=1,
   # read-only, within limits.command_timeout). For every container, running
   # or stopped, its compose project directory, compose and environment files
-  # and bind mount sources are blocking service references. A missing socket
-  # means no Docker; an unreadable one blocks every removal. "" disables it.
+  # and bind mount sources (with everything under them) are blocking service
+  # references, as reported and, through symlinks, as resolved. A missing
+  # socket means no Docker; an unreadable one blocks every removal. "" disables it.
   docker_socket: /var/run/docker.sock
   # Optional: ask herdr ("<binary> agent list --json", no shell, within
   # limits.command_timeout) which OMP sessions live agents resume. Such a

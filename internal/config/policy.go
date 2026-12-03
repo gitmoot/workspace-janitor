@@ -1000,14 +1000,15 @@ func (p Policy) clone() Policy {
 // validation instead of being silently corrected to the default.
 func (p *Policy) normalize(paths Paths, defaults Policy) core.FieldErrors {
 	var errs core.FieldErrors
-	expand := func(field, value string) string {
-		expanded, err := ExpandPath(value, paths.Home)
+	expandWith := func(expandPath func(p, home string) (string, error), field, value string) string {
+		expanded, err := expandPath(value, paths.Home)
 		if err != nil {
 			errs.Add(field, "%s", err.Error())
 			return value
 		}
 		return expanded
 	}
+	expand := func(field, value string) string { return expandWith(ExpandPath, field, value) }
 	for i := range p.Roots {
 		p.Roots[i].Path = expand(fmt.Sprintf("roots[%d].path", i), p.Roots[i].Path)
 	}
@@ -1084,7 +1085,8 @@ func (p *Policy) normalize(paths Paths, defaults Policy) core.FieldErrors {
 	}
 	p.Collectors.StagehandStateDir = expand("collectors.stagehand_state_dir", p.Collectors.StagehandStateDir)
 	if p.Collectors.DockerSocket != "" {
-		p.Collectors.DockerSocket = expand("collectors.docker_socket", p.Collectors.DockerSocket)
+		// Docker is dialled at exactly this path: whitespace is part of it.
+		p.Collectors.DockerSocket = expandWith(expandLiteralPath, "collectors.docker_socket", p.Collectors.DockerSocket)
 	}
 	for i := range p.Collectors.StagehandDirs {
 		p.Collectors.StagehandDirs[i] = expand(fmt.Sprintf("collectors.stagehand_dirs[%d]", i), p.Collectors.StagehandDirs[i])

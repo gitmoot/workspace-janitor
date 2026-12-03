@@ -408,7 +408,8 @@ type Reference struct {
 	// Subtree also protects every entry inside Path. It is used only where
 	// the unknown part of a path is bounded by construction (a stagehand
 	// run id is an integer, so a run's work stays inside <state>/runs, and
-	// a path built from it stays inside the directory above it).
+	// a path built from it stays inside the directory above it) or where
+	// everything under Path is in use (a Docker bind mount's source).
 	Subtree          bool
 	ExportArchive    *core.ExportArchiveBinding    `json:"export_archive,omitempty"`
 	WorkspaceArchive *core.WorkspaceArchiveBinding `json:"workspace_archive,omitempty"`
