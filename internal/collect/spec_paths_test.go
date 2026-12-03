@@ -99,6 +99,22 @@ func TestSpecPathReferencesEnvListItemKeepsWholeValue(t *testing.T) {
 	}
 }
 
+// An env list PATH protects each of its directories, as it did before list
+// items stopped being shell-split.
+func TestSpecPathReferencesEnvListPathProtectsEachDirectory(t *testing.T) {
+	spec := "env:\n  - PATH=/usr/bin:/work/workspace-bin\nstages:\n  - cmd: nightly\n"
+	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+	if err != nil || len(unresolved) != 0 {
+		t.Fatalf("unresolved = %q, err = %v", unresolved, err)
+	}
+	for _, ref := range refs {
+		if ref.Path == "/work/workspace-bin" {
+			return
+		}
+	}
+	t.Fatalf("references = %+v, want /work/workspace-bin", refs)
+}
+
 // A stagehand agent prompt and a pipeline description are text for an
 // agent or a person, never run by a shell (live 2026-12-03:
 // orgstudio-video.yaml's prompt made every stale-report reply fail
