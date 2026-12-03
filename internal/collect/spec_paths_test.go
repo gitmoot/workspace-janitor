@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -50,6 +51,75 @@ stages:
 			t.Errorf("missing %q", want)
 		}
 	}
+}
+
+// mkTree creates each relative path under root: a name ending in "/" as a
+// directory, any other as a file (with its parents).
+func mkTree(t *testing.T, root string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		path := filepath.Join(root, name)
+		if strings.HasSuffix(name, "/") {
+			if err := os.MkdirAll(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A stagehand agent prompt and a pipeline description are text for an
+// agent or a person, never run by a shell (live 2026-12-03:
+// orgstudio-video.yaml's prompt made every stale-report reply fail
+// closed). They are not read at all: their backticks, $ and NAME=value
+// words neither leave the spec unresolved nor set a variable, and paths
+// written in them protect nothing. The shell fields around them still
+// count.
+func TestSpecPathReferencesIgnoresStagehandProse(t *testing.T) {
+	spec := "stages:\n" +
+		"  - cmd: bash \"$OUT/run.sh\" \"$description/x.sh\" /work/cmd-dir/run.sh\n" +
+		"  - agent: omp\n" +
+		"    prompt: |\n" +
+		"      Read `edit-inputs.json` (TikTok/Reels): `final_state`/`role`, the shot's last frame.\n" +
+		"      OUT=/work/from-prose isn't a variable; neither is $(date)/x or `hook`/y.\n" +
+		"      Compare with \"/work/prose-quoted/rules.md\" and /work/prose-bare/rules.md.\n" +
+		"description: /work/from-description\n"
+	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(unresolved, []string{"$OUT/run.sh", "$description/x.sh"}) {
+		t.Fatalf("unresolved = %q, want only the command's $OUT/run.sh and $description/x.sh", unresolved)
+	}
+	var paths []string
+	for _, ref := range refs {
+		paths = append(paths, ref.Path)
+	}
+	if !slices.Equal(paths, []string{"/work/cmd-dir/run.sh"}) {
+		t.Fatalf("references = %q, want only the command's /work/cmd-dir/run.sh", paths)
+	}
+}
+
+// An env map entry is an environment variable whatever its name: one named
+// like a prose field still sets the variable a command uses.
+func TestSpecPathReferencesEnvEntryNamedLikeProseIsAVariable(t *testing.T) {
+	spec := "env:\n  description: /work/env-desc\nstages:\n  - cmd: bash \"$description/run.sh\"\n"
+	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+	if err != nil || len(unresolved) != 0 {
+		t.Fatalf("unresolved = %q, err = %v", unresolved, err)
+	}
+	for _, ref := range refs {
+		if ref.Path == "/work/env-desc/run.sh" {
+			return
+		}
+	}
+	t.Fatalf("env entry not used as a variable: %+v", refs)
 }
 
 // A path built from a value the spec does not state may point anywhere,

@@ -741,9 +741,38 @@ func gatherStagehandDatabase(ctx context.Context, opts *Options, report *core.Co
 	return refs
 }
 
-// stagehandFileKeys are stagehand spec fields that name a file and that
-// stagehand resolves against the pipeline's source directory when relative.
-var stagehandFileKeys = map[string]bool{"prompt_file": true, "env_file": true, "input_file": true, "schema_file": true}
+// specField classifies a spec field that specPathReferences must not read
+// as shell text.
+type specField int
+
+const (
+	// specLiteral fields name one file the caller resolves itself.
+	specLiteral specField = iota + 1
+	// specProse fields are text for a person or an agent, never run by a
+	// shell: they are not read at all, so they name no path, set no
+	// variable and leave nothing unresolved.
+	specProse
+)
+
+// stagehandFields are the stagehand spec fields that are not shell text:
+// the file fields stagehand resolves against the pipeline's source
+// directory when relative, and an agent stage's prompt and a pipeline's
+// description, which stagehand never runs (the prompt goes to the agent
+// as written).
+var stagehandFields = map[string]specField{
+	"prompt_file": specLiteral, "env_file": specLiteral, "input_file": specLiteral, "schema_file": specLiteral,
+	"prompt": specProse, "description": specProse,
+}
+
+// specFieldOf classifies the value of key in a map that sits under parent.
+// An entry of an env map is an environment variable whatever its name, so
+// it is never a literal or prose field.
+func specFieldOf(fields map[string]specField, parent, key string) specField {
+	if strings.EqualFold(parent, "env") || strings.EqualFold(parent, "environment") {
+		return 0
+	}
+	return fields[strings.ToLower(key)]
+}
 
 // stagehandSpecRefs extracts the references of one stagehand spec and folds
 // run-directory paths into <state>/runs (see gatherStagehand). A relative
@@ -763,8 +792,8 @@ func stagehandSpecRefs(spec, detail string, runtime map[string]string, runsDir, 
 	}
 	// Stagehand reads these fields literally: no shell or variable
 	// expansion, so $, ` and a leading ~ are ordinary characters here.
-	walkConfigKeyedStrings(docs, "", func(key, value string) {
-		if !stagehandFileKeys[strings.ToLower(key)] || value == "" {
+	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, _ bool) {
+		if specFieldOf(stagehandFields, parent, key) != specLiteral || value == "" {
 			return
 		}
 		if filepath.IsAbs(value) {
@@ -777,7 +806,7 @@ func stagehandSpecRefs(spec, detail string, runtime map[string]string, runsDir, 
 		}
 		refs = append(refs, Reference{Path: filepath.Join(source, value), Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: "stagehand_path", Detail: detail + " (" + key + ")"})
 	})
-	found, unresolved, err := specPathReferences(spec, "stagehand_path", detail, runtime, stagehandFileKeys)
+	found, unresolved, err := specPathReferences(spec, "stagehand_path", detail, runtime, stagehandFields)
 	if err != nil {
 		noteUnreadable(report, fmt.Sprintf("could not parse %s: %v", label, err))
 		return refs
@@ -1074,9 +1103,10 @@ func readDirBudgeted(ctx context.Context, dir string, budget *int, visit func(os
 //     "..", included. It is returned as unresolved, and the caller must
 //     treat the whole source as unknown.
 //
-// literal names fields the caller resolves itself, literally; they are not
-// read as shell text here.
-func specPathReferences(spec, signal, detail string, runtime map[string]string, literal map[string]bool) ([]Reference, []string, error) {
+// fields names fields that are not shell text: specLiteral fields the
+// caller resolves itself, literally, and specProse fields, which are not
+// read at all.
+func specPathReferences(spec, signal, detail string, runtime map[string]string, fields map[string]specField) ([]Reference, []string, error) {
 	var docs []any
 	decoder := yaml.NewDecoder(strings.NewReader(spec))
 	var err error
@@ -1114,8 +1144,16 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	for name, value := range runtime {
 		setVar(name, value)
 	}
-	walkConfigMaps(docs, func(key, value string) { setVar(key, value) })
-	walkConfigStrings(docs, func(value string) {
+	// One classification gate for both discovery rules: a prose string
+	// never sets a variable, either as a map entry (NAME: value) or through
+	// a NAME=value word in it.
+	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, entry bool) {
+		if specFieldOf(fields, parent, key) == specProse {
+			return
+		}
+		if entry {
+			setVar(key, value)
+		}
 		forEachWord(value, 0, func(word string) {
 			if name, val, ok := strings.Cut(word, "="); ok {
 				setVar(name, val)
@@ -1129,7 +1167,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	// spelling, before any expansion or in a substituted value, has a "."
 	// or ".." component.
 	var currentDotted bool
-	addOne := func(path string) {
+	emit := func(path string) {
 		if p := filepath.Clean(path); filepath.IsAbs(p) && p != "/" {
 			refs = append(refs, Reference{Path: p, Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: signal, Detail: detail, specKey: currentKey,
 				unclean: currentDotted || path != p})
@@ -1145,7 +1183,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			return
 		}
 		for _, path := range paths {
-			addOne(path)
+			emit(path)
 		}
 	}
 	consider := func(word string) {
@@ -1178,9 +1216,10 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	// A path field's whole value is one path and may contain spaces
 	// (cwd: /a b). A command field is shell text: only its words count, or a
 	// whole command line would be read as one long path.
-	walkConfigKeyedStrings(docs, "", func(key, value string) {
+	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, _ bool) {
 		currentKey = key
-		if literal[strings.ToLower(key)] {
+		switch specFieldOf(fields, parent, key) {
+		case specLiteral, specProse:
 			return
 		}
 		if whole := strings.TrimSpace(value); !commandKeys[strings.ToLower(key)] && strings.HasPrefix(whole, "/") && !strings.Contains(whole, "\n") {
@@ -1414,53 +1453,36 @@ var commandKeys = map[string]bool{
 }
 
 // walkConfigKeyedStrings calls visit with every string value (and map key)
-// in a decoded configuration document and the map key it sits under; list
-// items inherit their list's key.
-func walkConfigKeyedStrings(node any, key string, visit func(key, value string)) {
+// in a decoded configuration document, the map key it sits under, and the
+// key its map sits under (parent); list items inherit their list's keys.
+// entry is true for a string that is itself a map entry's value, not a list
+// item or a map key.
+func walkConfigKeyedStrings(node any, parent, key string, visit func(parent, key, value string, entry bool)) {
 	switch value := node.(type) {
 	case string:
-		visit(key, value)
+		visit(parent, key, value, false)
 	case map[string]any:
 		for name, child := range value {
-			visit("", name)
-			walkConfigKeyedStrings(child, name, visit)
-		}
-	case map[any]any:
-		for name, child := range value {
-			text, _ := name.(string)
-			walkConfigKeyedStrings(name, "", visit)
-			walkConfigKeyedStrings(child, text, visit)
-		}
-	case []any:
-		for _, child := range value {
-			walkConfigKeyedStrings(child, key, visit)
-		}
-	}
-}
-
-// walkConfigMaps calls visit with every string-valued entry of every map in
-// a decoded configuration document.
-func walkConfigMaps(node any, visit func(key, value string)) {
-	switch value := node.(type) {
-	case map[string]any:
-		for key, child := range value {
+			visit(key, "", name, false)
 			if text, ok := child.(string); ok {
-				visit(key, text)
+				visit(key, name, text, true)
+				continue
 			}
-			walkConfigMaps(child, visit)
+			walkConfigKeyedStrings(child, key, name, visit)
 		}
 	case map[any]any:
-		for key, child := range value {
-			if name, ok := key.(string); ok {
-				if text, ok := child.(string); ok {
-					visit(name, text)
-				}
+		for name, child := range value {
+			text, isText := name.(string)
+			walkConfigKeyedStrings(name, key, "", visit)
+			if childText, ok := child.(string); ok && isText {
+				visit(key, text, childText, true)
+				continue
 			}
-			walkConfigMaps(child, visit)
+			walkConfigKeyedStrings(child, key, text, visit)
 		}
 	case []any:
 		for _, child := range value {
-			walkConfigMaps(child, visit)
+			walkConfigKeyedStrings(child, parent, key, visit)
 		}
 	}
 }

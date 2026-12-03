@@ -551,9 +551,10 @@ func TestStaleReportKeepSuppressesUntilExpiry(t *testing.T) {
 
 // Live-use evidence follows the quarantine/expiry recheck rules: a skipped
 // process collector or a partial Gitmoot collector makes the whole report
-// incomplete, so no entry is suggested for archiving and every reply is
-// refused, even for items that would otherwise pass.
-func TestStaleReportIncompleteLiveUseEvidenceSuggestsNothingAndRefusesReplies(t *testing.T) {
+// incomplete, so no entry is suggested for archiving and every release is
+// refused, even for items that would otherwise pass. A keep is still
+// recorded: keeping removes nothing, so it needs no not-in-use evidence.
+func TestStaleReportIncompleteLiveUseEvidenceRefusesReleasesOnly(t *testing.T) {
 	for _, tc := range []struct {
 		name, collector string
 		degrade         func(t *testing.T, x *staleFixture)
@@ -600,7 +601,6 @@ func TestStaleReportIncompleteLiveUseEvidenceSuggestsNothingAndRefusesReplies(t 
 			}
 			for _, reply := range [][]string{
 				{"release", x.source, "--role", "coordinator"},
-				{"keep", x.source, "--role", "coordinator"},
 				{"release", owned, "--role", "seat-a"},
 			} {
 				code, stderr := x.reply(t, reply...)
@@ -609,7 +609,12 @@ func TestStaleReportIncompleteLiveUseEvidenceSuggestsNothingAndRefusesReplies(t 
 				}
 			}
 			if n := replyCount(t, x); n != 0 {
-				t.Fatalf("%d replies recorded on incomplete evidence", n)
+				t.Fatalf("%d releases recorded on incomplete evidence", n)
+			}
+			x.mustReply(t, "keep", x.source, "--role", "coordinator")
+			x.mustReply(t, "keep", owned, "--role", "seat-a")
+			if n := replyCount(t, x); n != 2 {
+				t.Fatalf("%d replies recorded, want the 2 keeps", n)
 			}
 		})
 	}
