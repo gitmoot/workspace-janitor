@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/user"
@@ -14,8 +15,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/BurntSushi/toml"
+	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
 	"gopkg.in/yaml.v3"
 )
@@ -826,7 +829,7 @@ func stagehandSpecRefs(spec, detail string, runtime map[string]string, runsDir, 
 	}
 	// Stagehand reads these fields literally: no shell or variable
 	// expansion, so $, ` and a leading ~ are ordinary characters here.
-	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, origin valueOrigin) {
+	walkConfigKeyedStrings(docs, func(parent, key, value string, origin valueOrigin) {
 		if specFieldOf(stagehandFields, parent, key, origin) != specLiteral || value == "" {
 			return
 		}
@@ -1141,7 +1144,10 @@ func readDirBudgeted(ctx context.Context, dir string, budget *int, visit func(os
 //     on this host run as the same user. runtime adds variables the runner
 //     itself sets.
 //   - Each expanded word counts, as does the value after every = and each
-//     :-separated part of it.
+//     :-separated part of it. A URL (scheme://...) in that chain ends it:
+//     a remote URL names no host path (its query is not read), and a local
+//     file URL names its path; a value assigned to a *PATH name is a path
+//     list even when it looks like a URL (PATH=bin://work/bin).
 //   - A word still holding an unresolved expansion ($x, $(...), `...`) and a
 //     / is a path whose location is unknown: the value may hold anything,
 //     "..", included. It is returned as unresolved, and the caller must
@@ -1189,7 +1195,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 		setVar(name, value)
 	}
 	// One classification gate for every binding rule (see specField).
-	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, origin valueOrigin) {
+	walkConfigKeyedStrings(docs, func(parent, key, value string, origin valueOrigin) {
 		switch specFieldOf(fields, parent, key, origin) {
 		case specEnv:
 			setVar(key, value)
@@ -1213,9 +1219,24 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	// or ".." component.
 	var currentDotted bool
 	emit := func(path string) {
-		if p := filepath.Clean(path); filepath.IsAbs(p) && p != "/" {
+		p := filepath.Clean(path)
+		if !filepath.IsAbs(p) {
+			return
+		}
+		// The lexical root protects nothing, but the spelling may still
+		// land elsewhere through a symlink (/a/link/../..): resolve it.
+		if p != "/" {
 			refs = append(refs, Reference{Path: p, Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: signal, Detail: detail, specKey: currentKey,
 				unclean: currentDotted || path != p})
+		}
+		// The program opens the spelled path, so the kernel follows its
+		// symlinks: protect where it really lands too. Where that cannot
+		// be established, the spec may reach anything: unresolved.
+		real, ok := realSpelledPath(path)
+		if !ok {
+			unresolved = append(unresolved, path)
+		} else if real != p && real != "/" && real != "" {
+			refs = append(refs, Reference{Path: real, Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: signal, Detail: detail + " (through " + p + ")", specKey: currentKey})
 		}
 	}
 	// add applies the shell's pathname expansions to one candidate: braces,
@@ -1243,33 +1264,52 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 				}
 				continue
 			}
-			add(expanded)
-			rest := expanded
+			// seg is the expanded word, then the value after each "=" in
+			// turn; name is the text before that "=".
+			seg, name, inValue := expanded, "", false
 			for {
-				_, after, ok := strings.Cut(rest, "=")
-				if !ok {
+				kind, local := classifyURL(seg)
+				// A *PATH value is a path list even when it looks like a URL
+				// (PATH=bin://work/bin), but a file URL in it (MODEL_PATH=
+				// file:///x) is read as one too: both readings count.
+				if kind == localFileURL {
+					// Percent-decoded bytes, never a shell pattern.
+					emit(local)
+				}
+				if kind != notURL && !isPathListName(name) {
+					if kind == unknownURL {
+						unresolved = append(unresolved, seg)
+					}
 					break
 				}
-				add(after)
-				// A URL (scheme://...) is not a :-separated path list: its
-				// parts would be read as host paths (//host/x?q, //[).
-				if !urlScheme.MatchString(after) {
-					for _, part := range strings.Split(after, ":") {
+				add(seg)
+				if inValue {
+					for _, part := range strings.Split(seg, ":") {
 						add(part)
 					}
 				}
-				rest = after
+				var ok bool
+				if name, seg, ok = strings.Cut(seg, "="); !ok {
+					break
+				}
+				inValue = true
 			}
 		}
 	}
 	// A path field's whole value is one path and may contain spaces
 	// (cwd: /a b). A command field is shell text: only its words count, or a
 	// whole command line would be read as one long path.
-	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, origin valueOrigin) {
+	walkConfigKeyedStrings(docs, func(parent, key, value string, origin valueOrigin) {
 		currentKey = key
 		switch specFieldOf(fields, parent, key, origin) {
 		case specLiteral, specProse:
 			return
+		case specEnv:
+			// env: {PATH: ...} declares the same list as PATH=... does.
+			if isPathListName(key) {
+				consider(key + "=" + value)
+				return
+			}
 		case specEnvList:
 			// One word, spaces included: consider still takes the value
 			// after each = and every :-separated part (PATH=/a:/b).
@@ -1297,6 +1337,122 @@ var (
 	// unresolvedExpansion is anything a shell would still expand.
 	unresolvedExpansion = regexp.MustCompile("\\$|`")
 )
+
+// isPathListName reports whether name is a variable holding a :-separated
+// directory list (PATH, LD_LIBRARY_PATH, PYTHONPATH, ...).
+func isPathListName(name string) bool {
+	return shellName.MatchString(name) && strings.HasSuffix(name, "PATH")
+}
+
+// urlKind classifies a scheme://... (or file:) value.
+type urlKind int
+
+const (
+	notURL urlKind = iota
+	// networkURL names a resource on a network service, never a host path.
+	networkURL
+	// localFileURL is a file URL on this host; it names its path.
+	localFileURL
+	// unknownURL is any other URL: what it reaches is unknown.
+	unknownURL
+)
+
+// networkSchemes are URL schemes whose target is a network service.
+var networkSchemes = map[string]bool{
+	"http": true, "https": true, "ws": true, "wss": true, "ftp": true, "ftps": true, "sftp": true, "ssh": true,
+	"git": true, "git+ssh": true, "git+https": true, "s3": true, "gs": true, "postgres": true, "postgresql": true,
+	"mysql": true, "redis": true, "rediss": true, "mongodb": true, "mongodb+srv": true, "amqp": true, "amqps": true,
+	"smtp": true, "smtps": true, "imap": true, "imaps": true, "ldap": true, "ldaps": true, "tcp": true, "udp": true,
+	"grpc": true, "nats": true, "kafka": true, "docker": true, "oci": true, "rtmp": true, "rtsp": true,
+}
+
+// classifyURL reports what kind of URL s is and, for a file URL on this
+// host (file:/p, file:///p, file://localhost/p, file://127.0.0.1/p), the
+// path it names. A network URL names no host path (its query and
+// fragment are not paths either). Anything about a file URL that readers
+// treat differently makes it unknown, never silently empty: another
+// host (curl rejects even [::1]), a relative path, a malformed escape,
+// ".", ".." (encoded or not), empty or encoded "/" segments (dot-segment
+// removal order), a raw ? or # (query for curl, part of the name for
+// other readers), and raw glob characters { } [ ] * (curl expands them).
+func classifyURL(s string) (urlKind, string) {
+	if len(s) < 5 || !strings.EqualFold(s[:5], "file:") {
+		if !urlScheme.MatchString(s) {
+			return notURL, ""
+		}
+		scheme, _, _ := strings.Cut(s, "://")
+		if networkSchemes[strings.ToLower(scheme)] {
+			return networkURL, ""
+		}
+		return unknownURL, ""
+	}
+	path := s[5:]
+	if authority, ok := strings.CutPrefix(path, "//"); ok {
+		host, rest, _ := strings.Cut(authority, "/")
+		switch strings.ToLower(host) {
+		case "", "localhost", "127.0.0.1":
+		default:
+			return unknownURL, ""
+		}
+		path = "/" + rest
+	}
+	if !strings.HasPrefix(path, "/") {
+		return unknownURL, ""
+	}
+	if strings.ContainsAny(path, "?#{}[]*") {
+		return unknownURL, ""
+	}
+	if path == "/" {
+		return localFileURL, "/"
+	}
+	segments := strings.Split(strings.TrimSuffix(path[1:], "/"), "/")
+	for _, segment := range segments {
+		decoded, err := url.PathUnescape(segment)
+		if err != nil || segment == "" || decoded == "." || decoded == ".." || strings.Contains(decoded, "/") {
+			return unknownURL, ""
+		}
+	}
+	decoded, err := url.PathUnescape(path)
+	if err != nil {
+		return unknownURL, ""
+	}
+	return localFileURL, decoded
+}
+
+// realSpelledPath is where the kernel lands when it opens path as spelled:
+// a symlink is followed before a ".." after it is applied. real is "" when
+// the open cannot succeed (a missing directory or a non-directory on the
+// way). A path that does not exist resolves through its existing part
+// (config.ResolvePath), after the part up to its last ".." is resolved
+// the kernel's way. ok is false when the landing place cannot be
+// established: an unreadable component, a symlink loop, too many links.
+func realSpelledPath(path string) (real string, ok bool) {
+	real, err := filepath.EvalSymlinks(path)
+	switch {
+	case err == nil:
+		return real, true
+	case errors.Is(err, syscall.ENOTDIR):
+		return "", true
+	case !errors.Is(err, fs.ErrNotExist):
+		return "", false
+	}
+	parts := strings.Split(path, "/")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if parts[i] != ".." {
+			continue
+		}
+		base, err := filepath.EvalSymlinks(strings.Join(parts[:i+1], "/"))
+		switch {
+		case err == nil:
+			return config.ResolvePath(filepath.Join(base, strings.Join(parts[i+1:], "/")))
+		case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+			return "", true
+		default:
+			return "", false
+		}
+	}
+	return config.ResolvePath(path)
+}
 
 // forEachWord calls visit with every shell word of text, splitting quoted
 // words that are themselves commands again, a few levels deep.
@@ -1526,11 +1682,13 @@ const (
 )
 
 // walkConfigKeyedStrings calls visit with every string value (and map key)
-// in a decoded configuration document, the map key it sits under, the key
+// in decoded configuration documents, the map key it sits under, the key
 // its map sits under (parent), and where it sits (origin); list items
 // inherit their list's keys.
-func walkConfigKeyedStrings(node any, parent, key string, visit func(parent, key, value string, origin valueOrigin)) {
-	walkKeyedStrings(node, parent, key, originScalar, visit)
+func walkConfigKeyedStrings(docs []any, visit func(parent, key, value string, origin valueOrigin)) {
+	for _, doc := range docs {
+		walkKeyedStrings(doc, "", "", originScalar, visit)
+	}
 }
 
 func walkKeyedStrings(node any, parent, key string, origin valueOrigin, visit func(parent, key, value string, origin valueOrigin)) {
