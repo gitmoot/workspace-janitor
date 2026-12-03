@@ -53,23 +53,22 @@ stages:
 	}
 }
 
-// mkTree creates each relative path under root: a name ending in "/" as a
-// directory, any other as a file (with its parents).
-func mkTree(t *testing.T, root string, names ...string) {
-	t.Helper()
-	for _, name := range names {
-		path := filepath.Join(root, name)
-		if strings.HasSuffix(name, "/") {
-			if err := os.MkdirAll(path, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+// Only shell text and declared env names set variables: a literal file
+// field, whatever its value spells, and a NAME=value word inside an env
+// value set none, so a command using such a name stays unresolved
+// rather than resolving to a fabricated path.
+func TestSpecPathReferencesLiteralAndEnvValuesFabricateNoVariables(t *testing.T) {
+	for _, spec := range []string{
+		"env_file: /etc/x.env\nstages:\n  - cmd: bash \"$env_file/run.sh\"\n",
+		"prompt_file: OUT=/work/decoy\nstages:\n  - cmd: bash \"$OUT/run.sh\"\n",
+		"env:\n  BUILD_FLAGS: '--define OUT=/work/decoy'\nstages:\n  - cmd: bash \"$OUT/run.sh\"\n",
+	} {
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, nil, 0o644); err != nil {
-			t.Fatal(err)
+		if len(unresolved) != 1 {
+			t.Errorf("%q: unresolved = %q, want the command's one word; refs %+v", spec, unresolved, refs)
 		}
 	}
 }
