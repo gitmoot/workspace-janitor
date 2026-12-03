@@ -1272,14 +1272,18 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 				// A *PATH value is a path list even when it looks like a URL
 				// (PATH=bin://work/bin), but a file URL in it (MODEL_PATH=
 				// file:///x) is read as one too: both readings count.
-				if kind == localFileURL {
+				switch kind {
+				case localFileURL:
 					// Percent-decoded bytes, never a shell pattern.
 					emit(local)
-				}
-				// An ambiguous file URL is unknown under any name, a *PATH
-				// one included (MODEL_PATH=file:///{a,b}/x).
-				if kind == unknownURL && (!isPathListName(name) || hasFileScheme(seg)) {
+				case ambiguousFileURL:
+					// Unknown under any name, a *PATH one included
+					// (MODEL_PATH=file:///{a,b}/x).
 					unresolved = append(unresolved, seg)
+				case unknownURL:
+					if !isPathListName(name) {
+						unresolved = append(unresolved, seg)
+					}
 				}
 				if kind != notURL && !isPathListName(name) {
 					break
@@ -1307,11 +1311,16 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 		case specLiteral, specProse:
 			return
 		case specEnv:
-			// The process receives the value intact: read it whole first
-			// (a file URL, a PATH list), as NAME=value. Its words still
-			// count below (an env value that holds arguments).
-			consider(key + "=" + value)
+			// The process receives the value intact. A *PATH value is a
+			// path list (NAME=value); a value that is a URL is read whole,
+			// so & ( ) ' inside a file URL do not split it. Any other
+			// value is scanned word by word below (it may hold options).
 			if isPathListName(key) {
+				consider(key + "=" + value)
+				return
+			}
+			if kind, _ := classifyURL(value); kind != notURL {
+				consider(value)
 				return
 			}
 		case specEnvList:
@@ -1329,11 +1338,6 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 		forEachWord(value, 0, consider)
 	})
 	return refs, unresolved, nil
-}
-
-// hasFileScheme reports whether s starts with the file: scheme.
-func hasFileScheme(s string) bool {
-	return len(s) >= 5 && strings.EqualFold(s[:5], "file:")
 }
 
 var (
@@ -1362,6 +1366,9 @@ const (
 	networkURL
 	// localFileURL is a file URL on this host; it names its path.
 	localFileURL
+	// ambiguousFileURL is a file URL that readers resolve differently: what
+	// it reaches is unknown under any name.
+	ambiguousFileURL
 	// unknownURL is any other URL: what it reaches is unknown.
 	unknownURL
 )
@@ -1385,9 +1392,15 @@ var networkSchemes = map[string]bool{
 // removal order), a raw ? or # (query for curl, part of the name for
 // other readers), raw glob characters { } [ ] * (curl expands them), and
 // a raw backslash or control byte (WHATWG parsers turn \ into / and drop
-// tabs; curl keeps them). Their percent-encoded forms are literal.
+// tabs; curl keeps them). Their percent-encoded forms are literal. So is
+// a value that becomes a file URL only after WHATWG strips leading or
+// trailing controls and spaces or removes tabs and newlines (fi\tle:).
+// All of these are ambiguousFileURL.
 func classifyURL(s string) (urlKind, string) {
-	if len(s) < 5 || !strings.EqualFold(s[:5], "file:") {
+	if cleaned := whatwgClean(s); cleaned != s && hasFileScheme(cleaned) {
+		return ambiguousFileURL, ""
+	}
+	if !hasFileScheme(s) {
 		if !urlScheme.MatchString(s) {
 			return notURL, ""
 		}
@@ -1403,15 +1416,15 @@ func classifyURL(s string) (urlKind, string) {
 		switch strings.ToLower(host) {
 		case "", "localhost", "127.0.0.1":
 		default:
-			return unknownURL, ""
+			return ambiguousFileURL, ""
 		}
 		path = "/" + rest
 	}
 	if !strings.HasPrefix(path, "/") {
-		return unknownURL, ""
+		return ambiguousFileURL, ""
 	}
 	if strings.ContainsAny(path, "?#{}[]*\\") || strings.ContainsFunc(path, func(r rune) bool { return r < ' ' || r == 0x7f }) {
-		return unknownURL, ""
+		return ambiguousFileURL, ""
 	}
 	if path == "/" {
 		return localFileURL, "/"
@@ -1420,14 +1433,31 @@ func classifyURL(s string) (urlKind, string) {
 	for _, segment := range segments {
 		decoded, err := url.PathUnescape(segment)
 		if err != nil || segment == "" || decoded == "." || decoded == ".." || strings.Contains(decoded, "/") {
-			return unknownURL, ""
+			return ambiguousFileURL, ""
 		}
 	}
 	decoded, err := url.PathUnescape(path)
 	if err != nil {
-		return unknownURL, ""
+		return ambiguousFileURL, ""
 	}
 	return localFileURL, decoded
+}
+
+// hasFileScheme reports whether s starts with the file: scheme.
+func hasFileScheme(s string) bool {
+	return len(s) >= 5 && strings.EqualFold(s[:5], "file:")
+}
+
+// whatwgClean is s as a WHATWG URL parser first sees it: leading and
+// trailing C0 controls and spaces stripped, tabs and newlines removed.
+func whatwgClean(s string) string {
+	s = strings.TrimFunc(s, func(r rune) bool { return r <= ' ' })
+	return strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // realSpelledPath is where the kernel lands when it opens path as spelled:

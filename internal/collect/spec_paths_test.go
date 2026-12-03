@@ -144,8 +144,6 @@ func TestSpecPathReferencesFileURLsAndPathListsProtect(t *testing.T) {
 		"env:\n  - SOURCE=file://localhost/work/workspace-bin/nightly\nstages:\n  - cmd: nightly\n",
 		"env:\n  - PATH=bin://work/workspace-bin\nstages:\n  - cmd: nightly\n",
 		"env:\n  MODEL_PATH: 'file://localhost/work/workspace-bin/model'\nstages:\n  - cmd: nightly\n",
-		"env:\n  SOURCE: 'file:///work/workspace-bin/model&current/input'\nstages:\n  - cmd: nightly\n",
-		"env:\n  SOURCE: \"file:///work/workspace-bin/it's (1)/input\"\nstages:\n  - cmd: nightly\n",
 		"stages:\n  - cmd: nightly file:///\n  - cmd: curl file:///work/workspace-bin/x\n",
 	} {
 		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
@@ -154,6 +152,24 @@ func TestSpecPathReferencesFileURLsAndPathListsProtect(t *testing.T) {
 		}
 		if !slices.ContainsFunc(refs, func(ref Reference) bool { return strings.HasPrefix(ref.Path, "/work/workspace-bin") }) {
 			t.Errorf("%q: refs = %+v, want /work/workspace-bin", spec, refs)
+		}
+	}
+}
+
+// An env-map value is passed intact: punctuation inside a file URL is
+// part of its path, and an option string is still read word by word.
+func TestSpecPathReferencesEnvMapValues(t *testing.T) {
+	for spec, want := range map[string]string{
+		"env:\n  SOURCE: 'file:///work/workspace-bin/model&current/input'\nstages:\n  - cmd: nightly\n":  "/work/workspace-bin/model&current/input",
+		"env:\n  SOURCE: \"file:///work/workspace-bin/it's (1)/input\"\nstages:\n  - cmd: nightly\n":     "/work/workspace-bin/it's (1)/input",
+		"env:\n  RSYNC_ARGS: '--log-file=/work/backup.log --exclude=*.tmp'\nstages:\n  - cmd: nightly\n": "/work/backup.log",
+	} {
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		if err != nil || len(unresolved) != 0 {
+			t.Fatalf("%q: unresolved = %q, err = %v", spec, unresolved, err)
+		}
+		if !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == want }) {
+			t.Errorf("%q: refs = %+v, want %s", spec, refs, want)
 		}
 	}
 }
@@ -335,6 +351,8 @@ func TestSpecPathReferencesUnknownURLIsUnresolved(t *testing.T) {
 		"env:\n  MODEL_PATH: 'file://localhost/work/{a,b}/input'\nstages:\n  - cmd: nightly\n",
 		"stages:\n  - cmd: node read.js 'file:///work/a\\\\..\\\\checkout/input'\n",
 		"stages:\n  - cmd: \"node read.js 'file:///work/a\\t/input'\"\n",
+		"env:\n  MODEL_PATH: \"\\tfile://localhost/work/workspace-bin/x\"\nstages:\n  - cmd: nightly\n",
+		"env:\n  - \"SOURCE=fi\\tle://localhost/work/workspace-bin/x\"\nstages:\n  - cmd: nightly\n",
 	} {
 		if _, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields); err != nil || len(unresolved) == 0 {
 			t.Errorf("%q: unresolved = %q, err = %v; want unresolved", spec, unresolved, err)
