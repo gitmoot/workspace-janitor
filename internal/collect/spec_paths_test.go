@@ -64,6 +64,8 @@ func TestSpecPathReferencesOnlyShellTextAndEnvKeysSetVariables(t *testing.T) {
 		"env:\n  BUILD_FLAGS: '--define OUT=/work/decoy'\nstages:\n  - cmd: bash \"$OUT/run.sh\"\n",
 		"stages:\n  - cwd: /work/decoy\n    cmd: bash \"$cwd/run.sh\"\n",
 		"stages:\n  - cwd: /work/checkout WORKSPACE=staging\n    cmd: bash \"$WORKSPACE/run.sh\"\n",
+		"env: WORKSPACE=staging\nstages:\n  - cmd: bash \"$WORKSPACE/run.sh\"\n",
+		"env:\n  - BUILD_FLAGS=--define WORKSPACE=staging\nstages:\n  - cmd: bash \"$WORKSPACE/run.sh\"\n",
 	} {
 		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
 		if err != nil {
@@ -72,6 +74,28 @@ func TestSpecPathReferencesOnlyShellTextAndEnvKeysSetVariables(t *testing.T) {
 		if len(unresolved) != 1 {
 			t.Errorf("%q: unresolved = %q, want the command's one word; refs %+v", spec, unresolved, refs)
 		}
+	}
+}
+
+// An env list item sets its name to everything after the first "=", spaces
+// included: the shell never splits it.
+func TestSpecPathReferencesEnvListItemKeepsWholeValue(t *testing.T) {
+	spec := "env:\n  - WORKSPACE=/work/actual script folder\nstages:\n  - cmd: bash \"$WORKSPACE/run.sh\"\n"
+	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+	if err != nil || len(unresolved) != 0 {
+		t.Fatalf("unresolved = %q, err = %v", unresolved, err)
+	}
+	var paths []string
+	for _, ref := range refs {
+		paths = append(paths, ref.Path)
+	}
+	for _, want := range []string{"/work/actual script folder", "/work/actual script folder/run.sh"} {
+		if !slices.Contains(paths, want) {
+			t.Errorf("references = %q, want %s", paths, want)
+		}
+	}
+	if slices.Contains(paths, "/work/actual") {
+		t.Errorf("references = %q, include the truncated /work/actual", paths)
 	}
 }
 
