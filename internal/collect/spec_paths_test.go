@@ -54,14 +54,15 @@ stages:
 }
 
 // Only shell text and declared env names set variables: a literal file
-// field, whatever its value spells, and a NAME=value word inside an env
-// value set none, so a command using such a name stays unresolved
+// field, any other map key such as cwd, and a NAME=value word inside an
+// env value set none, so a command using such a name stays unresolved
 // rather than resolving to a fabricated path.
-func TestSpecPathReferencesLiteralAndEnvValuesFabricateNoVariables(t *testing.T) {
+func TestSpecPathReferencesOnlyShellTextAndEnvKeysSetVariables(t *testing.T) {
 	for _, spec := range []string{
 		"env_file: /etc/x.env\nstages:\n  - cmd: bash \"$env_file/run.sh\"\n",
 		"prompt_file: OUT=/work/decoy\nstages:\n  - cmd: bash \"$OUT/run.sh\"\n",
 		"env:\n  BUILD_FLAGS: '--define OUT=/work/decoy'\nstages:\n  - cmd: bash \"$OUT/run.sh\"\n",
+		"stages:\n  - cwd: /work/decoy\n    cmd: bash \"$cwd/run.sh\"\n",
 	} {
 		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
 		if err != nil {
