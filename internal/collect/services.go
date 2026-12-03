@@ -768,10 +768,16 @@ var stagehandFields = map[string]specField{
 // An entry of an env map is an environment variable whatever its name, so
 // it is never a literal or prose field.
 func specFieldOf(fields map[string]specField, parent, key string) specField {
-	if strings.EqualFold(parent, "env") || strings.EqualFold(parent, "environment") {
+	if isEnvMap(parent) {
 		return 0
 	}
 	return fields[strings.ToLower(key)]
+}
+
+// isEnvMap reports whether a map under key parent is an environment map,
+// whose entries are variable names and values.
+func isEnvMap(parent string) bool {
+	return strings.EqualFold(parent, "env") || strings.EqualFold(parent, "environment")
 }
 
 // stagehandSpecRefs extracts the references of one stagehand spec and folds
@@ -1144,15 +1150,20 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	for name, value := range runtime {
 		setVar(name, value)
 	}
-	// One classification gate for both discovery rules: a prose string
-	// never sets a variable, either as a map entry (NAME: value) or through
-	// a NAME=value word in it.
+	// One classification gate for both discovery rules. A literal or
+	// prose field never sets a variable, neither as a map entry (NAME:
+	// value) nor through a NAME=value word in it. An env map entry sets
+	// exactly its declared name: its value is not shell text, so a
+	// NAME=value word inside it sets nothing.
 	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, entry bool) {
-		if specFieldOf(fields, parent, key) == specProse {
+		if specFieldOf(fields, parent, key) != 0 {
 			return
 		}
 		if entry {
 			setVar(key, value)
+		}
+		if isEnvMap(parent) {
+			return
 		}
 		forEachWord(value, 0, func(word string) {
 			if name, val, ok := strings.Cut(word, "="); ok {
