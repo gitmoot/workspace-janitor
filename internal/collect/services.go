@@ -796,22 +796,26 @@ const maxNameBytes = 255
 
 // prosePaths returns the absolute paths prose names, read as written: no
 // expansion, so $, *, [ and backslashes are ordinary characters. A path
-// starts at a "/" at the start of a line or after a stop rune or "=", but
-// not at the "//" of a URL: a scheme's authority and path name nothing
-// here, except file:///path, which names /path.
+// starts at a "/" at the start of a line or after a stop rune or "=".
 //
-// A path right after a quote ends at the next same quote on its line, and
-// one right after a run of n backticks at the next run of exactly n
-// backticks (a Markdown code span): the delimiters bound it, so it is taken
-// whole, existing or not, and the scan resumes after the closing delimiter.
-// Otherwise where each component ends is ambiguous (a name may hold
-// spaces, quotes, brackets or dots), so the filesystem decides: component
-// by component, the longest cut at a stop rune, or up to the next "/" or
-// end of line, that names an existing entry is taken, and the path
-// continues past a "/" only from a whole component. Once a component
-// exists under no cut, its cuts (at most NAME_MAX bytes) are returned under
-// the existing directory: they name nothing yet, so they protect only that
-// directory. A delimiter left open on its line bounds nothing.
+// A URL (scheme://...) is one token up to the next space: nothing in it is
+// a local path, except a file URL with no host or localhost, which names
+// its decoded path (query and fragment dropped).
+//
+// A path that opens a quoted string or a Markdown code span is taken whole
+// up to its closer, existing or not, and the scan resumes after the closer.
+// The opener (a quote, or a run of n backticks, optionally followed by one
+// space of code-span padding) must start a token; the closer is the same
+// quote, or a run of exactly n backticks, followed by the end of the line
+// or a stop rune, and for a padded span preceded by a space too, which is
+// dropped as Markdown does. Otherwise where each component ends is
+// ambiguous (a name may hold spaces, quotes, brackets or dots), so the
+// filesystem decides: component by component, the longest cut at a stop
+// rune, or up to the next "/" or end of line, that names an existing entry
+// is taken, and the path continues past a "/" only from a whole component.
+// Once a component exists under no cut, its cuts (at most NAME_MAX bytes)
+// are returned under the existing directory: they name nothing yet, so they
+// protect only that directory.
 func prosePaths(text string) []string {
 	var paths []string
 	for line := range strings.SplitSeq(text, "\n") {
@@ -823,17 +827,17 @@ func prosePaths(text string) []string {
 			if i > 0 && !proseStart(before) {
 				continue
 			}
-			if before == ':' && strings.HasPrefix(line[i:], "//") {
-				if !strings.HasSuffix(strings.ToLower(line[:i]), "file:") || !strings.HasPrefix(line[i:], "///") {
-					continue
+			if path, next, ok := proseURL(line, i); ok {
+				if path != "" {
+					paths = append(paths, path)
 				}
-				i += 2
-			} else if i > 0 && strings.ContainsRune("\"'`", before) {
-				if end, width := proseCloser(line, i); end >= 0 {
-					paths = append(paths, line[i:end])
-					i = end + width - 1
-					continue
-				}
+				i = next - 1
+				continue
+			}
+			if path, next, ok := proseDelimited(line, i); ok {
+				paths = append(paths, path)
+				i = next - 1
+				continue
 			}
 			paths = append(paths, prosePathAt(line[i:])...)
 		}
@@ -841,32 +845,89 @@ func prosePaths(text string) []string {
 	return paths
 }
 
-// proseCloser finds where the quoted or code-span path starting at
-// line[start] ends: the next same quote, or for an opening run of n
-// backticks the next run of exactly n. It returns that index and the
-// closer's width, or -1.
-func proseCloser(line string, start int) (int, int) {
-	quote := line[start-1]
-	if quote != '`' {
-		end := strings.IndexByte(line[start:], quote)
-		if end < 0 {
-			return -1, 0
-		}
-		return start + end, 1
+// proseURL reports whether the "/" at line[i] begins the "//" after a URL
+// scheme that starts a token. It returns the local path a file URL names
+// ("" for any other URL) and the index just past the URL.
+func proseURL(line string, i int) (string, int, bool) {
+	if i < 2 || line[i-1] != ':' || !strings.HasPrefix(line[i:], "//") {
+		return "", 0, false
 	}
-	n := start - len(strings.TrimRight(line[:start], "`"))
-	for j := start; j < len(line); {
-		if line[j] != '`' {
+	start := i - 1
+	for start > 0 && (isASCIIAlnum(line[start-1]) || strings.IndexByte("+-.", line[start-1]) >= 0) {
+		start--
+	}
+	if start == i-1 || !isASCIIAlpha(line[start]) {
+		return "", 0, false
+	}
+	if start > 0 {
+		if r, _ := utf8.DecodeLastRuneInString(line[:start]); !proseStart(r) {
+			return "", 0, false
+		}
+	}
+	end := len(line)
+	if space := strings.IndexFunc(line[i:], unicode.IsSpace); space >= 0 {
+		end = i + space
+	}
+	if !strings.EqualFold(line[start:i-1], "file") {
+		return "", end, true
+	}
+	u, err := url.Parse(strings.TrimRight(line[start:end], ")]}>,;:!?.'\"`"))
+	if err != nil || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) || !strings.HasPrefix(u.Path, "/") {
+		return "", end, true
+	}
+	return u.Path, end, true
+}
+
+func isASCIIAlpha(b byte) bool { return 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z' }
+
+func isASCIIAlnum(b byte) bool { return isASCIIAlpha(b) || '0' <= b && b <= '9' }
+
+// proseDelimited reads the path at line[i] when it opens a quoted string
+// or a code span (see prosePaths): the path, the index just past the
+// closer, and whether one was found.
+func proseDelimited(line string, i int) (string, int, bool) {
+	open, padded := i, false
+	if open > 0 && line[open-1] == ' ' {
+		open, padded = open-1, true
+	}
+	if open == 0 || strings.IndexByte("\"'`", line[open-1]) < 0 {
+		return "", 0, false
+	}
+	delim := line[open-1]
+	if padded && delim != '`' {
+		return "", 0, false
+	}
+	run := open - 1
+	if delim == '`' {
+		run = len(strings.TrimRight(line[:open], "`"))
+	}
+	if run > 0 {
+		if r, _ := utf8.DecodeLastRuneInString(line[:run]); !proseStart(r) {
+			return "", 0, false
+		}
+	}
+	n := open - run
+	for j := i; j < len(line); {
+		if line[j] != delim {
 			j++
 			continue
 		}
-		run := len(line[j:]) - len(strings.TrimLeft(line[j:], "`"))
-		if run == n {
-			return j, n
+		width := 1
+		if delim == '`' {
+			width = len(line[j:]) - len(strings.TrimLeft(line[j:], "`"))
 		}
-		j += run
+		after, _ := utf8.DecodeRuneInString(line[j+width:])
+		if width == n && (j+width == len(line) || (after != rune(delim) && proseStop(after))) {
+			if !padded {
+				return line[i:j], j + width, true
+			}
+			if j > i && line[j-1] == ' ' {
+				return line[i : j-1], j + width, true
+			}
+		}
+		j += width
 	}
-	return -1, 0
+	return "", 0, false
 }
 
 // prosePathAt reads the unquoted path that starts at the "/" opening line

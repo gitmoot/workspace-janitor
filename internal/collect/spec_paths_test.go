@@ -97,7 +97,8 @@ func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 		"padded span/rules.md", "tick`ed/notes.md", "release[1]/", "release/", "release.assets/rules.md", "linked-notes/rules.md",
 		"customers'/rules.md", "nbsp/rules.md", "kv/rules.md", long+"/", "from-description/", "ordinary/rules.md", "leading/",
 		"quoted-target/", "quoted-target\"/", "future/", "tick/", "tock`ed/rules.md", "tock/", "url-only/rules.md",
-		"file-url/rules.md", "literal /", "shadow/rules.md")
+		"file-url/rules.md", "literal /", "shadow/rules.md", "second/rules.md", "url-query/rules.md", "notfile/rules.md",
+		"percent encoded/rules.md", "padded/", "padded /")
 	spec := "stages:\n" +
 		"  - cmd: bash \"$OUT/run.sh\" \"$description/x.sh\"\n" +
 		"  - agent: omp\n" +
@@ -107,12 +108,14 @@ func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 		"      neither is $(date)/x or `hook`/y. Read \"W/release assets/rules.md\",\n" +
 		"      'W/single quoted/a.md', `W/code span/$x[1].md` and W/cost$5[a].md.\n" +
 		"      Also ` W/padded span/rules.md ` and `` W/tick`ed/notes.md `` and W/release[1]\n" +
-		"      and [the rules](W/linked-notes/rules.md) and W/customers'/rules.md before today's plan.\n" +
+		"      and [the rules](W/linked-notes/rules.md) and W/customers'/rules.md and W/second/rules.md before today's plan.\n" +
 		"      Only \"W/release.assets/rules.md\"; set rules_file=W/kv/rules.md; see\u00a0W/nbsp/rules.md\u00a0now.\n" +
 		"      Tags: \"W/" + long + "\". See W//ordinary/rules.md and /W/leading/ too.\n" +
 		"      Read \"W/quoted-target\". Write \"W/future.v2\" later.\n" +
 		"      Code ``W/tock`ed/rules.md``; web https:/W/url-only/rules.md; local file:///W/file-url/rules.md.\n" +
 		"      One name: \"W/literal /W/shadow/rules.md\".\n" +
+		"      [remote](https://example.invalid/search?path=W/url-query/rules.md) and notfile:///W/notfile/rules.md;\n" +
+		"      (file:///W/percent%20encoded/rules.md#top) and ` W/padded ` too.\n" +
 		"description: W/from-description\n"
 	spec = strings.ReplaceAll(spec, "///W/", "//W/")
 	spec = strings.ReplaceAll(spec, "W/", w+"/")
@@ -130,13 +133,15 @@ func TestSpecPathReferencesReadsStagehandPromptAsProse(t *testing.T) {
 	for _, want := range []string{"brief/rules.md", "release assets/rules.md", "single quoted/a.md", "code span/$x[1].md",
 		"cost$5[a].md", "from-description", "padded span/rules.md", "tick`ed/notes.md", "release[1]", "linked-notes/rules.md",
 		"customers'/rules.md", "release.assets/rules.md", "kv/rules.md", "nbsp/rules.md", long, "ordinary/rules.md", "leading",
-		"quoted-target", "future.v2", "tock`ed/rules.md", "file-url/rules.md", "literal /" + w + "/shadow/rules.md"} {
+		"quoted-target", "future.v2", "tock`ed/rules.md", "file-url/rules.md", "literal /" + w + "/shadow/rules.md",
+		"second/rules.md", "percent encoded/rules.md", "padded"} {
 		if !exact[filepath.Join(w, want)] {
 			t.Errorf("missing %q from the prose", want)
 		}
 	}
 	for _, wrong := range []string{"release", "quoted-target\"", "future", "from-prose/run.sh", "from-description/x.sh",
-		"tick", "tock", "url-only/rules.md", "url-only", "shadow/rules.md", "shadow", "literal "} {
+		"tick", "tock", "url-only/rules.md", "url-only", "shadow/rules.md", "shadow", "literal ", "url-query/rules.md",
+		"url-query", "notfile/rules.md", "notfile", "padded ", "percent%20encoded"} {
 		if exact[filepath.Join(w, wrong)] {
 			t.Errorf("prose produced %q", wrong)
 		}
@@ -197,6 +202,9 @@ func TestProsePathsFindsEmbeddedPathsProperty(t *testing.T) {
 			// hold that quote.
 			close = open
 			runes = slices.DeleteFunc(slices.Clone(nameRunes), func(r rune) bool { return string(r) == open })
+		} else if strings.Contains(open, "`") {
+			// A code span ends at its closing backtick run.
+			runes = slices.DeleteFunc(slices.Clone(nameRunes), func(r rune) bool { return r == '`' })
 		}
 		root := t.TempDir()
 		want := root
