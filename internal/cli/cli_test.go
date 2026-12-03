@@ -28,6 +28,11 @@ type fixture struct {
 	// services collector depend on the host's real pipelines.
 	stagehandDirs  []string
 	stagehandState string
+	// dockerSocket is the Docker socket writePolicy adds to a document
+	// that names none. "" means a non-existent socket in the fixture home:
+	// the default (/var/run/docker.sock) would make every services
+	// collector depend on the host's Docker daemon.
+	dockerSocket string
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -36,8 +41,8 @@ func newFixture(t *testing.T) *fixture {
 	return &fixture{home: home, env: map[string]string{config.EnvHome: home}}
 }
 
-// writePolicy writes the fixture's policy, with the fixture's stagehand
-// locations unless the document names its own.
+// writePolicy writes the fixture's policy, with the fixture's stagehand and
+// Docker locations unless the document names its own.
 func (f *fixture) writePolicy(t *testing.T, document string) string {
 	t.Helper()
 	dir := filepath.Join(f.home, ".config", config.AppName)
@@ -45,19 +50,22 @@ func (f *fixture) writePolicy(t *testing.T, document string) string {
 		t.Fatalf("mkdir: %v", err)
 	}
 	path := filepath.Join(dir, "policy.yaml")
-	if err := os.WriteFile(path, []byte(f.withStagehand(document)), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(f.withServiceSources(document)), 0o600); err != nil {
 		t.Fatalf("write policy: %v", err)
 	}
 	return path
 }
 
-func (f *fixture) withStagehand(document string) string {
-	dirs, state := f.stagehandDirs, f.stagehandState
+func (f *fixture) withServiceSources(document string) string {
+	dirs, state, socket := f.stagehandDirs, f.stagehandState, f.dockerSocket
 	if dirs == nil {
 		dirs = []string{filepath.Join(f.home, "no-stagehand", "pipelines")}
 	}
 	if state == "" {
 		state = filepath.Join(f.home, "no-stagehand", "state")
+	}
+	if socket == "" {
+		socket = filepath.Join(f.home, "no-docker", "docker.sock")
 	}
 	var add string
 	if !strings.Contains(document, "stagehand_dirs:") {
@@ -65,6 +73,9 @@ func (f *fixture) withStagehand(document string) string {
 	}
 	if !strings.Contains(document, "stagehand_state_dir:") {
 		add += "  stagehand_state_dir: " + state + "\n"
+	}
+	if !strings.Contains(document, "docker_socket:") {
+		add += "  docker_socket: " + socket + "\n"
 	}
 	if add == "" {
 		return document

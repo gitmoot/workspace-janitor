@@ -762,6 +762,31 @@ func TestParsePolicyValidatesHerdrCollector(t *testing.T) {
 	}
 }
 
+// collectors.docker_socket defaults to the standard socket, "~" expands, ""
+// disables Docker evidence, and anything else must be an absolute path.
+func TestParsePolicyDockerSocket(t *testing.T) {
+	paths := fixturePaths(t)
+	for document, want := range map[string]string{
+		"":                                     "/var/run/docker.sock",
+		"collectors:\n  docker_socket: \"\"\n": "",
+		"collectors:\n  docker_socket: ~/run/docker.sock\n": filepath.Join(paths.Home, "run", "docker.sock"),
+	} {
+		policy, err := parse(t, paths, "roots:\n  - path: /repos\n"+document)
+		if err != nil {
+			t.Fatalf("%q refused: %v", document, err)
+		}
+		if policy.Collectors.DockerSocket != want {
+			t.Errorf("%q: docker_socket = %q, want %q", document, policy.Collectors.DockerSocket, want)
+		}
+	}
+	for _, socket := range []string{"docker.sock", "run/docker.sock", "~docker/docker.sock"} {
+		_, err := parse(t, paths, "roots:\n  - path: /repos\ncollectors:\n  docker_socket: "+socket+"\n")
+		if err == nil || !strings.Contains(err.Error(), "collectors.docker_socket") {
+			t.Errorf("%q: want an error for collectors.docker_socket, got %v", socket, err)
+		}
+	}
+}
+
 // Review of #222: a symlinked alias of a session store resolves at load to
 // the store it names, so it covers the real path, and two roots naming one
 // store are refused.

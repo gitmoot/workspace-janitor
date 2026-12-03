@@ -93,6 +93,10 @@ type ServiceSources struct {
 	// StagehandStateDir is stagehand's state directory, which holds each
 	// run's work directory ($STAGEHAND_WORK).
 	StagehandStateDir string
+	// DockerSocket is the Docker Engine API socket whose containers'
+	// compose directories, compose files and bind mounts are references.
+	// Empty skips it; a missing socket means the host has no Docker.
+	DockerSocket string
 	// InventoryRoots are the policy's inventory roots. A run-dependent
 	// stagehand path is protected by its static prefix only when that
 	// prefix is neither one of them nor an ancestor of one.

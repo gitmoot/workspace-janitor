@@ -28,7 +28,8 @@ const (
 )
 
 // gatherServiceReferences collects paths referenced by systemd units, cron
-// tables, and PM2 process dumps.
+// tables, PM2 process dumps, configuration files, Gitmoot and stagehand
+// pipelines, and Docker containers.
 //
 // These collectors read configuration files, so they are deliberately
 // narrow: only directives that name a path are interpreted. Environment
@@ -43,7 +44,7 @@ func gatherServiceReferences(ctx context.Context, opts *Options) ([]Reference, c
 		return nil, report
 	}
 	sources := opts.ServiceSources
-	if len(sources.SystemdDirs) == 0 && len(sources.CronPaths) == 0 && len(sources.PM2Dumps) == 0 && len(sources.ConfigFiles) == 0 && sources.GitmootPipelines == "" && len(sources.StagehandDirs) == 0 && sources.StagehandStateDir == "" {
+	if len(sources.SystemdDirs) == 0 && len(sources.CronPaths) == 0 && len(sources.PM2Dumps) == 0 && len(sources.ConfigFiles) == 0 && sources.GitmootPipelines == "" && len(sources.StagehandDirs) == 0 && sources.StagehandStateDir == "" && sources.DockerSocket == "" {
 		report.Status = core.CollectorSkipped
 		report.Detail = "no service definition locations are configured"
 		return nil, report
@@ -57,6 +58,7 @@ func gatherServiceReferences(ctx context.Context, opts *Options) ([]Reference, c
 		gatherConfigFiles,
 		gatherGitmootPipelines,
 		gatherStagehand,
+		gatherDocker,
 	} {
 		if err := ctx.Err(); err != nil {
 			report.Status = core.CollectorPartial
