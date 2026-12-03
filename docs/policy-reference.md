@@ -54,8 +54,19 @@ protects every entry. Compose joins the paths of a list label with unescaped
 commas, and a path may contain a comma: a fragment that is not absolute
 continues the previous path (`/work/config,blue/compose.yml` is one path), and
 an absolute fragment starts a new one unless the previous path followed by a
-comma is a directory (or a symlink to one) that could hold the rest. A file,
-a dangling symlink or a name too long there cannot, so the list splits.
+comma could hold the rest. That is decided by what the comma-suffixed path is,
+read component by component without following a symlink that does not
+resolve: a directory, or a symlink to one, could hold it, so the label is
+ambiguous; nothing there, a file, a symlink to a file, a path under a file or
+a name too long cannot, so the list splits. A symlink on that path (the entry
+itself or a directory above it) whose target cannot be established (missing,
+under a file, a name too long, a loop, permission denied) may have held the
+rest before its target was retired, so both readings are kept: the split
+paths and the joined one, which is followed to where the link points like any
+other path. The joined path protects that target when it is merely absent
+(a retired directory inside a workspace); when the target cannot be read
+(under a file, a name too long, a loop, permission denied), the joined path
+cannot be resolved and the evidence is incomplete.
 
 The evidence names the container and its state, for example `docker container
 app_db (running) compose working_dir`; a resolved path adds `through` and the

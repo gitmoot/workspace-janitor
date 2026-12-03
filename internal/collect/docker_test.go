@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -565,12 +566,14 @@ func TestDockerComposeCommaNeedsADirectory(t *testing.T) {
 	symlink(t, filepath.Join(base, "gone"), filepath.Join(base, "dangling,"))
 	mkdirs(t, filepath.Join(base, "dir"))
 	symlink(t, filepath.Join(base, "dir"), filepath.Join(base, "linked,"))
+	symlink(t, file+",", filepath.Join(base, "filelink,"))
 	for _, tc := range []struct {
 		name, first string
 		ambiguous   bool
 	}{
 		{"a file", file, false},
 		{"a name too long", filepath.Join(base, strings.Repeat("x", 255)), false},
+		{"a symlink to a file", filepath.Join(base, "filelink"), false},
 		{"a dangling symlink", filepath.Join(base, "dangling"), false},
 		{"a symlink to a directory", filepath.Join(base, "linked"), true},
 	} {
@@ -660,4 +663,46 @@ func TestDockerComposeCommaThroughADanglingLink(t *testing.T) {
 			t.Errorf("%s not referenced: %+v", first, refs)
 		}
 	})
+}
+
+// Review 2 of #282: the joined reading is impossible only from what the
+// comma-suffixed pathname is, never from an error met while following a
+// link on it. A link whose target lies under a file that replaced a
+// retired directory, names a component too long or loops cannot be
+// established, so both readings are kept and the joined one leaves the
+// evidence incomplete.
+func TestDockerComposeCommaThroughAnUnresolvableLink(t *testing.T) {
+	base := dockerFixtureDir(t)
+	workspace := filepath.Join(base, "workspace")
+	deploy := filepath.Join(base, "deploy")
+	mkdirs(t, workspace, deploy)
+	retired := filepath.Join(workspace, "retired")
+	if err := os.WriteFile(retired, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, link, to, dir string }{
+		{"the entry under a file", filepath.Join(deploy, "current,"), filepath.Join(retired, "configs"),
+			filepath.Join(deploy, "current")},
+		{"a directory above it under a file", filepath.Join(deploy, "stale"), filepath.Join(retired, "configs"),
+			filepath.Join(deploy, "stale", "current")},
+		{"a name too long", filepath.Join(deploy, "long,"), filepath.Join(workspace, strings.Repeat("x", 300)),
+			filepath.Join(deploy, "long")},
+		{"a loop", filepath.Join(deploy, "loop,"), filepath.Join(deploy, "loop,"),
+			filepath.Join(deploy, "loop")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			symlink(t, tc.to, tc.link)
+			joined := tc.dir + ",/compose.yml"
+			refs, report := gatherServiceReferences(context.Background(),
+				dockerOptions(fakeDockerSocket(t, dockerListing(t, map[string]string{composeConfigFilesLabel: joined}))))
+			if report.Status != core.CollectorPartial || !strings.Contains(report.Detail, "could not resolve the compose config file "+strconv.Quote(joined)) {
+				t.Fatalf("report = %+v", report)
+			}
+			for _, path := range []string{tc.dir, "/compose.yml", joined} {
+				if _, ok := findReference(refs, path, "docker_compose_file"); !ok {
+					t.Errorf("%s not referenced: %+v", path, refs)
+				}
+			}
+		})
+	}
 }

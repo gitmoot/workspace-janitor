@@ -98,11 +98,9 @@ func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorRepo
 			detail := fmt.Sprintf("docker container %s (%s) %s", name, state, label)
 			emitted := map[string]bool{}
 			emit := func(at, detail string) {
-				if !emitted[at] {
-					emitted[at] = true
-					refs = append(refs, Reference{Path: at, Source: core.SourceService, Protection: core.ProtectServiceReference,
-						Signal: signal, Detail: detail, Subtree: subtree})
-				}
+				emitted[at] = true
+				refs = append(refs, Reference{Path: at, Source: core.SourceService, Protection: core.ProtectServiceReference,
+					Signal: signal, Detail: detail, Subtree: subtree})
 			}
 			emit(path, detail)
 			resolved, ok := config.ResolvePath(path)
@@ -110,13 +108,17 @@ func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorRepo
 				noteUnreadable(report, fmt.Sprintf("could not resolve the %s %q of docker container %s", label, path, name))
 				return
 			}
-			emit(resolved, detail+" through "+path)
+			sources := []string{path}
+			if resolved != path {
+				sources = append(sources, resolved)
+				emit(resolved, detail+" through "+path)
+			}
 			if !aliasesResolved {
 				aliases, aliasesResolved = dockerRootAliases(opts, report), true
 			}
 			for _, alias := range aliases {
-				for _, real := range []string{path, resolved} {
-					if at, ok := alias.respell(real, subtree); ok {
+				for _, real := range sources {
+					if at, ok := alias.respell(real, subtree); ok && !emitted[at] {
 						emit(at, fmt.Sprintf("%s through %s (root %s resolves to %s)", detail, path, alias.root, alias.resolved))
 					}
 				}
@@ -152,14 +154,12 @@ func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorRepo
 //   - a fragment that is not absolute cannot begin a path, so it continues
 //     the previous one ("/work/config,blue/compose.yml" is one path);
 //   - an absolute fragment begins a new path, unless the previous path
-//     followed by a comma is a directory (or a symlink to one): then the
-//     fragment could continue it as well ("a," holding the rest) and the
-//     label is ambiguous. Nothing there, a file, a name too long or one
-//     under a non-directory cannot hold the rest, so that reading is
-//     impossible. A symlink leading nowhere (itself or one on the way to
-//     it) could have held the rest before its target was retired, so both
-//     readings are kept: the joined path is followed to where the link
-//     points like any dangling path (config.ResolvePath);
+//     followed by a comma could hold it (commaEntry): a directory, or a
+//     symlink to one, makes the label ambiguous; a pathname that cannot be
+//     a directory splits it; a symlink on that pathname whose target cannot
+//     be established could have held the rest before its target was
+//     retired, so both readings are kept and the joined path is followed
+//     to where the link points like any other (config.ResolvePath);
 //   - a label whose first fragment is not absolute cannot be resolved.
 //
 // The result is every path of every possible reading. An ambiguous or
@@ -184,20 +184,13 @@ func composePaths(label string) ([]string, error) {
 		}
 		var next []string
 		for _, last := range open {
-			switch info, err := os.Stat(last + ","); {
-			case err == nil && info.IsDir():
-				return nil, fmt.Errorf("%q is ambiguous: directory %q exists, so %q may continue it", label, last+",", fragment)
-			case err == nil, errors.Is(err, syscall.ENAMETOOLONG), errors.Is(err, syscall.ENOTDIR):
-			case errors.Is(err, fs.ErrNotExist):
-				dangling, err := throughDanglingLink(last + ",")
-				if err != nil {
-					return nil, fmt.Errorf("%q: %w", label, err)
-				}
-				if dangling {
-					next = append(next, last+","+fragment)
-				}
-			default:
+			switch holder, err := commaEntry(last + ","); {
+			case err != nil:
 				return nil, fmt.Errorf("%q: %w", label, err)
+			case holder == commaDirectory:
+				return nil, fmt.Errorf("%q is ambiguous: directory %q exists, so %q may continue it", label, last+",", fragment)
+			case holder == commaUnresolved:
+				next = append(next, last+","+fragment)
 			}
 			paths = append(paths, last)
 		}
@@ -206,24 +199,55 @@ func composePaths(label string) ([]string, error) {
 	return append(paths, open...), nil
 }
 
-// throughDanglingLink reports whether path, which does not exist, is
-// missing only because a symlink on it (path itself or a directory above
-// it) leads nowhere: its deepest existing component is a symlink that does
-// not resolve.
-func throughDanglingLink(path string) (bool, error) {
-	for at := filepath.Clean(path); ; at = filepath.Dir(at) {
-		info, err := os.Lstat(at)
+// commaHolder is what the pathname a joined reading would continue is.
+type commaHolder int
+
+const (
+	// commaImpossible cannot be a directory without following a symlink
+	// that is not there: the joined reading is impossible.
+	commaImpossible commaHolder = iota
+	// commaDirectory is a directory, or a symlink to one: the joined
+	// reading is possible.
+	commaDirectory
+	// commaUnresolved passes through a symlink whose target cannot be
+	// established: the joined reading may have been the right one.
+	commaUnresolved
+)
+
+// commaEntry walks the absolute pathname path component by component,
+// reading each component itself (Lstat) and following only symlinks that
+// resolve, and reports what path is. The reading is decided by what the
+// pathname is, never by an error met while following a link:
+//
+//   - no such entry, a component that is neither a directory nor a
+//     symlink, or a name too long: commaImpossible;
+//   - a symlink: to a directory, it is walked through (commaDirectory when
+//     it is path itself); to anything else, commaImpossible; whose target
+//     cannot be read for any reason (missing, under a non-directory, a
+//     name too long, a loop, permission), commaUnresolved.
+//
+// Any other failure to read a component is returned.
+func commaEntry(path string) (commaHolder, error) {
+	for end := 1; end <= len(path); end++ {
+		if (end < len(path) && path[end] != '/') || path[end-1] == '/' {
+			continue
+		}
+		info, err := os.Lstat(path[:end])
 		switch {
-		case err == nil:
-			if info.Mode()&fs.ModeSymlink == 0 {
-				return false, nil
+		case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ENAMETOOLONG):
+			return commaImpossible, nil
+		case err != nil:
+			return 0, err
+		case info.Mode()&fs.ModeSymlink != 0:
+			if info, err = os.Stat(path[:end]); err != nil {
+				return commaUnresolved, nil
 			}
-			_, err := os.Stat(at)
-			return err != nil, nil
-		case !errors.Is(err, fs.ErrNotExist):
-			return false, err
+		}
+		if !info.IsDir() {
+			return commaImpossible, nil
 		}
 	}
+	return commaDirectory, nil
 }
 
 // rootAlias is a root spelled through a symlink: entries under it are
