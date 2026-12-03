@@ -1231,7 +1231,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 		real, ok := realSpelledPath(path)
 		if !ok {
 			unresolved = append(unresolved, path)
-		} else if real != p && real != "/" {
+		} else if real != p && real != "/" && real != "" {
 			refs = append(refs, Reference{Path: real, Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: signal, Detail: detail + " (through " + p + ")", specKey: currentKey})
 		}
 	}
@@ -1264,11 +1264,13 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			// turn; name is the text before that "=".
 			seg, name, inValue := expanded, "", false
 			for {
-				if kind, local := classifyURL(seg); kind != notURL && !isPathListName(name) {
+				if kind, locals := classifyURL(seg); kind != notURL && !isPathListName(name) {
 					switch kind {
 					case localFileURL:
 						// Percent-decoded bytes, never a shell pattern.
-						emit(local)
+						for _, local := range locals {
+							emit(local)
+						}
 					case unknownURL:
 						unresolved = append(unresolved, seg)
 					}
@@ -1359,41 +1361,54 @@ var networkSchemes = map[string]bool{
 }
 
 // classifyURL reports what kind of URL s is and, for a file URL on this
-// host (file:/p, file:///p, file://localhost/p, file://127.0.0.1/p,
-// file://[::1]/p), the percent-decoded path it names. A network URL names
-// no host path (its query and fragment are not paths either); a file URL
-// for another host, a relative file URL and an unknown scheme are
-// unknown, never silently empty.
-func classifyURL(s string) (urlKind, string) {
+// host (file:/p, file:///p, file://localhost/p, file://127.0.0.1/p), the
+// paths it may name. A network URL names no host path (its query and
+// fragment are not paths either); a file URL for another host (curl
+// rejects even [::1]), a relative file URL, a malformed escape and an
+// unknown scheme are unknown, never silently empty.
+//
+// curl removes "." and ".." segments from the still-encoded path, then
+// decodes it, and the kernel then follows symlinks before any decoded
+// ".." (%2e%2e); a decoder that decodes first lands elsewhere. Both
+// readings are returned.
+func classifyURL(s string) (urlKind, []string) {
 	if len(s) < 5 || !strings.EqualFold(s[:5], "file:") {
 		if !urlScheme.MatchString(s) {
-			return notURL, ""
+			return notURL, nil
 		}
 		scheme, _, _ := strings.Cut(s, "://")
 		if networkSchemes[strings.ToLower(scheme)] {
-			return networkURL, ""
+			return networkURL, nil
 		}
-		return unknownURL, ""
+		return unknownURL, nil
 	}
 	path := s[5:]
 	if authority, ok := strings.CutPrefix(path, "//"); ok {
 		host, rest, _ := strings.Cut(authority, "/")
 		switch strings.ToLower(host) {
-		case "", "localhost", "127.0.0.1", "[::1]":
+		case "", "localhost", "127.0.0.1":
 		default:
-			return unknownURL, ""
+			return unknownURL, nil
 		}
 		path = "/" + rest
 	}
 	if !strings.HasPrefix(path, "/") {
-		return unknownURL, ""
+		return unknownURL, nil
 	}
 	path, _, _ = strings.Cut(path, "?")
 	path, _, _ = strings.Cut(path, "#")
-	if unescaped, err := url.PathUnescape(path); err == nil {
-		path = unescaped
+	decoded, err := url.PathUnescape(path)
+	if err != nil {
+		return unknownURL, nil
 	}
-	return localFileURL, path
+	dotsFirst, err := url.PathUnescape(filepath.Clean(path))
+	if err != nil {
+		return unknownURL, nil
+	}
+	if dotsFirst == decoded {
+		return localFileURL, []string{decoded}
+	}
+	return localFileURL, []string{decoded, dotsFirst}
 }
 
 // realSpelledPath is where the kernel lands when it opens path as spelled:

@@ -211,6 +211,21 @@ func TestSpecPathReferencesFollowSymlinks(t *testing.T) {
 			t.Errorf("%q: refs = %+v, want %s", spec, refs, filepath.Join(checkout, "input"))
 		}
 	}
+	// curl removes dot segments before decoding: %2e%2e/.. cancels out and
+	// the open goes through current into checkout/sub.
+	spec := "stages:\n  - cmd: curl file://" + outside + "/current/%2e%2e/../input\n"
+	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+	if err != nil || len(unresolved) != 0 {
+		t.Fatalf("%q: unresolved = %q, err = %v", spec, unresolved, err)
+	}
+	if want := filepath.Join(checkout, "sub", "input"); !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == want }) {
+		t.Errorf("%q: refs = %+v, want %s", spec, refs, want)
+	}
+	for _, ref := range refs {
+		if ref.Path == "" {
+			t.Errorf("%q: empty reference in %+v", spec, refs)
+		}
+	}
 }
 
 // Seeded property pass over network URL, file URL and PATH values in env
@@ -272,6 +287,7 @@ func TestSpecPathReferencesUnknownURLIsUnresolved(t *testing.T) {
 		"stages:\n  - cmd: fetch --src=vault://work/workspace-bin\n",
 		"env:\n  - SRC=file://fileserver/work/workspace-bin\nstages:\n  - cmd: nightly\n",
 		"stages:\n  - cmd: open file:relative/x\n",
+		"stages:\n  - cmd: curl file://[::1]/work/workspace-bin\n",
 	} {
 		if _, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields); err != nil || len(unresolved) == 0 {
 			t.Errorf("%q: unresolved = %q, err = %v; want unresolved", spec, unresolved, err)
