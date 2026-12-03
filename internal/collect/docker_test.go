@@ -46,23 +46,27 @@ func dockerOptions(socket string) *Options {
 }
 
 func TestDockerContainersAreServiceReferences(t *testing.T) {
+	// Review of #279: the fixture paths live under a directory the test
+	// controls, since the collector resolves them on disk.
+	base := dockerFixtureDir(t)
+	listing := strings.ReplaceAll(`[
+ {"Id": "aaaa", "Names": ["/martian_admin_db"], "State": "running",
+  "Labels": {"com.docker.compose.project.working_dir": "BASE/martian-admin/",
+             "com.docker.compose.project.config_files": "BASE/martian-admin/compose.yml,BASE/shared/compose.override.yml",
+             "com.docker.compose.project.environment_file": "BASE/martian-admin/.env"},
+  "Mounts": [{"Type": "bind", "Source": "BASE/data/db"}, {"Type": "volume", "Source": "BASE/docker/volumes/x/_data"}]},
+ {"Id": "bbbb", "Names": ["/martian_admin_web"], "State": "exited",
+  "Labels": {"com.docker.compose.project.working_dir": "BASE/releases/6871c29"},
+  "Mounts": [{"Type": "bind", "Source": "/"}]},
+ {"Id": "cccc", "Names": ["/plain"], "State": "created", "Labels": {}, "Mounts": [{"Type": "bind", "Source": "BASE/plain"}]}
+]`, "BASE", base)
 	var mu sync.Mutex
 	var asked []string
 	socket := fakeDockerSocket(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		asked = append(asked, r.Method+" "+r.URL.RequestURI())
 		mu.Unlock()
-		_, _ = w.Write([]byte(`[
- {"Id": "aaaa", "Names": ["/martian_admin_db"], "State": "running",
-  "Labels": {"com.docker.compose.project.working_dir": "/srv/martian-admin/",
-             "com.docker.compose.project.config_files": "/srv/martian-admin/compose.yml,/srv/shared/compose.override.yml",
-             "com.docker.compose.project.environment_file": "/srv/martian-admin/.env"},
-  "Mounts": [{"Type": "bind", "Source": "/srv/data/db"}, {"Type": "volume", "Source": "/var/lib/docker/volumes/x/_data"}]},
- {"Id": "bbbb", "Names": ["/martian_admin_web"], "State": "exited",
-  "Labels": {"com.docker.compose.project.working_dir": "/srv/releases/6871c29"},
-  "Mounts": [{"Type": "bind", "Source": "/"}]},
- {"Id": "cccc", "Names": ["/plain"], "State": "created", "Labels": {}, "Mounts": [{"Type": "bind", "Source": "/srv/plain"}]}
-]`))
+		_, _ = w.Write([]byte(listing))
 	})
 	refs, report := gatherServiceReferences(context.Background(), dockerOptions(socket))
 	if report.Status != core.CollectorRan || report.Unknowns != 0 {
@@ -87,13 +91,14 @@ func TestDockerContainersAreServiceReferences(t *testing.T) {
 		signal, detail string
 		subtree        bool
 	}{
-		"/srv/martian-admin":               {"docker_compose_working_dir", "docker container martian_admin_db (running) compose working_dir", false},
-		"/srv/martian-admin/compose.yml":   {"docker_compose_file", "docker container martian_admin_db (running) compose config file", false},
-		"/srv/shared/compose.override.yml": {"docker_compose_file", "docker container martian_admin_db (running) compose config file", false},
-		"/srv/martian-admin/.env":          {"docker_compose_env_file", "docker container martian_admin_db (running) compose environment file", false},
-		"/srv/data/db":                     {"docker_bind_mount", "docker container martian_admin_db (running) bind mount", true},
-		"/srv/releases/6871c29":            {"docker_compose_working_dir", "docker container martian_admin_web (exited) compose working_dir", false},
-		"/srv/plain":                       {"docker_bind_mount", "docker container plain (created) bind mount", true},
+		base + "/martian-admin":               {"docker_compose_working_dir", "docker container martian_admin_db (running) compose working_dir", false},
+		base + "/martian-admin/compose.yml":   {"docker_compose_file", "docker container martian_admin_db (running) compose config file", false},
+		base + "/shared/compose.override.yml": {"docker_compose_file", "docker container martian_admin_db (running) compose config file", false},
+		base + "/martian-admin/.env":          {"docker_compose_env_file", "docker container martian_admin_db (running) compose environment file", false},
+		base + "/data/db":                     {"docker_bind_mount", "docker container martian_admin_db (running) bind mount", true},
+		base + "/releases/6871c29":            {"docker_compose_working_dir", "docker container martian_admin_web (exited) compose working_dir", false},
+		"/":                                   {"docker_bind_mount", "docker container martian_admin_web (exited) bind mount", true},
+		base + "/plain":                       {"docker_bind_mount", "docker container plain (created) bind mount", true},
 	} {
 		ref, ok := got[path]
 		if !ok {
@@ -104,8 +109,8 @@ func TestDockerContainersAreServiceReferences(t *testing.T) {
 			t.Errorf("%s = %s %q subtree=%t, want %s %q subtree=%t", path, ref.Signal, ref.Detail, ref.Subtree, want.signal, want.detail, want.subtree)
 		}
 	}
-	if len(got) != 7 {
-		t.Errorf("unexpected references (volume or root paths must be skipped): %+v", refs)
+	if len(got) != 8 {
+		t.Errorf("unexpected references (volume paths must be skipped): %+v", refs)
 	}
 }
 
@@ -397,5 +402,195 @@ func TestDockerRequestUsesTheCollectorDeadline(t *testing.T) {
 	gatherDocker(ctx, dockerOptions(socket), &report)
 	if report.Unknowns != 1 {
 		t.Fatalf("an expired collector deadline was ignored: %+v", report)
+	}
+}
+
+// unprotected attaches refs to an entry at each path, as a scan does, and
+// returns the paths no blocking protection reached.
+func unprotected(refs []Reference, paths ...string) []string {
+	entries := make([]core.Entry, len(paths))
+	for i, path := range paths {
+		entries[i].Path = path
+	}
+	attachReferences(entries, refs, time.Now())
+	var missed []string
+	for _, entry := range entries {
+		if len(entry.Protections) == 0 || !entry.Protections[0].Blocking {
+			missed = append(missed, entry.Path)
+		}
+	}
+	return missed
+}
+
+func symlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Review of #279: a bind of / exposes the whole host tree, so it protects
+// every entry, whether Docker reports / itself or a symlink to it.
+func TestDockerRootBindProtectsEveryEntry(t *testing.T) {
+	base := dockerFixtureDir(t)
+	workspace := filepath.Join(base, "workspace")
+	mkdirs(t, workspace)
+	host := filepath.Join(base, "host")
+	symlink(t, "/", host)
+	for name, source := range map[string]string{"literal": "/", "symlink": host} {
+		t.Run(name, func(t *testing.T) {
+			refs, report := gatherServiceReferences(context.Background(), dockerOptions(fakeDockerSocket(t, dockerListing(t, nil, source))))
+			if report.Status != core.CollectorRan || report.Unknowns != 0 {
+				t.Fatalf("report = %+v", report)
+			}
+			if ref, ok := findReference(refs, "/", "docker_bind_mount"); !ok || !ref.Subtree {
+				t.Fatalf("no subtree reference on /: %+v", refs)
+			}
+			if missed := unprotected(refs, workspace, filepath.Join(workspace, "child"), base); len(missed) != 0 {
+				t.Errorf("a bind of %s leaves %v unprotected: %+v", source, missed, refs)
+			}
+		})
+	}
+}
+
+// Review of #279: entries are matched by spelling, so a Docker path that
+// lies under the real location of a root configured through another
+// symlink is protected as spelled under that root too.
+func TestDockerPathsMatchRootsSpelledThroughAnotherAlias(t *testing.T) {
+	base := dockerFixtureDir(t)
+	work := filepath.Join(base, "real", "work")
+	mkdirs(t, filepath.Join(work, "child"), filepath.Join(work, "other"))
+	mountAlias := filepath.Join(base, "mount-alias")
+	symlink(t, work, mountAlias)
+	upperAlias := filepath.Join(base, "upper-alias")
+	symlink(t, filepath.Join(base, "real"), upperAlias)
+	inventoryAlias := filepath.Join(base, "inventory-alias")
+	symlink(t, filepath.Join(base, "real"), inventoryAlias)
+	root := filepath.Join(inventoryAlias, "work")
+	gather := func(t *testing.T, labels map[string]string, binds ...string) []Reference {
+		t.Helper()
+		opts := dockerOptions(fakeDockerSocket(t, dockerListing(t, labels, binds...)))
+		opts.ServiceSources.InventoryRoots = []string{root}
+		refs, report := gatherServiceReferences(context.Background(), opts)
+		if report.Status != core.CollectorRan || report.Unknowns != 0 {
+			t.Fatalf("report = %+v", report)
+		}
+		return refs
+	}
+	t.Run("bind of the root", func(t *testing.T) {
+		refs := gather(t, nil, mountAlias)
+		if missed := unprotected(refs, filepath.Join(root, "child"), root); len(missed) != 0 {
+			t.Errorf("%v unprotected: %+v", missed, refs)
+		}
+	})
+	t.Run("bind above the root", func(t *testing.T) {
+		refs := gather(t, nil, upperAlias)
+		if missed := unprotected(refs, filepath.Join(root, "child")); len(missed) != 0 {
+			t.Errorf("%v unprotected: %+v", missed, refs)
+		}
+	})
+	t.Run("working_dir below the root", func(t *testing.T) {
+		refs := gather(t, map[string]string{composeWorkingDirLabel: filepath.Join(mountAlias, "child")})
+		if missed := unprotected(refs, filepath.Join(root, "child")); len(missed) != 0 {
+			t.Errorf("%v unprotected: %+v", missed, refs)
+		}
+		if missed := unprotected(refs, filepath.Join(root, "other")); len(missed) != 1 {
+			t.Errorf("a working_dir protects its sibling: %+v", refs)
+		}
+	})
+	t.Run("unresolvable root", func(t *testing.T) {
+		loop := filepath.Join(base, "loop")
+		symlink(t, loop, loop)
+		opts := dockerOptions(fakeDockerSocket(t, dockerListing(t, nil, mountAlias)))
+		opts.ServiceSources.InventoryRoots = []string{filepath.Join(loop, "work")}
+		_, report := gatherServiceReferences(context.Background(), opts)
+		if report.Status != core.CollectorPartial || report.Unknowns != 1 || !strings.Contains(report.Detail, "could not resolve root") {
+			t.Fatalf("report = %+v", report)
+		}
+	})
+}
+
+// Review of #279: a dangling symlink is followed to where it points, so a
+// retired compose file inside an existing workspace still protects it; a
+// target that cannot be established leaves the evidence incomplete.
+func TestDockerDanglingSymlinkKeepsItsTarget(t *testing.T) {
+	base := dockerFixtureDir(t)
+	workspace := filepath.Join(base, "workspace")
+	project := filepath.Join(base, "project")
+	mkdirs(t, workspace, project)
+	compose := filepath.Join(project, "compose.yml")
+	symlink(t, filepath.Join(workspace, "retired", "compose.yml"), compose)
+	env := filepath.Join(project, ".env")
+	symlink(t, filepath.Join("..", "workspace", "retired", ".env"), env)
+	labels := map[string]string{composeConfigFilesLabel: compose, composeEnvFileLabel: env}
+	refs, report := gatherServiceReferences(context.Background(), dockerOptions(fakeDockerSocket(t, dockerListing(t, labels))))
+	if report.Status != core.CollectorRan || report.Unknowns != 0 {
+		t.Fatalf("report = %+v", report)
+	}
+	for _, want := range []struct{ target, signal, through string }{
+		{filepath.Join(workspace, "retired", "compose.yml"), "docker_compose_file", compose},
+		{filepath.Join(workspace, "retired", ".env"), "docker_compose_env_file", env},
+	} {
+		if ref, ok := findReference(refs, want.target, want.signal); !ok || !strings.HasSuffix(ref.Detail, " through "+want.through) {
+			t.Errorf("%s: target %s not referenced: %+v", want.signal, want.target, refs)
+		}
+	}
+	if missed := unprotected(refs, workspace); len(missed) != 0 {
+		t.Errorf("the workspace holding the retired files is unprotected: %+v", refs)
+	}
+
+	t.Run("target not established", func(t *testing.T) {
+		odd := filepath.Join(project, "odd.yml")
+		// ".." after an absent component: the kernel's reading depends on
+		// what "missing" would be.
+		symlink(t, "missing/../compose.yml", odd)
+		_, report := gatherServiceReferences(context.Background(),
+			dockerOptions(fakeDockerSocket(t, dockerListing(t, map[string]string{composeConfigFilesLabel: odd}))))
+		if report.Status != core.CollectorPartial || report.Unknowns != 1 || !strings.Contains(report.Detail, "could not resolve the compose config file") {
+			t.Fatalf("report = %+v", report)
+		}
+	})
+}
+
+// Review of #279: a split is ambiguous only when the joined reading is
+// possible, that is when the previous path followed by a comma is a
+// directory that could hold the rest.
+func TestDockerComposeCommaNeedsADirectory(t *testing.T) {
+	base := dockerFixtureDir(t)
+	next := filepath.Join(base, "next.yml")
+	file := filepath.Join(base, "file")
+	if err := os.WriteFile(file+",", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlink(t, filepath.Join(base, "gone"), filepath.Join(base, "dangling,"))
+	mkdirs(t, filepath.Join(base, "dir"))
+	symlink(t, filepath.Join(base, "dir"), filepath.Join(base, "linked,"))
+	for _, tc := range []struct {
+		name, first string
+		ambiguous   bool
+	}{
+		{"a file", file, false},
+		{"a name too long", filepath.Join(base, strings.Repeat("x", 255)), false},
+		{"a dangling symlink", filepath.Join(base, "dangling"), false},
+		{"a symlink to a directory", filepath.Join(base, "linked"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refs, report := gatherServiceReferences(context.Background(),
+				dockerOptions(fakeDockerSocket(t, dockerListing(t, map[string]string{composeConfigFilesLabel: tc.first + "," + next}))))
+			if tc.ambiguous {
+				if report.Status != core.CollectorPartial || report.Unknowns != 1 || !strings.Contains(report.Detail, "ambiguous") {
+					t.Fatalf("report = %+v", report)
+				}
+				return
+			}
+			if report.Status != core.CollectorRan || report.Unknowns != 0 {
+				t.Fatalf("report = %+v", report)
+			}
+			for _, path := range []string{tc.first, next} {
+				if _, ok := findReference(refs, path, "docker_compose_file"); !ok {
+					t.Errorf("%s not referenced: %+v", path, refs)
+				}
+			}
+		})
 	}
 }
