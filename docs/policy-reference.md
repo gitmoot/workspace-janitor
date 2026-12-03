@@ -52,21 +52,15 @@ ancestor of such a root protects the whole root. A bind of `/`, reported
 directly or through a symlink, exposes the whole host to the container and
 protects every entry. Compose joins the paths of a list label with unescaped
 commas, and a path may contain a comma: a fragment that is not absolute
-continues the previous path (`/work/config,blue/compose.yml` is one path), and
-an absolute fragment starts a new one unless the previous path followed by a
-comma could hold the rest. That is decided by what the comma-suffixed path is,
-read component by component without following a symlink that does not
-resolve: a directory, or a symlink to one, could hold it, so the label is
-ambiguous; nothing there, a file, a symlink to a file, a path under a file or
-a name too long cannot, so the list splits. A symlink on that path (the entry
-itself or a directory above it) whose target cannot be established (missing,
-under a file, a name too long, a loop, permission denied) may have held the
-rest before its target was retired, so both readings are kept: the split
-paths and the joined one, which is followed to where the link points like any
-other path. The joined path protects that target when it is merely absent
-(a retired directory inside a workspace); when the target cannot be read
-(under a file, a name too long, a loop, permission denied), the joined path
-cannot be resolved and the evidence is incomplete.
+continues the previous path (`/work/config,blue/compose.yml` is one path),
+and an absolute fragment starts a new one. That split is certain only when
+the previous path followed by a comma names nothing (no such entry, a path
+under a file, a name too long) once its directory is resolved like any other
+path: a dangling symlink is followed to its target and a deleted directory
+is taken as spelled, so files of a removed project still split. Otherwise
+(that entry exists as anything at all, a file, directory or symlink of any
+kind, or its directory cannot be resolved) the label is ambiguous: its split
+paths are still referenced, but the evidence is incomplete.
 
 The evidence names the container and its state, for example `docker container
 app_db (running) compose working_dir`; a resolved path adds `through` and the
@@ -74,8 +68,8 @@ reported one, and a path spelled under an aliased root adds that root. A socket
 that does not exist means the host has no Docker: nothing is referenced and the
 evidence stays complete. Any other failure (permission denied, refused
 connection, timeout, an answer other than 200, a body that is not a JSON array
-or exceeds the bound, a list label that does not begin with an absolute path or
-could be split two ways, a path or root whose symlinks cannot be resolved)
+or exceeds the bound, a list label that does not begin with an absolute path
+or is ambiguous as above, a path or root whose symlinks cannot be resolved)
 leaves the service evidence incomplete, which refuses every removal and makes
 `report stale` suggest nothing. Run the janitor as a user that may read the
 socket (root or the `docker` group), or set `docker_socket: ""` to disable

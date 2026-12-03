@@ -50,17 +50,34 @@ func TestDockerContainersAreServiceReferences(t *testing.T) {
 	// Review of #279: the fixture paths live under a directory the test
 	// controls, since the collector resolves them on disk.
 	base := dockerFixtureDir(t)
-	listing := strings.ReplaceAll(`[
- {"Id": "aaaa", "Names": ["/martian_admin_db"], "State": "running",
-  "Labels": {"com.docker.compose.project.working_dir": "BASE/martian-admin/",
-             "com.docker.compose.project.config_files": "BASE/martian-admin/compose.yml,BASE/shared/compose.override.yml",
-             "com.docker.compose.project.environment_file": "BASE/martian-admin/.env"},
-  "Mounts": [{"Type": "bind", "Source": "BASE/data/db"}, {"Type": "volume", "Source": "BASE/docker/volumes/x/_data"}]},
- {"Id": "bbbb", "Names": ["/martian_admin_web"], "State": "exited",
-  "Labels": {"com.docker.compose.project.working_dir": "BASE/releases/6871c29"},
-  "Mounts": [{"Type": "bind", "Source": "/"}]},
- {"Id": "cccc", "Names": ["/plain"], "State": "created", "Labels": {}, "Mounts": [{"Type": "bind", "Source": "BASE/plain"}]}
-]`, "BASE", base)
+	// Review 3 of #282: the listing is marshalled, so a fixture path that
+	// needs escaping (a quote in TMPDIR) stays valid JSON.
+	type mount struct{ Type, Source string }
+	type container struct {
+		ID     string `json:"Id"`
+		Names  []string
+		State  string
+		Labels map[string]string
+		Mounts []mount
+	}
+	raw, err := json.Marshal([]container{
+		{ID: "aaaa", Names: []string{"/martian_admin_db"}, State: "running",
+			Labels: map[string]string{
+				composeWorkingDirLabel:  base + "/martian-admin/",
+				composeConfigFilesLabel: base + "/martian-admin/compose.yml," + base + "/shared/compose.override.yml",
+				composeEnvFileLabel:     base + "/martian-admin/.env",
+			},
+			Mounts: []mount{{"bind", base + "/data/db"}, {"volume", base + "/docker/volumes/x/_data"}}},
+		{ID: "bbbb", Names: []string{"/martian_admin_web"}, State: "exited",
+			Labels: map[string]string{composeWorkingDirLabel: base + "/releases/6871c29"},
+			Mounts: []mount{{"bind", "/"}}},
+		{ID: "cccc", Names: []string{"/plain"}, State: "created", Labels: map[string]string{},
+			Mounts: []mount{{"bind", base + "/plain"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listing := string(raw)
 	var mu sync.Mutex
 	var asked []string
 	socket := fakeDockerSocket(t, func(w http.ResponseWriter, r *http.Request) {
@@ -553,40 +570,66 @@ func TestDockerDanglingSymlinkKeepsItsTarget(t *testing.T) {
 	})
 }
 
-// Review of #279: a split is ambiguous only when the joined reading is
-// possible, that is when the previous path followed by a comma is a
-// directory that could hold the rest.
-func TestDockerComposeCommaNeedsADirectory(t *testing.T) {
+// gatherComposeFiles scans one container whose config_files label is label.
+func gatherComposeFiles(t *testing.T, label string) ([]Reference, core.CollectorReport) {
+	t.Helper()
+	return gatherServiceReferences(context.Background(),
+		dockerOptions(fakeDockerSocket(t, dockerListing(t, map[string]string{composeConfigFilesLabel: label}))))
+}
+
+// Review 3 of #282 (coordinator decision): a Compose list label splits
+// before an absolute fragment for certain only when the previous path
+// followed by a comma names nothing where its directory resolves to (a
+// dangling link followed to its target, a missing directory as spelled).
+// Any other outcome (that entry exists as anything at all, or the directory
+// holding it cannot be resolved) leaves the evidence incomplete; the split
+// paths are still referenced.
+func TestDockerComposeCommaSplitsOnlyWhenCertain(t *testing.T) {
 	base := dockerFixtureDir(t)
 	next := filepath.Join(base, "next.yml")
-	file := filepath.Join(base, "file")
-	if err := os.WriteFile(file+",", nil, 0o600); err != nil {
+	dir := filepath.Join(base, "dir")
+	mkdirs(t, dir, filepath.Join(base, "subdir,"))
+	for _, file := range []string{filepath.Join(base, "file"), filepath.Join(base, "regular,")} {
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symlink(t, dir, filepath.Join(base, "linked,"))
+	symlink(t, filepath.Join(base, "regular,"), filepath.Join(base, "filelink,"))
+	symlink(t, filepath.Join(base, "gone"), filepath.Join(base, "dangling,"))
+	symlink(t, filepath.Join(base, "loop,"), filepath.Join(base, "loop,"))
+	symlink(t, filepath.Join(base, "gone"), filepath.Join(base, "stale"))
+	symlink(t, dir, filepath.Join(base, "holder"))
+	if err := os.WriteFile(filepath.Join(dir, "behind.yml,"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	symlink(t, filepath.Join(base, "gone"), filepath.Join(base, "dangling,"))
-	mkdirs(t, filepath.Join(base, "dir"))
-	symlink(t, filepath.Join(base, "dir"), filepath.Join(base, "linked,"))
-	symlink(t, file+",", filepath.Join(base, "filelink,"))
+	symlink(t, filepath.Join(base, "cycle"), filepath.Join(base, "cycle"))
 	for _, tc := range []struct {
 		name, first string
-		ambiguous   bool
+		certain     bool
 	}{
-		{"a file", file, false},
-		{"a name too long", filepath.Join(base, strings.Repeat("x", 255)), false},
+		{"nothing there", filepath.Join(base, "none"), true},
+		{"a name too long", filepath.Join(base, strings.Repeat("x", 255)), true},
+		{"absent under a resolving link", filepath.Join(base, "holder", "none"), true},
+		{"a regular file", filepath.Join(base, "regular"), false},
+		{"a directory", filepath.Join(base, "subdir"), false},
+		{"a symlink to a directory", filepath.Join(base, "linked"), false},
 		{"a symlink to a file", filepath.Join(base, "filelink"), false},
 		{"a dangling symlink", filepath.Join(base, "dangling"), false},
-		{"a symlink to a directory", filepath.Join(base, "linked"), true},
+		{"a symlink loop", filepath.Join(base, "loop"), false},
+		{"a missing directory", filepath.Join(base, "missing", "compose.yml"), true},
+		{"under a dangling link", filepath.Join(base, "stale", "compose.yml"), true},
+		{"an entry behind a resolving link", filepath.Join(base, "holder", "behind.yml"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			refs, report := gatherServiceReferences(context.Background(),
-				dockerOptions(fakeDockerSocket(t, dockerListing(t, map[string]string{composeConfigFilesLabel: tc.first + "," + next}))))
-			if tc.ambiguous {
-				if report.Status != core.CollectorPartial || report.Unknowns != 1 || !strings.Contains(report.Detail, "ambiguous") {
+			label := tc.first + "," + next
+			refs, report := gatherComposeFiles(t, label)
+			if tc.certain {
+				if report.Status != core.CollectorRan || report.Unknowns != 0 {
 					t.Fatalf("report = %+v", report)
 				}
-				return
-			}
-			if report.Status != core.CollectorRan || report.Unknowns != 0 {
+			} else if report.Status != core.CollectorPartial || report.Unknowns != 1 ||
+				!strings.Contains(report.Detail, composeConfigFilesLabel) || !strings.Contains(report.Detail, strconv.Quote(label)+" is ambiguous") {
 				t.Fatalf("report = %+v", report)
 			}
 			for _, path := range []string{tc.first, next} {
@@ -594,115 +637,109 @@ func TestDockerComposeCommaNeedsADirectory(t *testing.T) {
 					t.Errorf("%s not referenced: %+v", path, refs)
 				}
 			}
-		})
-	}
-}
-
-// Review of #282: a comma-suffixed entry that is a symlink leading nowhere
-// (a retired release directory) could have held the rest of the label, so
-// the joined path is kept beside the split and followed to where the link
-// points; a target that cannot be established leaves the evidence
-// incomplete. Absent under a link that resolves, the entry cannot hold the
-// rest.
-func TestDockerComposeCommaThroughADanglingLink(t *testing.T) {
-	base := dockerFixtureDir(t)
-	workspace := filepath.Join(base, "workspace")
-	deploy := filepath.Join(base, "deploy")
-	mkdirs(t, workspace, deploy)
-	gather := func(t *testing.T, label string) ([]Reference, core.CollectorReport) {
-		t.Helper()
-		return gatherServiceReferences(context.Background(),
-			dockerOptions(fakeDockerSocket(t, dockerListing(t, map[string]string{composeConfigFilesLabel: label}))))
-	}
-	// Each link leads into the workspace, to a directory since retired; the
-	// label is <dir>,/compose.yml.
-	for _, tc := range []struct{ name, link, to, dir, target string }{
-		{"the entry itself", filepath.Join(deploy, "current,"), filepath.Join(workspace, "retired"),
-			filepath.Join(deploy, "current"), filepath.Join(workspace, "retired", "compose.yml")},
-		{"a directory above it", filepath.Join(deploy, "stale"), filepath.Join(workspace, "gone"),
-			filepath.Join(deploy, "stale", "current"), filepath.Join(workspace, "gone", "current,", "compose.yml")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			symlink(t, tc.to, tc.link)
-			joined := tc.dir + ",/compose.yml"
-			refs, report := gather(t, joined)
-			if report.Status != core.CollectorRan || report.Unknowns != 0 {
-				t.Fatalf("report = %+v", report)
-			}
-			for _, path := range []string{tc.dir, "/compose.yml", joined, tc.target} {
-				if _, ok := findReference(refs, path, "docker_compose_file"); !ok {
-					t.Errorf("%s not referenced: %+v", path, refs)
-				}
-			}
-			if missed := unprotected(refs, workspace); len(missed) != 0 {
-				t.Errorf("the workspace holding the retired target is unprotected: %+v", refs)
+			if _, ok := findReference(refs, label, "docker_compose_file"); ok {
+				t.Errorf("the joined path is referenced: %+v", refs)
 			}
 		})
 	}
-	t.Run("target not established", func(t *testing.T) {
-		symlink(t, "missing/../retired", filepath.Join(deploy, "odd,"))
-		_, report := gather(t, filepath.Join(deploy, "odd")+",/compose.yml")
-		if report.Status != core.CollectorPartial || report.Unknowns != 1 || !strings.Contains(report.Detail, "could not resolve the compose config file") {
-			t.Fatalf("report = %+v", report)
+	t.Run("under a regular file", func(t *testing.T) {
+		// The path itself cannot be resolved, which alone leaves the
+		// evidence incomplete, but nothing can be named under a file, so
+		// the split is certain.
+		first := filepath.Join(base, "file", "x")
+		if paths, err := composePaths(first + "," + next); err != nil || !slices.Equal(paths, []string{first, next}) {
+			t.Fatalf("paths = %q, err = %v", paths, err)
 		}
 	})
-	t.Run("absent under a resolving link", func(t *testing.T) {
-		linked := filepath.Join(base, "linked")
-		symlink(t, deploy, linked)
-		first := filepath.Join(linked, "none")
-		refs, report := gather(t, first+",/compose.yml")
-		if report.Status != core.CollectorRan || report.Unknowns != 0 {
-			t.Fatalf("report = %+v", report)
-		}
-		for _, ref := range refs {
-			if strings.Contains(ref.Path, ",") {
-				t.Errorf("joined reading kept for an absent entry: %+v", refs)
-			}
-		}
-		if _, ok := findReference(refs, first, "docker_compose_file"); !ok {
-			t.Errorf("%s not referenced: %+v", first, refs)
+	t.Run("a directory that cannot be resolved", func(t *testing.T) {
+		// The path itself cannot be resolved either, which alone leaves
+		// the evidence incomplete; the split is not certain.
+		first := filepath.Join(base, "cycle", "compose.yml")
+		if paths, err := composePaths(first + "," + next); err == nil || !slices.Equal(paths, []string{first, next}) {
+			t.Fatalf("paths = %q, err = %v", paths, err)
 		}
 	})
 }
 
-// Review 2 of #282: the joined reading is impossible only from what the
-// comma-suffixed pathname is, never from an error met while following a
-// link on it. A link whose target lies under a file that replaced a
-// retired directory, names a component too long or loops cannot be
-// established, so both readings are kept and the joined one leaves the
-// evidence incomplete.
-func TestDockerComposeCommaThroughAnUnresolvableLink(t *testing.T) {
+// Review 3 of #282 (P1): deploy/current, led to a directory inside the
+// checkout that was later replaced by a regular file. Following the link
+// found a file, which settled the split, so the scan read as complete while
+// nothing protected the checkout.
+func TestDockerComposeCommaLinkToAReplacedDirectory(t *testing.T) {
 	base := dockerFixtureDir(t)
-	workspace := filepath.Join(base, "workspace")
+	configs := filepath.Join(base, "checkout", "configs")
 	deploy := filepath.Join(base, "deploy")
-	mkdirs(t, workspace, deploy)
-	retired := filepath.Join(workspace, "retired")
-	if err := os.WriteFile(retired, nil, 0o600); err != nil {
+	mkdirs(t, configs, deploy)
+	symlink(t, configs, filepath.Join(deploy, "current,"))
+	if err := os.Remove(configs); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ name, link, to, dir string }{
-		{"the entry under a file", filepath.Join(deploy, "current,"), filepath.Join(retired, "configs"),
-			filepath.Join(deploy, "current")},
-		{"a directory above it under a file", filepath.Join(deploy, "stale"), filepath.Join(retired, "configs"),
-			filepath.Join(deploy, "stale", "current")},
-		{"a name too long", filepath.Join(deploy, "long,"), filepath.Join(workspace, strings.Repeat("x", 300)),
-			filepath.Join(deploy, "long")},
-		{"a loop", filepath.Join(deploy, "loop,"), filepath.Join(deploy, "loop,"),
-			filepath.Join(deploy, "loop")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			symlink(t, tc.to, tc.link)
-			joined := tc.dir + ",/compose.yml"
-			refs, report := gatherServiceReferences(context.Background(),
-				dockerOptions(fakeDockerSocket(t, dockerListing(t, map[string]string{composeConfigFilesLabel: joined}))))
-			if report.Status != core.CollectorPartial || !strings.Contains(report.Detail, "could not resolve the compose config file "+strconv.Quote(joined)) {
-				t.Fatalf("report = %+v", report)
+	if err := os.WriteFile(configs, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(deploy, "current")
+	refs, report := gatherComposeFiles(t, first+",/compose.yml")
+	if report.Status != core.CollectorPartial || report.Unknowns != 1 || !strings.Contains(report.Detail, composeConfigFilesLabel) {
+		t.Fatalf("the label could name a file under the checkout, yet the evidence is complete: report = %+v refs = %+v", report, refs)
+	}
+	for _, path := range []string{first, "/compose.yml"} {
+		if _, ok := findReference(refs, path, "docker_compose_file"); !ok {
+			t.Errorf("%s not referenced: %+v", path, refs)
+		}
+	}
+}
+
+// Review 3 of #282 (P3): paths sharing a retired ancestor used to keep
+// every unresolved prefix open, so 64 paths gave 2,080 references. Each
+// fragment now costs one check: the dangling ancestor is followed to its
+// target, nothing there could continue a path, and every path is
+// referenced once as spelled and once as resolved.
+func TestDockerComposeCommaWorkIsLinear(t *testing.T) {
+	base := dockerFixtureDir(t)
+	stale := filepath.Join(base, "stale")
+	retired := filepath.Join(base, "retired")
+	symlink(t, retired, stale)
+	paths := make([]string, 64)
+	for i := range paths {
+		paths[i] = filepath.Join(stale, "c"+strconv.Itoa(i)+".yml")
+	}
+	refs, report := gatherComposeFiles(t, strings.Join(paths, ","))
+	if report.Status != core.CollectorRan || report.Unknowns != 0 {
+		t.Fatalf("report = %+v", report)
+	}
+	if len(refs) != 2*len(paths) {
+		t.Errorf("%d references for %d paths, want %d", len(refs), len(paths), 2*len(paths))
+	}
+	for _, path := range paths {
+		for _, at := range []string{path, filepath.Join(retired, filepath.Base(path))} {
+			if _, ok := findReference(refs, at, "docker_compose_file"); !ok {
+				t.Errorf("%s not referenced", at)
 			}
-			for _, path := range []string{tc.dir, "/compose.yml", joined} {
-				if _, ok := findReference(refs, path, "docker_compose_file"); !ok {
-					t.Errorf("%s not referenced: %+v", path, refs)
-				}
-			}
-		})
+		}
+	}
+}
+
+// Live dev2306 2026-12-03: running containers carry config_files labels
+// of several files in a directory deleted since (no symlink involved). A
+// missing directory cannot hold a joined path, so the split is certain and
+// the evidence complete.
+func TestDockerComposeCommaInADeletedDirectory(t *testing.T) {
+	gone := filepath.Join(dockerFixtureDir(t), "admin-private-tools-2026-10-14")
+	paths := []string{
+		filepath.Join(gone, "docker-compose.yml"),
+		filepath.Join(gone, "docker-compose.private-tools.yml"),
+		filepath.Join(gone, "docker-compose.override.yml"),
+	}
+	refs, report := gatherComposeFiles(t, strings.Join(paths, ","))
+	if report.Status != core.CollectorRan || report.Unknowns != 0 {
+		t.Fatalf("report = %+v", report)
+	}
+	if len(refs) != len(paths) {
+		t.Errorf("refs = %+v, want one per path", refs)
+	}
+	for _, path := range paths {
+		if _, ok := findReference(refs, path, "docker_compose_file"); !ok {
+			t.Errorf("%s not referenced: %+v", path, refs)
+		}
 	}
 }
