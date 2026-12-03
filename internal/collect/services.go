@@ -1276,10 +1276,12 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 					// Percent-decoded bytes, never a shell pattern.
 					emit(local)
 				}
+				// An ambiguous file URL is unknown under any name, a *PATH
+				// one included (MODEL_PATH=file:///{a,b}/x).
+				if kind == unknownURL && (!isPathListName(name) || hasFileScheme(seg)) {
+					unresolved = append(unresolved, seg)
+				}
 				if kind != notURL && !isPathListName(name) {
-					if kind == unknownURL {
-						unresolved = append(unresolved, seg)
-					}
 					break
 				}
 				add(seg)
@@ -1305,9 +1307,11 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 		case specLiteral, specProse:
 			return
 		case specEnv:
-			// env: {PATH: ...} declares the same list as PATH=... does.
+			// The process receives the value intact: read it whole first
+			// (a file URL, a PATH list), as NAME=value. Its words still
+			// count below (an env value that holds arguments).
+			consider(key + "=" + value)
 			if isPathListName(key) {
-				consider(key + "=" + value)
 				return
 			}
 		case specEnvList:
@@ -1325,6 +1329,11 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 		forEachWord(value, 0, consider)
 	})
 	return refs, unresolved, nil
+}
+
+// hasFileScheme reports whether s starts with the file: scheme.
+func hasFileScheme(s string) bool {
+	return len(s) >= 5 && strings.EqualFold(s[:5], "file:")
 }
 
 var (
@@ -1374,7 +1383,9 @@ var networkSchemes = map[string]bool{
 // host (curl rejects even [::1]), a relative path, a malformed escape,
 // ".", ".." (encoded or not), empty or encoded "/" segments (dot-segment
 // removal order), a raw ? or # (query for curl, part of the name for
-// other readers), and raw glob characters { } [ ] * (curl expands them).
+// other readers), raw glob characters { } [ ] * (curl expands them), and
+// a raw backslash or control byte (WHATWG parsers turn \ into / and drop
+// tabs; curl keeps them). Their percent-encoded forms are literal.
 func classifyURL(s string) (urlKind, string) {
 	if len(s) < 5 || !strings.EqualFold(s[:5], "file:") {
 		if !urlScheme.MatchString(s) {
@@ -1399,7 +1410,7 @@ func classifyURL(s string) (urlKind, string) {
 	if !strings.HasPrefix(path, "/") {
 		return unknownURL, ""
 	}
-	if strings.ContainsAny(path, "?#{}[]*") {
+	if strings.ContainsAny(path, "?#{}[]*\\") || strings.ContainsFunc(path, func(r rune) bool { return r < ' ' || r == 0x7f }) {
 		return unknownURL, ""
 	}
 	if path == "/" {

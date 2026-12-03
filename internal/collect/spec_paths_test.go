@@ -144,6 +144,8 @@ func TestSpecPathReferencesFileURLsAndPathListsProtect(t *testing.T) {
 		"env:\n  - SOURCE=file://localhost/work/workspace-bin/nightly\nstages:\n  - cmd: nightly\n",
 		"env:\n  - PATH=bin://work/workspace-bin\nstages:\n  - cmd: nightly\n",
 		"env:\n  MODEL_PATH: 'file://localhost/work/workspace-bin/model'\nstages:\n  - cmd: nightly\n",
+		"env:\n  SOURCE: 'file:///work/workspace-bin/model&current/input'\nstages:\n  - cmd: nightly\n",
+		"env:\n  SOURCE: \"file:///work/workspace-bin/it's (1)/input\"\nstages:\n  - cmd: nightly\n",
 		"stages:\n  - cmd: nightly file:///\n  - cmd: curl file:///work/workspace-bin/x\n",
 	} {
 		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
@@ -330,6 +332,9 @@ func TestSpecPathReferencesUnknownURLIsUnresolved(t *testing.T) {
 		"stages:\n  - cmd: curl 'file:///work/[a-b]/input'\n",
 		"stages:\n  - cmd: curl 'file:///work/text?rev=1/input'\n",
 		"stages:\n  - cmd: curl 'file:///work/text#frag'\n",
+		"env:\n  MODEL_PATH: 'file://localhost/work/{a,b}/input'\nstages:\n  - cmd: nightly\n",
+		"stages:\n  - cmd: node read.js 'file:///work/a\\\\..\\\\checkout/input'\n",
+		"stages:\n  - cmd: \"node read.js 'file:///work/a\\t/input'\"\n",
 	} {
 		if _, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields); err != nil || len(unresolved) == 0 {
 			t.Errorf("%q: unresolved = %q, err = %v; want unresolved", spec, unresolved, err)
