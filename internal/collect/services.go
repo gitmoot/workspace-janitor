@@ -1252,6 +1252,44 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			emit(path)
 		}
 	}
+	// considerExpanded reads one expanded word: seg is the word, then the
+	// value after each "=" in turn; name is the text before that "=".
+	considerExpanded := func(expanded string) {
+		seg, name, inValue := expanded, "", false
+		for {
+			kind, local := classifyURL(seg)
+			// A *PATH value is a path list even when it looks like a URL
+			// (PATH=bin://work/bin), but a file URL in it (MODEL_PATH=
+			// file:///x) is read as one too: both readings count.
+			switch kind {
+			case localFileURL:
+				// Percent-decoded bytes, never a shell pattern.
+				emit(local)
+			case ambiguousFileURL:
+				// Unknown under any name, a *PATH one included
+				// (MODEL_PATH=file:///{a,b}/x).
+				unresolved = append(unresolved, seg)
+			case unknownURL:
+				if !isPathListName(name) {
+					unresolved = append(unresolved, seg)
+				}
+			}
+			if kind != notURL && !isPathListName(name) {
+				break
+			}
+			add(seg)
+			if inValue {
+				for _, part := range strings.Split(seg, ":") {
+					add(part)
+				}
+			}
+			var ok bool
+			if name, seg, ok = strings.Cut(seg, "="); !ok {
+				break
+			}
+			inValue = true
+		}
+	}
 	consider := func(word string) {
 		expansions, dotted := expandWord(word, vars)
 		currentDotted = dotted || hasDotComponent(word)
@@ -1264,42 +1302,28 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 				}
 				continue
 			}
-			// seg is the expanded word, then the value after each "=" in
-			// turn; name is the text before that "=".
-			seg, name, inValue := expanded, "", false
-			for {
-				kind, local := classifyURL(seg)
-				// A *PATH value is a path list even when it looks like a URL
-				// (PATH=bin://work/bin), but a file URL in it (MODEL_PATH=
-				// file:///x) is read as one too: both readings count.
-				switch kind {
-				case localFileURL:
-					// Percent-decoded bytes, never a shell pattern.
-					emit(local)
-				case ambiguousFileURL:
-					// Unknown under any name, a *PATH one included
-					// (MODEL_PATH=file:///{a,b}/x).
-					unresolved = append(unresolved, seg)
-				case unknownURL:
-					if !isPathListName(name) {
-						unresolved = append(unresolved, seg)
-					}
-				}
-				if kind != notURL && !isPathListName(name) {
-					break
-				}
-				add(seg)
-				if inValue {
-					for _, part := range strings.Split(seg, ":") {
-						add(part)
-					}
-				}
-				var ok bool
-				if name, seg, ok = strings.Cut(seg, "="); !ok {
-					break
-				}
-				inValue = true
-			}
+			considerExpanded(expanded)
+		}
+	}
+	// considerURLValue reads an env value spelled as a URL both ways it
+	// reaches a program. Quoted ("$V") it is one value, so & ( ) ' inside
+	// a file URL do not split it. Expanded unquoted it splits on blanks
+	// only (& ; ( ) stay data), and each field is one argument
+	// (file:///src --output /p). A value whose fields are all URLs is an
+	// argument list, never one URL with empty segments.
+	considerURLValue := func(value string) {
+		fields := strings.Fields(value)
+		if len(fields) == 1 && fields[0] == value {
+			consider(value)
+			return
+		}
+		allURLs := len(fields) > 1 && !slices.ContainsFunc(fields, func(field string) bool { return !looksLikeURL(field) })
+		if !allURLs {
+			consider(value)
+		}
+		for _, field := range fields {
+			currentDotted = hasDotComponent(field)
+			considerExpanded(field)
 		}
 	}
 	// A path field's whole value is one path and may contain spaces
@@ -1312,26 +1336,26 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			return
 		case specEnv:
 			// The process receives the value intact. A *PATH value is a
-			// path list (NAME=value). A value spelled as a URL is read
-			// whole too, so & ( ) ' inside a file URL do not split it.
-			// Its words still count below: an unquoted $ARGS expansion
-			// splits it (file:///src --output /p), and so may options.
+			// path list (NAME=value); a URL-spelled value is read whole
+			// and by its fields. Any other value is scanned word by word
+			// below (it may hold options).
 			if isPathListName(key) {
 				consider(key + "=" + value)
 				return
 			}
 			if looksLikeURL(value) {
-				consider(value)
+				considerURLValue(value)
+				return
 			}
 		case specEnvList:
 			// One word, spaces included: consider still takes the value
 			// after each = and every :-separated part (PATH=/a:/b). A
-			// value spelled as a URL is read by its words too, as for an
-			// env map (file:///src --output /p expanded unquoted).
-			consider(value)
+			// URL-spelled value is read as an env map's is.
 			if name, v, ok := strings.Cut(value, "="); ok && !isPathListName(name) && looksLikeURL(v) {
-				forEachWord(v, 0, consider)
+				considerURLValue(v)
+				return
 			}
+			consider(value)
 			return
 		case specCommand:
 			forEachWord(value, 0, consider)
@@ -1402,14 +1426,16 @@ var networkSchemes = map[string]bool{
 // trailing controls and spaces or removes tabs and newlines (fi\tle:).
 // All of these are ambiguousFileURL.
 func classifyURL(s string) (urlKind, string) {
-	if cleaned := whatwgClean(s); cleaned != s && hasFileScheme(cleaned) {
+	cleaned := whatwgClean(s)
+	if cleaned != s && hasFileScheme(cleaned) {
 		return ambiguousFileURL, ""
 	}
 	if !hasFileScheme(s) {
-		if !urlScheme.MatchString(s) {
+		// A network URL is one however a parser cleans it (\thttps://).
+		if !urlScheme.MatchString(cleaned) {
 			return notURL, ""
 		}
-		scheme, _, _ := strings.Cut(s, "://")
+		scheme, _, _ := strings.Cut(cleaned, "://")
 		if networkSchemes[strings.ToLower(scheme)] {
 			return networkURL, ""
 		}

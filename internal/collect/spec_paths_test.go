@@ -157,20 +157,26 @@ func TestSpecPathReferencesFileURLsAndPathListsProtect(t *testing.T) {
 }
 
 // An env-map value is passed intact: punctuation inside a file URL is
-// part of its path, and an option string is still read word by word.
+// part of its path, and an option string is still read word by word. A
+// URL-spelled value also splits as an unquoted expansion does: on blanks
+// only. want "" means complete evidence is all that is required.
 func TestSpecPathReferencesEnvMapValues(t *testing.T) {
 	for spec, want := range map[string]string{
-		"env:\n  SOURCE: 'file:///work/workspace-bin/model&current/input'\nstages:\n  - cmd: nightly\n":             "/work/workspace-bin/model&current/input",
-		"env:\n  SOURCE: \"file:///work/workspace-bin/it's (1)/input\"\nstages:\n  - cmd: nightly\n":                "/work/workspace-bin/it's (1)/input",
-		"env:\n  RSYNC_ARGS: '--log-file=/work/backup.log --exclude=*.tmp'\nstages:\n  - cmd: nightly\n":            "/work/backup.log",
-		"env:\n  CURL_ARGS: 'file:///tmp/source --output /work/out/result'\nstages:\n  - cmd: curl -q $CURL_ARGS\n": "/work/out/result",
-		"env:\n  - CURL_ARGS=file:///tmp/source --output /work/out/result\nstages:\n  - cmd: curl -q $CURL_ARGS\n":  "/work/out/result",
+		"env:\n  SOURCE: 'file:///work/workspace-bin/model&current/input'\nstages:\n  - cmd: nightly\n":                     "/work/workspace-bin/model&current/input",
+		"env:\n  SOURCE: \"file:///work/workspace-bin/it's (1)/input\"\nstages:\n  - cmd: nightly\n":                        "/work/workspace-bin/it's (1)/input",
+		"env:\n  RSYNC_ARGS: '--log-file=/work/backup.log --exclude=*.tmp'\nstages:\n  - cmd: nightly\n":                    "/work/backup.log",
+		"env:\n  CURL_ARGS: 'file:///tmp/source --output /work/out/result'\nstages:\n  - cmd: curl -q $CURL_ARGS\n":         "/work/out/result",
+		"env:\n  - CURL_ARGS=file:///tmp/source --output /work/out/result\nstages:\n  - cmd: curl -q $CURL_ARGS\n":          "/work/out/result",
+		"env:\n  CURL_ARGS: 'file:///tmp/source --output /work/out&archive/result'\nstages:\n  - cmd: curl -q $CURL_ARGS\n": "/work/out&archive/result",
+		"env:\n  CURL_ARGS: 'file:///tmp/source file:///tmp/source2'\nstages:\n  - cmd: fetch-all\n":                        "/tmp/source2",
+		"env:\n  - API_URL=https://example.invalid/v1?format=json&pattern=/assets/*.js\nstages:\n  - cmd: nightly\n":        "",
+		"env:\n  API_URL: \"\\thttps://example.invalid/v1?pattern=/assets/*.js\"\nstages:\n  - cmd: nightly\n":              "",
 	} {
 		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
 		if err != nil || len(unresolved) != 0 {
 			t.Fatalf("%q: unresolved = %q, err = %v", spec, unresolved, err)
 		}
-		if !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == want }) {
+		if want != "" && !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == want }) {
 			t.Errorf("%q: refs = %+v, want %s", spec, refs, want)
 		}
 	}
