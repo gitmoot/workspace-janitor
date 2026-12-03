@@ -1220,11 +1220,15 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	var currentDotted bool
 	emit := func(path string) {
 		p := filepath.Clean(path)
-		if !filepath.IsAbs(p) || p == "/" {
+		if !filepath.IsAbs(p) {
 			return
 		}
-		refs = append(refs, Reference{Path: p, Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: signal, Detail: detail, specKey: currentKey,
-			unclean: currentDotted || path != p})
+		// The lexical root protects nothing, but the spelling may still
+		// land elsewhere through a symlink (/a/link/../..): resolve it.
+		if p != "/" {
+			refs = append(refs, Reference{Path: p, Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: signal, Detail: detail, specKey: currentKey,
+				unclean: currentDotted || path != p})
+		}
 		// The program opens the spelled path, so the kernel follows its
 		// symlinks: protect where it really lands too. Where that cannot
 		// be established, the spec may reach anything: unresolved.
@@ -1362,15 +1366,12 @@ var networkSchemes = map[string]bool{
 
 // classifyURL reports what kind of URL s is and, for a file URL on this
 // host (file:/p, file:///p, file://localhost/p, file://127.0.0.1/p), the
-// paths it may name. A network URL names no host path (its query and
-// fragment are not paths either); a file URL for another host (curl
-// rejects even [::1]), a relative file URL, a malformed escape and an
-// unknown scheme are unknown, never silently empty.
-//
-// curl removes "." and ".." segments from the still-encoded path, then
-// decodes it, and the kernel then follows symlinks before any decoded
-// ".." (%2e%2e); a decoder that decodes first lands elsewhere. Both
-// readings are returned.
+// path it names. A network URL names no host path (its query and
+// fragment are not paths either). A file URL for another host (curl
+// rejects even [::1]), a relative file URL, a malformed escape, a file
+// URL with ".", ".." (encoded or not), empty or encoded "/" segments
+// (readers remove those in different orders), and an unknown scheme are
+// unknown, never silently empty.
 func classifyURL(s string) (urlKind, []string) {
 	if len(s) < 5 || !strings.EqualFold(s[:5], "file:") {
 		if !urlScheme.MatchString(s) {
@@ -1397,18 +1398,22 @@ func classifyURL(s string) (urlKind, []string) {
 	}
 	path, _, _ = strings.Cut(path, "?")
 	path, _, _ = strings.Cut(path, "#")
+	// Readers remove dot segments in their own order (curl drops an
+	// empty segment before "..", on the still-encoded path); the landing
+	// of such a URL is not established here, so it is unknown. A plain
+	// path decodes to one spelling the kernel resolves.
+	segments := strings.Split(strings.TrimSuffix(path[1:], "/"), "/")
+	for _, segment := range segments {
+		decoded, err := url.PathUnescape(segment)
+		if err != nil || segment == "" || decoded == "." || decoded == ".." || strings.Contains(decoded, "/") {
+			return unknownURL, nil
+		}
+	}
 	decoded, err := url.PathUnescape(path)
 	if err != nil {
 		return unknownURL, nil
 	}
-	dotsFirst, err := url.PathUnescape(filepath.Clean(path))
-	if err != nil {
-		return unknownURL, nil
-	}
-	if dotsFirst == decoded {
-		return localFileURL, []string{decoded}
-	}
-	return localFileURL, []string{decoded, dotsFirst}
+	return localFileURL, []string{decoded}
 }
 
 // realSpelledPath is where the kernel lands when it opens path as spelled:

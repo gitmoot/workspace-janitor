@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/gitmoot/workspace-janitor/internal/core"
 	"math/rand/v2"
+	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -198,11 +199,18 @@ func TestSpecPathReferencesFollowSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, spec := range []string{
-		"stages:\n  - cmd: curl --url=file://" + outside + "/alias/input\n",
-		"stages:\n  - cmd: curl file://" + outside + "/current/%2e%2e/input\n",
+		"stages:\n  - cmd: curl --url=" + fileURL(outside+"/alias/input") + "\n",
+		"stages:\n  - cmd: curl " + fileURL(outside+"/current") + "/%2e%2e/input\n",
 		"stages:\n  - cmd: cat " + outside + "/alias/input\n",
 	} {
 		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		if strings.Contains(spec, "%2e") {
+			// Readers remove dot segments in their own order: unknown.
+			if err != nil || len(unresolved) == 0 {
+				t.Errorf("%q: unresolved = %q, err = %v; want unresolved", spec, unresolved, err)
+			}
+			continue
+		}
 		if err != nil || len(unresolved) != 0 {
 			t.Errorf("%q: unresolved = %q, err = %v", spec, unresolved, err)
 			continue
@@ -211,21 +219,49 @@ func TestSpecPathReferencesFollowSymlinks(t *testing.T) {
 			t.Errorf("%q: refs = %+v, want %s", spec, refs, filepath.Join(checkout, "input"))
 		}
 	}
-	// curl removes dot segments before decoding: %2e%2e/.. cancels out and
-	// the open goes through current into checkout/sub.
-	spec := "stages:\n  - cmd: curl file://" + outside + "/current/%2e%2e/../input\n"
+	// File URLs with dot or empty segments are read differently by
+	// different readers (curl drops "x//.." on the encoded path): unknown.
+	for _, suffix := range []string{"/current/%2e%2e/../input", "/alias//../input", "/current/./input"} {
+		spec := "stages:\n  - cmd: curl " + fileURL(outside) + suffix + "\n"
+		if _, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields); err != nil || len(unresolved) == 0 {
+			t.Errorf("%q: unresolved = %q, err = %v; want unresolved", spec, unresolved, err)
+		}
+	}
+	// A spelling that cleans to / can still land in the checkout through
+	// a symlink: deep -> checkout/x/x/..., then as many ".." as deep has
+	// components.
+	deep := filepath.Join(outside, "deep")
+	n := len(strings.Split(strings.Trim(deep, "/"), "/"))
+	target := filepath.Join(append([]string{checkout}, slices.Repeat([]string{"x"}, n)...)...)
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, deep); err != nil {
+		t.Fatal(err)
+	}
+	spelled := deep + strings.Repeat("/..", n)
+	if filepath.Clean(spelled) != "/" {
+		t.Fatalf("fixture spelling %s cleans to %s, want /", spelled, filepath.Clean(spelled))
+	}
+	spec := fmt.Sprintf("stages:\n  - cmd: %q\n", "cd -P '"+spelled+"' && ./run.sh")
 	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
 	if err != nil || len(unresolved) != 0 {
 		t.Fatalf("%q: unresolved = %q, err = %v", spec, unresolved, err)
 	}
-	if want := filepath.Join(checkout, "sub", "input"); !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == want }) {
-		t.Errorf("%q: refs = %+v, want %s", spec, refs, want)
+	if !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == checkout }) {
+		t.Errorf("%q: refs = %+v, want %s", spec, refs, checkout)
 	}
 	for _, ref := range refs {
 		if ref.Path == "" {
 			t.Errorf("%q: empty reference in %+v", spec, refs)
 		}
 	}
+}
+
+// fileURL spells path as a file:// URL with every segment escaped, so a
+// temporary directory named with % or spaces stays the same directory.
+func fileURL(path string) string {
+	return "file://" + (&url.URL{Path: path}).EscapedPath()
 }
 
 // Seeded property pass over network URL, file URL and PATH values in env
@@ -320,18 +356,16 @@ func TestSpecPathReferencesNeverHideAWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	escape := func(p string) string { return strings.ReplaceAll(p, " ", "%20") }
 	rng := rand.New(rand.NewPCG(603644, 2026))
 	pick := func(list []string) string { return list[rng.IntN(len(list))] }
 	paths := []string{ws + "/run.sh", alias + "/run.sh", current + "/../run.sh", ws, alias, current + "/.."}
+	// Dot-free spellings: a file URL with dot segments is unknown on purpose.
+	plain := []string{ws + "/run.sh", alias + "/run.sh", ws, alias}
 	noise := []string{"", "cd /tmp && ", "curl https://example.invalid/?x=1 && ", "API=https://h/v1?q=/a/*.js "}
 	unresolvedCases := 0
 	for i := range 400 {
 		path := pick(paths)
-		url := pick([]string{"file://", "file://localhost", "file://127.0.0.1", "file:"}) + escape(path)
-		if strings.Contains(path, "/..") && rng.IntN(2) == 0 {
-			url = strings.ReplaceAll(url, "..", "%2e%2e")
-		}
+		url := strings.Replace(fileURL(pick(plain)), "file://", pick([]string{"file://", "file://localhost", "file://127.0.0.1", "file:"}), 1)
 		var spec string
 		switch rng.IntN(8) {
 		case 0:
