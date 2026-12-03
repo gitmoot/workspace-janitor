@@ -826,7 +826,7 @@ func stagehandSpecRefs(spec, detail string, runtime map[string]string, runsDir, 
 	}
 	// Stagehand reads these fields literally: no shell or variable
 	// expansion, so $, ` and a leading ~ are ordinary characters here.
-	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, origin valueOrigin) {
+	walkConfigKeyedStrings(docs, func(parent, key, value string, origin valueOrigin) {
 		if specFieldOf(stagehandFields, parent, key, origin) != specLiteral || value == "" {
 			return
 		}
@@ -1141,7 +1141,10 @@ func readDirBudgeted(ctx context.Context, dir string, budget *int, visit func(os
 //     on this host run as the same user. runtime adds variables the runner
 //     itself sets.
 //   - Each expanded word counts, as does the value after every = and each
-//     :-separated part of it.
+//     :-separated part of it. A URL (scheme://...) in that chain ends it:
+//     a remote URL names no host path (its query is not read), and a local
+//     file URL names its path; a value assigned to a *PATH name is a path
+//     list even when it looks like a URL (PATH=bin://work/bin).
 //   - A word still holding an unresolved expansion ($x, $(...), `...`) and a
 //     / is a path whose location is unknown: the value may hold anything,
 //     "..", included. It is returned as unresolved, and the caller must
@@ -1189,7 +1192,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 		setVar(name, value)
 	}
 	// One classification gate for every binding rule (see specField).
-	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, origin valueOrigin) {
+	walkConfigKeyedStrings(docs, func(parent, key, value string, origin valueOrigin) {
 		switch specFieldOf(fields, parent, key, origin) {
 		case specEnv:
 			setVar(key, value)
@@ -1243,29 +1246,34 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 				}
 				continue
 			}
-			add(expanded)
-			rest := expanded
+			// seg is the expanded word, then the value after each "=" in
+			// turn; name is the text before that "=".
+			seg, name, inValue := expanded, "", false
 			for {
-				_, after, ok := strings.Cut(rest, "=")
-				if !ok {
+				if local, isURL := urlLocalPath(seg); isURL && !pathListName.MatchString(name) {
+					if local != "" {
+						add(local)
+					}
 					break
 				}
-				add(after)
-				// A URL (scheme://...) is not a :-separated path list: its
-				// parts would be read as host paths (//host/x?q, //[).
-				if !urlScheme.MatchString(after) {
-					for _, part := range strings.Split(after, ":") {
+				add(seg)
+				if inValue {
+					for _, part := range strings.Split(seg, ":") {
 						add(part)
 					}
 				}
-				rest = after
+				var ok bool
+				if name, seg, ok = strings.Cut(seg, "="); !ok {
+					break
+				}
+				inValue = true
 			}
 		}
 	}
 	// A path field's whole value is one path and may contain spaces
 	// (cwd: /a b). A command field is shell text: only its words count, or a
 	// whole command line would be read as one long path.
-	walkConfigKeyedStrings(docs, "", "", func(parent, key, value string, origin valueOrigin) {
+	walkConfigKeyedStrings(docs, func(parent, key, value string, origin valueOrigin) {
 		currentKey = key
 		switch specFieldOf(fields, parent, key, origin) {
 		case specLiteral, specProse:
@@ -1291,12 +1299,38 @@ var (
 	shellName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	// urlScheme matches the start of a URL (RFC 3986 scheme then //).
 	urlScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
+	// pathListName matches a variable that holds a :-separated directory
+	// list (PATH, LD_LIBRARY_PATH, PYTHONPATH, ...).
+	pathListName = regexp.MustCompile(`^(?:[A-Za-z_][A-Za-z0-9_]*)?PATH$`)
 	// shellParam matches ${NAME}, ${NAME:-default}, ${NAME-default},
 	// ${NAME:=default} and $NAME.
 	shellParam = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-=]([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
 	// unresolvedExpansion is anything a shell would still expand.
 	unresolvedExpansion = regexp.MustCompile("\\$|`")
 )
+
+// urlLocalPath reports whether s is a URL and, for a file URL on this host
+// (file:///p, file://localhost/p), the path it names. A remote URL names
+// no host path; its query and fragment are not paths either.
+func urlLocalPath(s string) (string, bool) {
+	if !urlScheme.MatchString(s) {
+		return "", false
+	}
+	scheme, rest, _ := strings.Cut(s, "://")
+	if !strings.EqualFold(scheme, "file") {
+		return "", true
+	}
+	host, path, _ := strings.Cut(rest, "/")
+	if host != "" && !strings.EqualFold(host, "localhost") {
+		return "", true
+	}
+	path, _, _ = strings.Cut("/"+path, "?")
+	path, _, _ = strings.Cut(path, "#")
+	if unescaped, err := url.PathUnescape(path); err == nil {
+		path = unescaped
+	}
+	return path, true
+}
 
 // forEachWord calls visit with every shell word of text, splitting quoted
 // words that are themselves commands again, a few levels deep.
@@ -1526,11 +1560,13 @@ const (
 )
 
 // walkConfigKeyedStrings calls visit with every string value (and map key)
-// in a decoded configuration document, the map key it sits under, the key
+// in decoded configuration documents, the map key it sits under, the key
 // its map sits under (parent), and where it sits (origin); list items
 // inherit their list's keys.
-func walkConfigKeyedStrings(node any, parent, key string, visit func(parent, key, value string, origin valueOrigin)) {
-	walkKeyedStrings(node, parent, key, originScalar, visit)
+func walkConfigKeyedStrings(docs []any, visit func(parent, key, value string, origin valueOrigin)) {
+	for _, doc := range docs {
+		walkKeyedStrings(doc, "", "", originScalar, visit)
+	}
 }
 
 func walkKeyedStrings(node any, parent, key string, origin valueOrigin, visit func(parent, key, value string, origin valueOrigin)) {

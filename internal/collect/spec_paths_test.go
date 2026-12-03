@@ -2,7 +2,9 @@ package collect
 
 import (
 	"context"
+	"fmt"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"math/rand/v2"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -115,17 +117,90 @@ func TestSpecPathReferencesEnvListPathProtectsEachDirectory(t *testing.T) {
 	t.Fatalf("references = %+v, want /work/workspace-bin", refs)
 }
 
-// A URL value is not a path list: its colon-separated parts are not host
-// paths, so they neither leave the spec unresolved nor protect anything.
+// A remote URL names no host path: neither its colon-separated parts nor
+// its query leave the spec unresolved or protect anything.
 func TestSpecPathReferencesURLValuesAreNotPathLists(t *testing.T) {
 	for _, spec := range []string{
 		"env:\n  - API_URL=https://example.com/v1?format=json\nstages:\n  - cmd: nightly\n",
 		"env:\n  - API_URL=http://[::1]:8080/v1\nstages:\n  - cmd: nightly\n",
 		"stages:\n  - cmd: curl API_URL=https://example.com/v1?format=json\n",
+		"env:\n  - API_URL=https://example.invalid/v1?pattern=/assets/*.js\nstages:\n  - cmd: nightly\n",
+		"stages:\n  - cmd: curl --url=https://example.invalid/v1?pattern=/assets/*.js\n",
+		"stages:\n  - cmd: curl --url=https://example.invalid/?redirect=/work/workspace-bin/nightly\n",
 	} {
 		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
 		if err != nil || len(unresolved) != 0 || len(refs) != 0 {
 			t.Errorf("%q: refs = %+v, unresolved = %q, err = %v; want none", spec, refs, unresolved, err)
+		}
+	}
+}
+
+// A local file URL names its path, and a *PATH value is a path list even
+// when an entry looks like a URL (bin://work/x is bin then //work/x).
+func TestSpecPathReferencesFileURLsAndPathListsProtect(t *testing.T) {
+	for _, spec := range []string{
+		"stages:\n  - cmd: curl --url=file:///work/workspace-bin/nightly\n",
+		"env:\n  - SOURCE=file://localhost/work/workspace-bin/nightly?x=1\nstages:\n  - cmd: nightly\n",
+		"env:\n  - PATH=bin://work/workspace-bin\nstages:\n  - cmd: nightly\n",
+	} {
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		if err != nil || len(unresolved) != 0 {
+			t.Fatalf("%q: unresolved = %q, err = %v", spec, unresolved, err)
+		}
+		if !slices.ContainsFunc(refs, func(ref Reference) bool { return strings.HasPrefix(ref.Path, "/work/workspace-bin") }) {
+			t.Errorf("%q: refs = %+v, want /work/workspace-bin", spec, refs)
+		}
+	}
+}
+
+// Seeded property pass over URL, file URL and PATH values in env lists and
+// commands: remote URLs never leave the spec unresolved or protect a path,
+// and the file URL and PATH directories mixed in are always protected.
+func TestSpecPathReferencesURLProperty(t *testing.T) {
+	rng := rand.New(rand.NewPCG(2026, 12))
+	schemes := []string{"https", "http", "s3", "git+ssh", "ftp", "bin"}
+	hosts := []string{"example.invalid", "[::1]", "[::1]:8080", "user:pw@host:22", "10.0.0.1:9000"}
+	pieces := []string{"/v1", "/assets/*.js", "?pattern=/assets/*.js", "?redirect=/work/elsewhere/nightly", "#/x", "?a=b=c", "/x:y", "/[a]", "?q=*", "/a%20b"}
+	pick := func(list []string) string { return list[rng.IntN(len(list))] }
+	for i := range 400 {
+		remote := pick(schemes) + "://" + pick(hosts)
+		for range rng.IntN(4) {
+			remote += pick(pieces)
+		}
+		dir := fmt.Sprintf("/work/ws%d", i)
+		var local string
+		switch rng.IntN(4) {
+		case 0:
+			local = "SOURCE=file://" + dir + "/f" + pick([]string{"", "?x=/work/no", "#frag"})
+		case 1:
+			local = "PATH=/usr/bin:" + dir
+		case 2:
+			local = "PATH=bin:/" + dir
+		default:
+			local = "LD_LIBRARY_PATH=bin:/" + dir
+		}
+		var spec string
+		if rng.IntN(2) == 0 {
+			spec = fmt.Sprintf("env:\n  - %q\n  - %q\nstages:\n  - cmd: nightly\n", "API_URL="+remote, local)
+		} else {
+			spec = fmt.Sprintf("stages:\n  - cmd: %q\n", "curl --url='"+remote+"' && env '"+local+"' nightly")
+		}
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		if err != nil || len(unresolved) != 0 {
+			t.Fatalf("%q: unresolved = %q, err = %v", spec, unresolved, err)
+		}
+		protected := false
+		for _, ref := range refs {
+			switch {
+			case ref.Path == dir || ref.Path == dir+"/f":
+				protected = true
+			case ref.Path == "/usr/bin", ref.Path == "/usr/bin:"+dir:
+			default:
+				t.Fatalf("%q: unexpected reference %s", spec, ref.Path)
+			}
+		}
+		if !protected {
+			t.Fatalf("%q: refs = %+v, want %s", spec, refs, dir)
 		}
 	}
 }
