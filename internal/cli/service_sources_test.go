@@ -1,40 +1,99 @@
+//go:build linux
+
 package cli
 
 import (
-	"reflect"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
-	"github.com/gitmoot/workspace-janitor/internal/config"
+	"github.com/gitmoot/workspace-janitor/internal/core"
 )
 
-// The scan and the removal recheck build their service sources from policy
-// through one helper, which maps every source the policy configures.
-func TestServiceSourcesFromPolicy(t *testing.T) {
-	paths := config.Paths{Home: "/home/op", StateDir: "/home/op/.local/state/janitor"}
-	policy := config.DefaultPolicy(paths)
-	policy.Roots = []config.Root{{Path: "/repos"}}
-	policy.Report.Roots = []string{"/reports"}
-	policy.Collectors.SystemdDirs = []string{"/etc/systemd/system"}
-	policy.Collectors.CronPaths = []string{"/etc/crontab"}
-	policy.Collectors.PM2Dumps = []string{"/root/.pm2/dump.pm2"}
-	policy.Collectors.ConfigFiles = []string{"/etc/app.yaml"}
-	policy.Gitmoot.Database = "/var/lib/gitmoot/db.sqlite"
-	policy.Collectors.StagehandDirs = []string{"/etc/stagehand/pipelines"}
-	policy.Collectors.StagehandStateDir = "/var/lib/stagehand"
-	policy.Collectors.DockerSocket = "/run/docker.sock "
-
-	sources := serviceSources(policy)
-	value := reflect.ValueOf(sources)
-	for i := range value.NumField() {
-		if value.Field(i).IsZero() {
-			t.Errorf("ServiceSources.%s is not mapped from policy", value.Type().Field(i).Name)
+// serveBinds has docker list one running container binding sources (none:
+// no container at all).
+func serveBinds(t *testing.T, docker *fakeDocker, sources ...string) {
+	t.Helper()
+	body := []byte(`[]`)
+	if len(sources) > 0 {
+		mounts := []map[string]string{}
+		for _, source := range sources {
+			mounts = append(mounts, map[string]string{"Type": "bind", "Source": source})
+		}
+		var err error
+		body, err = json.Marshal([]map[string]any{{"Id": "dddd", "Names": []string{"/app"}, "State": "running", "Mounts": mounts}})
+		if err != nil {
+			t.Fatal(err)
 		}
 	}
-	if sources.DockerSocket != policy.Collectors.DockerSocket {
-		t.Errorf("DockerSocket = %q, want %q", sources.DockerSocket, policy.Collectors.DockerSocket)
+	docker.serve(string(body))
+}
+
+// Review of #279: the configured Docker socket is consulted by the scan
+// and by the removal recheck alike. A container's bind mount protects the
+// workspaces under it in a scan and refuses the expiry of a quarantined
+// item whose original path it covers; once the container is gone the same
+// expiry goes through.
+func TestDockerBindProtectsScanAndRefusesRelease(t *testing.T) {
+	f := newFixture(t)
+	docker := newFakeDocker(t)
+	f.dockerSocket = docker.socket
+	cache, _, receipt := quarantinedCache(t, f)
+	root := filepath.Dir(cache)
+	project := filepath.Join(root, "project")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	recheck := cleanupEngine(&env{}, nil, paths, policy).Collect.ServiceSources
-	if !reflect.DeepEqual(recheck, sources) {
-		t.Errorf("removal recheck sources = %+v, scan sources = %+v", recheck, sources)
+	scan := func() core.Entry {
+		t.Helper()
+		out, stderr, code := f.run(t, "--format", "json", "scan")
+		var doc scanDocument
+		if code != ExitOK || json.Unmarshal([]byte(out), &doc) != nil {
+			t.Fatalf("scan: %d %s %s", code, stderr, out)
+		}
+		for _, entry := range doc.Data.Entries {
+			if entry.Path == project {
+				return entry
+			}
+		}
+		t.Fatalf("scan did not inventory %s: %s", project, out)
+		return core.Entry{}
+	}
+	dockerProtected := func(entry core.Entry) bool {
+		for _, protection := range entry.Protections {
+			if protection.Kind == core.ProtectServiceReference && strings.Contains(protection.Reason, "docker container app") {
+				return true
+			}
+		}
+		return false
+	}
+	if dockerProtected(scan()) {
+		t.Fatal("protected by Docker before any container binds it")
+	}
+
+	serveBinds(t, docker, root)
+	if entry := scan(); !dockerProtected(entry) {
+		t.Fatalf("%s not protected by the bind mount of %s: %+v", project, root, entry.Protections)
+	}
+	out, stderr, code := f.run(t, "cycle")
+	var refused cycleReport
+	if code != ExitOK || json.Unmarshal([]byte(out), &refused) != nil {
+		t.Fatalf("cycle: %d %s %s", code, stderr, out)
+	}
+	if refused.Expiry != "checked" || !strings.Contains(refused.ExpiryReport, "refused") || !strings.Contains(refused.ExpiryReport, "docker container app") {
+		t.Fatalf("expiry was not refused by the bind mount: %+v", refused)
+	}
+	if _, err := os.Stat(receipt.Destination); err != nil {
+		t.Fatalf("the quarantined copy under a bind mount was deleted: %v", err)
+	}
+
+	serveBinds(t, docker)
+	if _, stderr, code := f.run(t, "cycle"); code != ExitOK {
+		t.Fatalf("cycle without the container: %s", stderr)
+	}
+	if _, err := os.Stat(receipt.Destination); !os.IsNotExist(err) {
+		t.Fatalf("expiry did not go through once the container was gone: %v", err)
 	}
 }

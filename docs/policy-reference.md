@@ -42,24 +42,38 @@ service references:
 
 Paths are taken exactly as Docker reports them, whitespace included, and only
 cleaned; `collectors.docker_socket` is likewise used verbatim. A path spelled
-through a symlink is protected both as reported and as resolved (the deepest
-existing part is resolved, so a missing path still protects where it would
-be). Compose joins the paths of a list label with unescaped commas, and a path
-may contain a comma: a fragment that is not absolute continues the previous
-path (`/work/config,blue/compose.yml` is one path), and an absolute fragment
-starts a new one unless the previous path followed by a comma exists on disk.
+through a symlink is protected both as reported and as resolved, component by
+component: a missing path still protects where it would be, and a dangling
+symlink (a retired compose file) protects where it points. Entries are matched
+by spelling, so a path whose real location lies under a root spelled through a
+symlink (an inventory root, a stale-report or archive category root, or a
+scanned root) is also protected as spelled under that root; a bind of an
+ancestor of such a root protects the whole root. A bind of `/`, reported
+directly or through a symlink, exposes the whole host to the container and
+protects every entry. Compose joins the paths of a list label with unescaped
+commas, and a path may contain a comma: a fragment that is not absolute
+continues the previous path (`/work/config,blue/compose.yml` is one path),
+and an absolute fragment starts a new one. That split is certain only when
+the previous path followed by a comma names nothing (no such entry, a path
+under a file, a name too long) once its directory is resolved like any other
+path: a dangling symlink is followed to its target and a deleted directory
+is taken as spelled, so files of a removed project still split. Otherwise
+(that entry exists as anything at all, a file, directory or symlink of any
+kind, or its directory cannot be resolved) the label is ambiguous: its split
+paths are still referenced, but the evidence is incomplete.
 
 The evidence names the container and its state, for example `docker container
 app_db (running) compose working_dir`; a resolved path adds `through` and the
-reported one. `/` is never a reference. A socket that does not exist means the
-host has no Docker: nothing is referenced and the evidence stays complete. Any
-other failure (permission denied, refused connection, timeout, an answer other
-than 200, a body that is not a JSON array or exceeds the bound, a list label
-that does not begin with an absolute path or could be split two ways, a path
-whose symlinks cannot be resolved) leaves the service evidence incomplete,
-which refuses every removal and makes `report stale` suggest nothing. Run the
-janitor as a user that may read the socket (root or the `docker` group), or
-set `docker_socket: ""` to disable Docker evidence explicitly.
+reported one, and a path spelled under an aliased root adds that root. A socket
+that does not exist means the host has no Docker: nothing is referenced and the
+evidence stays complete. Any other failure (permission denied, refused
+connection, timeout, an answer other than 200, a body that is not a JSON array
+or exceeds the bound, a list label that does not begin with an absolute path
+or is ambiguous as above, a path or root whose symlinks cannot be resolved)
+leaves the service evidence incomplete, which refuses every removal and makes
+`report stale` suggest nothing. Run the janitor as a user that may read the
+socket (root or the `docker` group), or set `docker_socket: ""` to disable
+Docker evidence explicitly.
 
 ## Capacity targets
 

@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
+	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
 )
 
@@ -48,15 +50,19 @@ type dockerContainer struct {
 // container counts too: its project is restarted from that directory.
 //
 // A bind mount makes everything under its source visible in the container,
-// so it protects that subtree. Paths are kept exactly as Docker reports
-// them (only cleaned) and, when a symlink leads elsewhere, protected as
-// resolved as well.
+// so it protects that subtree; a bind of / protects every entry. Paths are
+// kept exactly as Docker reports them (only cleaned) and, when a symlink
+// leads elsewhere, protected as resolved as well: a dangling symlink is
+// followed to where it points (config.ResolvePath). Entries are matched by
+// spelling, so a path that lies under the real location of a root spelled
+// through a symlink (an inventory, observed or scanned root) is protected
+// as spelled under that root too.
 //
 // The Docker Engine API is asked once, read-only, over its unix socket,
 // within the collector's deadline. A missing socket means the host has no
-// Docker; any other failure, an ambiguous Compose label or a path whose
-// symlinks cannot be resolved leaves this source unknown, which refuses
-// removals.
+// Docker; any other failure, an ambiguous Compose label, a path whose
+// symlinks cannot be resolved or a root that cannot be resolved leaves this
+// source unknown, which refuses removals.
 func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorReport) []Reference {
 	socket := opts.ServiceSources.DockerSocket
 	if socket == "" {
@@ -72,6 +78,8 @@ func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorRepo
 		return nil
 	}
 	var refs []Reference
+	var aliases []rootAlias
+	aliasesResolved := false
 	for _, container := range containers {
 		report.Visited++
 		name := container.ID
@@ -87,20 +95,33 @@ func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorRepo
 				return
 			}
 			path = filepath.Clean(path)
-			if path == "/" {
-				return
-			}
 			detail := fmt.Sprintf("docker container %s (%s) %s", name, state, label)
-			refs = append(refs, Reference{Path: path, Source: core.SourceService, Protection: core.ProtectServiceReference,
-				Signal: signal, Detail: detail, Subtree: subtree})
-			resolved, err := resolveExisting(path)
-			if err != nil {
-				noteUnreadable(report, fmt.Sprintf("could not resolve the %s %q of docker container %s: %v", label, path, name, err))
+			emitted := map[string]bool{}
+			emit := func(at, detail string) {
+				emitted[at] = true
+				refs = append(refs, Reference{Path: at, Source: core.SourceService, Protection: core.ProtectServiceReference,
+					Signal: signal, Detail: detail, Subtree: subtree})
+			}
+			emit(path, detail)
+			resolved, ok := config.ResolvePath(path)
+			if !ok {
+				noteUnreadable(report, fmt.Sprintf("could not resolve the %s %q of docker container %s", label, path, name))
 				return
 			}
-			if resolved != path && resolved != "/" {
-				refs = append(refs, Reference{Path: resolved, Source: core.SourceService, Protection: core.ProtectServiceReference,
-					Signal: signal, Detail: detail + " through " + path, Subtree: subtree})
+			sources := []string{path}
+			if resolved != path {
+				sources = append(sources, resolved)
+				emit(resolved, detail+" through "+path)
+			}
+			if !aliasesResolved {
+				aliases, aliasesResolved = dockerRootAliases(opts, report), true
+			}
+			for _, alias := range aliases {
+				for _, real := range sources {
+					if at, ok := alias.respell(real, subtree); ok && !emitted[at] {
+						emit(at, fmt.Sprintf("%s through %s (root %s resolves to %s)", detail, path, alias.root, alias.resolved))
+					}
+				}
 			}
 		}
 		add(container.Labels[composeWorkingDirLabel], "docker_compose_working_dir", "compose working_dir", false)
@@ -111,7 +132,6 @@ func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorRepo
 			paths, err := composePaths(container.Labels[list.label])
 			if err != nil {
 				noteUnreadable(report, fmt.Sprintf("could not read label %s of docker container %s: %v", list.label, name, err))
-				continue
 			}
 			for _, path := range paths {
 				add(path, list.signal, list.what, false)
@@ -132,13 +152,14 @@ func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorRepo
 //
 //   - a fragment that is not absolute cannot begin a path, so it continues
 //     the previous one ("/work/config,blue/compose.yml" is one path);
-//   - an absolute fragment begins a new path, unless the previous path
-//     followed by a comma exists on disk: then the fragment could continue
-//     it as well (a directory "a," holding the rest) and the label is
-//     ambiguous;
-//   - a label whose first fragment is not absolute cannot be resolved.
+//   - an absolute fragment begins a new path; the split is certain only
+//     when commaSplitCertain says the previous path followed by a comma
+//     cannot continue it.
 //
-// An ambiguous or unresolvable label is an error, never a partial list.
+// A label whose first fragment is not absolute returns no paths and an
+// error. Otherwise the paths of the split reading are returned, and an
+// error too when a split is not certain: the caller references them but
+// the evidence is incomplete. Each fragment costs at most one check.
 func composePaths(label string) ([]string, error) {
 	if label == "" {
 		return nil, nil
@@ -148,21 +169,94 @@ func composePaths(label string) ([]string, error) {
 		return nil, fmt.Errorf("%q does not begin with an absolute path", label)
 	}
 	paths := []string{fragments[0]}
+	var ambiguous error
 	for _, fragment := range fragments[1:] {
-		last := &paths[len(paths)-1]
+		last := len(paths) - 1
 		if !filepath.IsAbs(fragment) {
-			*last += "," + fragment
+			paths[last] += "," + fragment
 			continue
 		}
-		switch _, err := os.Lstat(*last + ","); {
-		case err == nil:
-			return nil, fmt.Errorf("%q is ambiguous: %q exists, so %q may continue it", label, *last+",", fragment)
-		case !errors.Is(err, fs.ErrNotExist):
-			return nil, fmt.Errorf("%q: %w", label, err)
+		if ambiguous == nil {
+			if err := commaSplitCertain(paths[last]); err != nil {
+				ambiguous = fmt.Errorf("%q is ambiguous before %q: %w", label, fragment, err)
+			}
 		}
 		paths = append(paths, fragment)
 	}
-	return paths, nil
+	return paths, ambiguous
+}
+
+// commaSplitCertain returns nil when prev followed by a comma certainly
+// names nothing, so no path of a Compose list label continues through it.
+// The directory holding that entry is resolved like any other path
+// (config.ResolvePath: a dangling symlink is followed to its target, a
+// missing directory is kept as spelled), and the entry is read there with
+// Lstat: no such entry (ENOENT, ENOTDIR, ENAMETOOLONG) is certain. Anything
+// else (a directory that cannot be resolved, an entry that exists as
+// anything at all, any other error) is returned as the reason the split is
+// not certain.
+func commaSplitCertain(prev string) error {
+	entry := prev + ","
+	parent, ok := config.ResolvePath(filepath.Dir(entry))
+	if !ok {
+		return fmt.Errorf("the directory holding %q cannot be resolved", entry)
+	}
+	at := filepath.Join(parent, filepath.Base(entry))
+	_, err := os.Lstat(at)
+	switch {
+	case err == nil:
+		return fmt.Errorf("%q exists", at)
+	case !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ENOTDIR) && !errors.Is(err, syscall.ENAMETOOLONG):
+		return err
+	}
+	return nil
+}
+
+// rootAlias is a root spelled through a symlink: entries under it are
+// spelled under root, though they live under resolved.
+type rootAlias struct{ root, resolved string }
+
+// dockerRootAliases resolves every root entries are observed through
+// (observedRoots) and returns those whose spelling differs from their real
+// path. A root that cannot be resolved is noted unreadable: a Docker path
+// under its real location could not be matched with the entries spelled
+// under it.
+func dockerRootAliases(opts *Options, report *core.CollectorReport) []rootAlias {
+	var aliases []rootAlias
+	seen := map[string]bool{}
+	for _, root := range observedRoots(opts) {
+		root = filepath.Clean(root)
+		if seen[root] {
+			continue
+		}
+		seen[root] = true
+		resolved, ok := config.ResolvePath(root)
+		if !ok {
+			noteUnreadable(report, fmt.Sprintf("could not resolve root %s to match Docker paths with the entries under it", root))
+			continue
+		}
+		if resolved != root {
+			aliases = append(aliases, rootAlias{root: root, resolved: resolved})
+		}
+	}
+	return aliases
+}
+
+// respell spells path, as reached through the root's real path, under the
+// root's own spelling. A subtree reference on an ancestor of the root's
+// real path covers the whole root.
+func (a rootAlias) respell(path string, subtree bool) (string, bool) {
+	if core.PathWithin(path, a.resolved) {
+		rel, err := filepath.Rel(a.resolved, path)
+		if err != nil {
+			return "", false
+		}
+		return filepath.Join(a.root, rel), true
+	}
+	if subtree && core.PathWithin(a.resolved, path) {
+		return a.root, true
+	}
+	return "", false
 }
 
 // listDockerContainers asks the Docker Engine at socket for every container,

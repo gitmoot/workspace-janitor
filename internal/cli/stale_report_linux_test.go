@@ -877,7 +877,7 @@ func TestReportKeepWithholdsExpiryOfArchivedItem(t *testing.T) {
 	x.preserved(t, x.source)
 }
 
-// fakeDocker answers GET /containers/json on a unix socket with body, or
+// fakeDocker answers GET /containers/json?all=1 on a unix socket with body, or
 // with a server error when fail is set.
 type fakeDocker struct {
 	socket string
@@ -902,7 +902,7 @@ func newFakeDocker(t *testing.T) *fakeDocker {
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		if d.fail || r.URL.Path != "/containers/json" {
+		if d.fail || r.URL.Path != "/containers/json" || r.URL.RawQuery != "all=1" {
 			http.Error(w, "fake docker failure", http.StatusInternalServerError)
 			return
 		}
