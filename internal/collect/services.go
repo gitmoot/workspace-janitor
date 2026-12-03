@@ -1268,14 +1268,16 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			// turn; name is the text before that "=".
 			seg, name, inValue := expanded, "", false
 			for {
-				if kind, locals := classifyURL(seg); kind != notURL && !isPathListName(name) {
-					switch kind {
-					case localFileURL:
-						// Percent-decoded bytes, never a shell pattern.
-						for _, local := range locals {
-							emit(local)
-						}
-					case unknownURL:
+				kind, local := classifyURL(seg)
+				// A *PATH value is a path list even when it looks like a URL
+				// (PATH=bin://work/bin), but a file URL in it (MODEL_PATH=
+				// file:///x) is read as one too: both readings count.
+				if kind == localFileURL {
+					// Percent-decoded bytes, never a shell pattern.
+					emit(local)
+				}
+				if kind != notURL && !isPathListName(name) {
+					if kind == unknownURL {
 						unresolved = append(unresolved, seg)
 					}
 					break
@@ -1367,21 +1369,22 @@ var networkSchemes = map[string]bool{
 // classifyURL reports what kind of URL s is and, for a file URL on this
 // host (file:/p, file:///p, file://localhost/p, file://127.0.0.1/p), the
 // path it names. A network URL names no host path (its query and
-// fragment are not paths either). A file URL for another host (curl
-// rejects even [::1]), a relative file URL, a malformed escape, a file
-// URL with ".", ".." (encoded or not), empty or encoded "/" segments
-// (readers remove those in different orders), and an unknown scheme are
-// unknown, never silently empty.
-func classifyURL(s string) (urlKind, []string) {
+// fragment are not paths either). Anything about a file URL that readers
+// treat differently makes it unknown, never silently empty: another
+// host (curl rejects even [::1]), a relative path, a malformed escape,
+// ".", ".." (encoded or not), empty or encoded "/" segments (dot-segment
+// removal order), a raw ? or # (query for curl, part of the name for
+// other readers), and raw glob characters { } [ ] * (curl expands them).
+func classifyURL(s string) (urlKind, string) {
 	if len(s) < 5 || !strings.EqualFold(s[:5], "file:") {
 		if !urlScheme.MatchString(s) {
-			return notURL, nil
+			return notURL, ""
 		}
 		scheme, _, _ := strings.Cut(s, "://")
 		if networkSchemes[strings.ToLower(scheme)] {
-			return networkURL, nil
+			return networkURL, ""
 		}
-		return unknownURL, nil
+		return unknownURL, ""
 	}
 	path := s[5:]
 	if authority, ok := strings.CutPrefix(path, "//"); ok {
@@ -1389,31 +1392,31 @@ func classifyURL(s string) (urlKind, []string) {
 		switch strings.ToLower(host) {
 		case "", "localhost", "127.0.0.1":
 		default:
-			return unknownURL, nil
+			return unknownURL, ""
 		}
 		path = "/" + rest
 	}
 	if !strings.HasPrefix(path, "/") {
-		return unknownURL, nil
+		return unknownURL, ""
 	}
-	path, _, _ = strings.Cut(path, "?")
-	path, _, _ = strings.Cut(path, "#")
-	// Readers remove dot segments in their own order (curl drops an
-	// empty segment before "..", on the still-encoded path); the landing
-	// of such a URL is not established here, so it is unknown. A plain
-	// path decodes to one spelling the kernel resolves.
+	if strings.ContainsAny(path, "?#{}[]*") {
+		return unknownURL, ""
+	}
+	if path == "/" {
+		return localFileURL, "/"
+	}
 	segments := strings.Split(strings.TrimSuffix(path[1:], "/"), "/")
 	for _, segment := range segments {
 		decoded, err := url.PathUnescape(segment)
 		if err != nil || segment == "" || decoded == "." || decoded == ".." || strings.Contains(decoded, "/") {
-			return unknownURL, nil
+			return unknownURL, ""
 		}
 	}
 	decoded, err := url.PathUnescape(path)
 	if err != nil {
-		return unknownURL, nil
+		return unknownURL, ""
 	}
-	return localFileURL, []string{decoded}
+	return localFileURL, decoded
 }
 
 // realSpelledPath is where the kernel lands when it opens path as spelled:
