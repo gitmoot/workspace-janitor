@@ -1269,6 +1269,10 @@ func TestWatchReplacementDuringPendingSettleGetsItsOwnRevisit(t *testing.T) {
 	if _, ok := next(20*time.Second, func(r watchReport) bool { return r.Reason == "change" }); !ok {
 		t.Fatal("no change scan for a")
 	}
+	// The report is written before the scan schedules a's revisit. An
+	// empty event is received only once the loop waits again, so it marks
+	// that the revisit is scheduled.
+	watcher.events <- watchEvent{Root: root}
 	// Delete and recreate a before a's revisit runs; the new directory may
 	// reuse the old inode, so nothing but the change itself marks it.
 	if err := os.Remove(a); err != nil {
