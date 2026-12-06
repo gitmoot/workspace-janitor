@@ -265,8 +265,16 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		for path := range settling {
 			changed[path] = true
 		}
+		// Record each changed directory's identity before the scan: the
+		// scan sees that directory or a later one, and a replacement during
+		// or after it queues a new event, so a revisit never belongs to a
+		// directory the scan may not have seen.
+		seen := make(map[string]os.FileInfo, len(pendingChanged))
 		for path := range pendingChanged {
 			changed[path] = true
+			if info, err := os.Lstat(path); err == nil && info.IsDir() {
+				seen[path] = info
+			}
 		}
 		if err := reconcileWatch(ctx, e, paths, policy, reason, changed, overflow || pendingOverflow, deferred); err != nil {
 			return err
@@ -285,11 +293,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		// A direct clone first creates an empty directory and fills .git
 		// below our top-level watch. Revisit newly seen directories after
 		// they settle, once per gap; the watcher itself never acts on them.
-		for path := range pendingChanged {
-			info, err := os.Lstat(path)
-			if err != nil || !info.IsDir() {
-				continue
-			}
+		for path, info := range seen {
 			if r, recent := revisitedAt[path]; recent && os.SameFile(r.of, info) {
 				continue
 			}
