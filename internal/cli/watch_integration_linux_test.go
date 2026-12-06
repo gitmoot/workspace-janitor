@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -1001,10 +1000,10 @@ func TestWatchSettleScanCarriesAPendingOverflow(t *testing.T) {
 }
 
 // Live 2026-11-05, after #162: a directory rewritten every ~30 s chained
-// settle scans (165 in 2 h), because each settle carried the held-back
-// change and scheduled another settle for it. A settle revisit always
-// follows a change scan, never another settle scan.
-func TestWatchSettleScansDoNotChain(t *testing.T) {
+// settle scans (165 in 2 h), because each settle ran 2 s after the scan
+// before it. Settle revisits now wait out the gap like change scans, so a
+// path touched without pause costs at most one full scan per gap.
+func TestWatchBusyPathScansAtMostOncePerGap(t *testing.T) {
 	f, root, _ := watchFixture(t)
 	saved := watchChangeGap
 	watchChangeGap = 4 * time.Second
@@ -1030,10 +1029,10 @@ func TestWatchSettleScansDoNotChain(t *testing.T) {
 	if err := os.Mkdir(busy, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	var reasons []string
+	var scans []time.Time
 	record := func(r watchReport) {
 		if r.Reason == "change" || r.Reason == "settled" {
-			reasons = append(reasons, r.Reason)
+			scans = append(scans, time.Now())
 		}
 	}
 	stop := time.Now().Add(9 * time.Second)
@@ -1057,12 +1056,13 @@ func TestWatchSettleScansDoNotChain(t *testing.T) {
 			}
 		}
 	}
-	for i := 1; i < len(reasons); i++ {
-		if reasons[i] == "settled" && reasons[i-1] == "settled" {
-			t.Fatalf("settle scans chained without a change scan between them: %v", reasons)
+	// Scans end at least a gap apart; allow for report delivery jitter.
+	for i := 1; i < len(scans); i++ {
+		if d := scans[i].Sub(scans[i-1]); d < watchChangeGap-time.Second {
+			t.Fatalf("full scans %s apart, inside the %s gap (%d scans)", d, watchChangeGap, len(scans))
 		}
 	}
-	if len(reasons) == 0 {
+	if len(scans) == 0 {
 		t.Fatal("no full scans observed")
 	}
 }
@@ -1269,15 +1269,12 @@ func TestWatchReplacementDuringPendingSettleGetsItsOwnRevisit(t *testing.T) {
 	if _, ok := next(20*time.Second, func(r watchReport) bool { return r.Reason == "change" }); !ok {
 		t.Fatal("no change scan for a")
 	}
-	// Replace a with a new directory (renamed over it, so it cannot reuse
-	// the old inode) before a's revisit runs.
-	replacement := filepath.Join(root, "a.new")
-	if err := os.Mkdir(replacement, 0o700); err != nil {
+	// Delete and recreate a before a's revisit runs; the new directory may
+	// reuse the old inode, so nothing but the change itself marks it.
+	if err := os.Remove(a); err != nil {
 		t.Fatal(err)
 	}
-	// os.Rename refuses an existing directory target; rename(2) replaces an
-	// empty one.
-	if err := syscall.Rename(replacement, a); err != nil {
+	if err := os.Mkdir(a, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	watcher.events <- watchEvent{Root: root, Name: "a"}
