@@ -230,7 +230,9 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		}
 		return err
 	}
-	pendingSettle := map[string]bool{}
+	// pendingSettle holds each directory awaiting its revisit, with the
+	// identity it had when the revisit was scheduled.
+	pendingSettle := map[string]os.FileInfo{}
 	var settleAt, churnAt time.Time
 	var deferred uint64
 	// Read once: the gap is fixed for this loop's lifetime.
@@ -240,20 +242,27 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 	pendingOverflow := false
 	var changeAt, lastScan time.Time
 	lastScan = time.Now()
-	// revisitedAt records when each directory last had its settle revisit.
-	// A directory gets at most one revisit per watchChangeGap: enough for a
-	// fresh clone to settle, and a path rewritten every few seconds cannot
-	// chain settle scans past the gap (live 2026-11-05: 165 settle scans in
-	// 2 h before #163; issue #164 for the revisit #163 then dropped).
-	revisitedAt := map[string]time.Time{}
+	// revisitedAt records each directory's last settle revisit and the
+	// identity that revisit was for. A directory gets at most one revisit
+	// per watchChangeGap: enough for a fresh clone to settle, and a path
+	// rewritten every few seconds cannot chain settle scans past the gap
+	// (live 2026-11-05: 165 settle scans in 2 h before #163; issue #164 for
+	// the revisit #163 then dropped). A replacement directory at the same
+	// path is a new clone and gets its own revisit: a coalesced settle scan
+	// may have seen it before its .git existed (review of #298).
+	type revisit struct {
+		at time.Time
+		of os.FileInfo
+	}
+	revisitedAt := map[string]revisit{}
 	// fullScan runs one full reconciliation. Every full scan also carries
 	// the change work held back by watchChangeGap, including a pending
 	// overflow, so an intervening settle or churn scan cannot persist new
 	// paths without reporting them (review of #160). It then schedules the
 	// settle revisit of directories it saw.
-	fullScan := func(reason string, extra map[string]bool, overflow bool) error {
-		changed := make(map[string]bool, len(extra)+len(pendingChanged))
-		for path := range extra {
+	fullScan := func(reason string, settling map[string]os.FileInfo, overflow bool) error {
+		changed := make(map[string]bool, len(settling)+len(pendingChanged))
+		for path := range settling {
 			changed[path] = true
 		}
 		for path := range pendingChanged {
@@ -265,13 +274,11 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		now := time.Now()
 		lastScan = now
 		churnAt, deferred = time.Time{}, 0
-		if reason == "settled" {
-			for path := range extra {
-				revisitedAt[path] = now
-			}
+		for path, info := range settling {
+			revisitedAt[path] = revisit{at: now, of: info}
 		}
-		for path, at := range revisitedAt {
-			if now.Sub(at) >= gap {
+		for path, r := range revisitedAt {
+			if now.Sub(r.at) >= gap {
 				delete(revisitedAt, path)
 			}
 		}
@@ -279,16 +286,18 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		// below our top-level watch. Revisit newly seen directories after
 		// they settle, once per gap; the watcher itself never acts on them.
 		for path := range pendingChanged {
-			if _, recent := revisitedAt[path]; recent {
+			info, err := os.Lstat(path)
+			if err != nil || !info.IsDir() {
 				continue
 			}
-			if info, err := os.Lstat(path); err == nil && info.IsDir() {
-				// The revisit is a full scan, so it waits out the gap like
-				// any other: a change every gap must not also buy a settle
-				// scan seconds later (live 2026-12-06: half of all scans).
-				pendingSettle[path] = true
-				settleAt = now.Add(max(watchSettleDelay, gap))
+			if r, recent := revisitedAt[path]; recent && os.SameFile(r.of, info) {
+				continue
 			}
+			// The revisit is a full scan, so it waits out the gap like any
+			// other: a change every gap must not also buy a settle scan
+			// seconds later (live 2026-12-06: half of all scans).
+			pendingSettle[path] = info
+			settleAt = now.Add(max(watchSettleDelay, gap))
 		}
 		pendingChanged, pendingOverflow, changeAt = map[string]bool{}, false, time.Time{}
 		return nil
@@ -300,7 +309,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 	// held-back change work.
 	settle := func() error {
 		settling := pendingSettle
-		pendingSettle, settleAt = map[string]bool{}, time.Time{}
+		pendingSettle, settleAt = map[string]os.FileInfo{}, time.Time{}
 		return fullScan("settled", settling, false)
 	}
 	for {
