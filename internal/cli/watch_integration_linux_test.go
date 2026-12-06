@@ -1000,10 +1000,10 @@ func TestWatchSettleScanCarriesAPendingOverflow(t *testing.T) {
 }
 
 // Live 2026-11-05, after #162: a directory rewritten every ~30 s chained
-// settle scans (165 in 2 h), because each settle carried the held-back
-// change and scheduled another settle for it. A settle revisit always
-// follows a change scan, never another settle scan.
-func TestWatchSettleScansDoNotChain(t *testing.T) {
+// settle scans (165 in 2 h), because each settle ran 2 s after the scan
+// before it. Settle revisits now wait out the gap like change scans, so a
+// path touched without pause costs at most one full scan per gap.
+func TestWatchBusyPathScansAtMostOncePerGap(t *testing.T) {
 	f, root, _ := watchFixture(t)
 	saved := watchChangeGap
 	watchChangeGap = 4 * time.Second
@@ -1029,10 +1029,10 @@ func TestWatchSettleScansDoNotChain(t *testing.T) {
 	if err := os.Mkdir(busy, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	var reasons []string
+	var scans []time.Time
 	record := func(r watchReport) {
 		if r.Reason == "change" || r.Reason == "settled" {
-			reasons = append(reasons, r.Reason)
+			scans = append(scans, time.Now())
 		}
 	}
 	stop := time.Now().Add(9 * time.Second)
@@ -1056,12 +1056,13 @@ func TestWatchSettleScansDoNotChain(t *testing.T) {
 			}
 		}
 	}
-	for i := 1; i < len(reasons); i++ {
-		if reasons[i] == "settled" && reasons[i-1] == "settled" {
-			t.Fatalf("settle scans chained without a change scan between them: %v", reasons)
+	// Scans end at least a gap apart; allow for report delivery jitter.
+	for i := 1; i < len(scans); i++ {
+		if d := scans[i].Sub(scans[i-1]); d < watchChangeGap-time.Second {
+			t.Fatalf("full scans %s apart, inside the %s gap (%d scans)", d, watchChangeGap, len(scans))
 		}
 	}
-	if len(reasons) == 0 {
+	if len(scans) == 0 {
 		t.Fatal("no full scans observed")
 	}
 }
@@ -1202,5 +1203,89 @@ func TestWatchSettleRevisitWaitsOutTheGap(t *testing.T) {
 	}
 	if r.Reason != "settled" || len(r.Paths) == 0 || filepath.Base(r.Paths[0].Path) != "a" {
 		t.Fatalf("revisit did not report a: %+v", r)
+	}
+}
+
+// Review of #298 (P1): a directory replaced at the same path while its
+// revisit is pending is carried by that settle scan, possibly before its
+// .git exists. The replacement is a new clone and gets its own revisit; the
+// old directory's revisit must not use it up.
+func TestWatchReplacementDuringPendingSettleGetsItsOwnRevisit(t *testing.T) {
+	f, root, _ := watchFixture(t)
+	saved := watchChangeGap
+	watchChangeGap = 3 * time.Second
+	defer func() { watchChangeGap = saved }()
+	sink := &watchSink{reports: make(chan watchReport, 64)}
+	e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
+	paths, err := e.resolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := e.loadPolicy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watcher := &chanWatcher{events: make(chan watchEvent)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- watchLoop(ctx, e, paths, policy, func() (eventWatcher, error) { return watcher, nil }, watchChurnInterval)
+	}()
+	next := func(within time.Duration, match func(watchReport) bool) (watchReport, bool) {
+		deadline := time.After(within)
+		for {
+			select {
+			case r := <-sink.reports:
+				if match(r) {
+					return r, true
+				}
+			case err := <-done:
+				t.Fatalf("watch loop exited: %v", err)
+			case <-deadline:
+				return watchReport{}, false
+			}
+		}
+	}
+	settledA := func(r watchReport) bool {
+		if r.Reason != "settled" {
+			return false
+		}
+		for _, g := range r.Paths {
+			if filepath.Base(g.Path) == "a" {
+				return true
+			}
+		}
+		return false
+	}
+	if _, ok := next(20*time.Second, func(r watchReport) bool { return r.Reason == "startup" }); !ok {
+		t.Fatal("no startup report")
+	}
+	a := filepath.Join(root, "a")
+	if err := os.Mkdir(a, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	watcher.events <- watchEvent{Root: root, Name: "a"}
+	if _, ok := next(20*time.Second, func(r watchReport) bool { return r.Reason == "change" }); !ok {
+		t.Fatal("no change scan for a")
+	}
+	// The report is written before the scan schedules a's revisit. An
+	// empty event is received only once the loop waits again, so it marks
+	// that the revisit is scheduled.
+	watcher.events <- watchEvent{Root: root}
+	// Delete and recreate a before a's revisit runs; the new directory may
+	// reuse the old inode, so nothing but the change itself marks it.
+	if err := os.Remove(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(a, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	watcher.events <- watchEvent{Root: root, Name: "a"}
+	if _, ok := next(10*time.Second, settledA); !ok {
+		t.Fatal("a's revisit never ran")
+	}
+	if _, ok := next(10*time.Second, settledA); !ok {
+		t.Fatal("the replacement of a, carried by the old directory's revisit, never got its own")
 	}
 }

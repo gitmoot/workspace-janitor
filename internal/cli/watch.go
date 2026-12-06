@@ -230,6 +230,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		}
 		return err
 	}
+	// Directories awaiting their settle revisit.
 	pendingSettle := map[string]bool{}
 	var settleAt, churnAt time.Time
 	var deferred uint64
@@ -240,20 +241,14 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 	pendingOverflow := false
 	var changeAt, lastScan time.Time
 	lastScan = time.Now()
-	// revisitedAt records when each directory last had its settle revisit.
-	// A directory gets at most one revisit per watchChangeGap: enough for a
-	// fresh clone to settle, and a path rewritten every few seconds cannot
-	// chain settle scans past the gap (live 2026-11-05: 165 settle scans in
-	// 2 h before #163; issue #164 for the revisit #163 then dropped).
-	revisitedAt := map[string]time.Time{}
 	// fullScan runs one full reconciliation. Every full scan also carries
 	// the change work held back by watchChangeGap, including a pending
 	// overflow, so an intervening settle or churn scan cannot persist new
 	// paths without reporting them (review of #160). It then schedules the
 	// settle revisit of directories it saw.
-	fullScan := func(reason string, extra map[string]bool, overflow bool) error {
-		changed := make(map[string]bool, len(extra)+len(pendingChanged))
-		for path := range extra {
+	fullScan := func(reason string, settling map[string]bool, overflow bool) error {
+		changed := make(map[string]bool, len(settling)+len(pendingChanged))
+		for path := range settling {
 			changed[path] = true
 		}
 		for path := range pendingChanged {
@@ -265,27 +260,19 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		now := time.Now()
 		lastScan = now
 		churnAt, deferred = time.Time{}, 0
-		if reason == "settled" {
-			for path := range extra {
-				revisitedAt[path] = now
-			}
-		}
-		for path, at := range revisitedAt {
-			if now.Sub(at) >= gap {
-				delete(revisitedAt, path)
-			}
-		}
 		// A direct clone first creates an empty directory and fills .git
-		// below our top-level watch. Revisit newly seen directories after
-		// they settle, once per gap; the watcher itself never acts on them.
+		// below our top-level watch. Every directory a scan saw change gets
+		// a revisit after it settles, even one a revisit just covered: a
+		// delete and re-clone at the same path, even reusing the inode, is
+		// indistinguishable from a touch and may have been seen before its
+		// .git existed (reviews of #298 and #300). The revisit is a full
+		// scan, so it waits out the gap like any other; that gap, not
+		// per-path bookkeeping, bounds the scan rate, so a path rewritten
+		// every few seconds costs one scan per gap (live 2026-11-05: 165
+		// settle scans in 2 h when revisits ran 2 s after each scan). The
+		// watcher itself never acts on them.
 		for path := range pendingChanged {
-			if _, recent := revisitedAt[path]; recent {
-				continue
-			}
 			if info, err := os.Lstat(path); err == nil && info.IsDir() {
-				// The revisit is a full scan, so it waits out the gap like
-				// any other: a change every gap must not also buy a settle
-				// scan seconds later (live 2026-12-06: half of all scans).
 				pendingSettle[path] = true
 				settleAt = now.Add(max(watchSettleDelay, gap))
 			}
