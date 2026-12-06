@@ -337,9 +337,12 @@ and considering deletion. It can also be restored while under investigation.
 `janitor watch` monitors only the immediate children of configured roots. It
 coalesces create, rename, and delete events into bounded whole-root inventory
 scans; no event directly moves or deletes anything. A newly discovered review
-clone gets canonical-location guidance, not relocation. Newly created
-directories are revisited after two seconds so a clone whose `.git` metadata
-arrives after its directory can receive guidance. Startup and inotify overflow
+clone gets canonical-location guidance, not relocation. Event-triggered
+full scans run at most once every 15 minutes; changes inside that gap are
+coalesced into one scan when it ends, and that scan reports every changed path.
+Newly created directories are revisited by the next scan after the gap, so a
+clone whose `.git` metadata arrives after its directory can receive guidance;
+a revisit carries any changes held back with it. Startup and inotify overflow
 trigger full reconciliation; partial collector results remain unknown rather
 than proving a deletion. Event-triggered scans are metadata-only and never
 advance the deep-scan clock.
@@ -350,8 +353,8 @@ identity and mode stay unchanged. The first suppressed event emits a
 `reason: "deferred"` JSON diagnostic with `incomplete: true`, no `scan_id`,
 and `next_reconcile_at`; a full `reason: "churn"` scan follows within one hour
 and reports `deferred_events`. A genuinely new, removed, replaced, or
-permission-changed top-level path still triggers an immediate full scan.
-Startup, inotify overflow, and two-second settling still reconcile. The
+permission-changed top-level path still triggers a full scan, subject to the
+15-minute gap. Startup, inotify overflow, and settle revisits still reconcile. The
 hourly bound applies to protected-directory churn alone: overflow or real
 changes can require more scans. Protected metadata may be up to one hour
 stale between scans; safety protections remain in force, and the daily cycle

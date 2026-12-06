@@ -1072,7 +1072,7 @@ func TestWatchSettleScansDoNotChain(t *testing.T) {
 func TestWatchDirectoryCarriedBySettleStillGetsItsRevisit(t *testing.T) {
 	f, root, _ := watchFixture(t)
 	saved := watchChangeGap
-	watchChangeGap = 20 * time.Second
+	watchChangeGap = 3 * time.Second
 	defer func() { watchChangeGap = saved }()
 	sink := &watchSink{reports: make(chan watchReport, 64)}
 	e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
@@ -1133,10 +1133,74 @@ func TestWatchDirectoryCarriedBySettleStillGetsItsRevisit(t *testing.T) {
 		t.Fatal(err)
 	}
 	watcher.events <- watchEvent{Root: root, Name: "b"}
-	if _, ok := next(5*time.Second, func(r watchReport) bool { return r.Reason == "settled" && lists(r, "b") }); !ok {
+	if _, ok := next(10*time.Second, func(r watchReport) bool { return r.Reason == "settled" && lists(r, "b") }); !ok {
 		t.Fatal("a's settle scan did not carry b")
 	}
-	if _, ok := next(5*time.Second, func(r watchReport) bool { return lists(r, "b") }); !ok {
+	if _, ok := next(10*time.Second, func(r watchReport) bool { return lists(r, "b") }); !ok {
 		t.Fatal("b, first carried by a's settle scan, never got its own revisit")
+	}
+}
+
+// Live 2026-12-06: each change scan scheduled a settle scan two seconds
+// later, so a 5-minute gap still ran ~14.5 full scans an hour (~60
+// CPU-seconds each). A settle revisit is a full scan and waits out the gap
+// from the scan before it.
+func TestWatchSettleRevisitWaitsOutTheGap(t *testing.T) {
+	f, root, _ := watchFixture(t)
+	saved := watchChangeGap
+	watchChangeGap = 5 * time.Second
+	defer func() { watchChangeGap = saved }()
+	sink := &watchSink{reports: make(chan watchReport, 64)}
+	e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
+	paths, err := e.resolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := e.loadPolicy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	watcher := &chanWatcher{events: make(chan watchEvent)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- watchLoop(ctx, e, paths, policy, func() (eventWatcher, error) { return watcher, nil }, watchChurnInterval)
+	}()
+	next := func(within time.Duration) (watchReport, bool) {
+		deadline := time.After(within)
+		for {
+			select {
+			case r := <-sink.reports:
+				if r.ScanID != "" {
+					return r, true
+				}
+			case err := <-done:
+				t.Fatalf("watch loop exited: %v", err)
+			case <-deadline:
+				return watchReport{}, false
+			}
+		}
+	}
+	if r, ok := next(20 * time.Second); !ok || r.Reason != "startup" {
+		t.Fatalf("no startup scan: %+v", r)
+	}
+	if err := os.Mkdir(filepath.Join(root, "a"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	watcher.events <- watchEvent{Root: root, Name: "a"}
+	if r, ok := next(20 * time.Second); !ok || r.Reason != "change" {
+		t.Fatalf("no change scan for a: %+v", r)
+	}
+	changed := time.Now()
+	r, ok := next(20 * time.Second)
+	if !ok {
+		t.Fatal("a never got its settle revisit")
+	}
+	if elapsed := time.Since(changed); elapsed < 4*time.Second {
+		t.Fatalf("%s scan ran %s after the change scan, inside the gap", r.Reason, elapsed)
+	}
+	if r.Reason != "settled" || len(r.Paths) == 0 || filepath.Base(r.Paths[0].Path) != "a" {
+		t.Fatalf("revisit did not report a: %+v", r)
 	}
 }

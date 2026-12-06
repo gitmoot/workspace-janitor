@@ -25,12 +25,20 @@ import (
 const watchChurnInterval = time.Hour
 
 // watchChangeGap is the minimum time between full reconciliation scans that
-// ordinary changes trigger. Changes inside the gap are coalesced into one
-// scan when it ends. A full scan of every root costs ~25 CPU-seconds on the
-// live host; one path rewritten every ~30 s made the watcher use 0.7 of a
-// core (live 2026-11-05). The watcher never acts on its scans, so a fresher
-// inventory buys nothing a few minutes' delay loses.
-var watchChangeGap = 5 * time.Minute
+// ordinary changes and settle revisits trigger. Changes and revisits inside
+// the gap are coalesced into one scan when it ends. A full scan of every
+// root costs ~25 CPU-seconds on the live host; one path rewritten every ~30 s
+// made the watcher use 0.7 of a core (live 2026-11-05). By 2026-12-06 a scan
+// cost ~60 CPU-seconds, and a 5-minute gap plus a settle scan two seconds
+// after each change scan ran ~14.5 scans an hour: a quarter of a core on an
+// overloaded host. The watcher never acts on its scans, and the daily cycle
+// does its own full scan, so a fresher inventory buys nothing a quarter
+// hour's delay loses.
+var watchChangeGap = 15 * time.Minute
+
+// watchSettleDelay is how long a newly seen directory settles before its
+// revisit, when the gap is shorter.
+const watchSettleDelay = 2 * time.Second
 
 // watchReport describes a persisted inventory reconciliation or a deferred
 // incomplete observation. It never authorizes a filesystem action.
@@ -275,14 +283,26 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 				continue
 			}
 			if info, err := os.Lstat(path); err == nil && info.IsDir() {
+				// The revisit is a full scan, so it waits out the gap like
+				// any other: a change every gap must not also buy a settle
+				// scan seconds later (live 2026-12-06: half of all scans).
 				pendingSettle[path] = true
-				settleAt = now.Add(2 * time.Second)
+				settleAt = now.Add(max(watchSettleDelay, gap))
 			}
 		}
 		pendingChanged, pendingOverflow, changeAt = map[string]bool{}, false, time.Time{}
 		return nil
 	}
 	scanChanges := func() error { return fullScan("change", nil, false) }
+	// settleDue reports a settle revisit that has waited out its delay.
+	settleDue := func(now time.Time) bool { return !settleAt.IsZero() && !now.Before(settleAt) }
+	// Settling is a full scan too; it satisfies any deferred churn and any
+	// held-back change work.
+	settle := func() error {
+		settling := pendingSettle
+		pendingSettle, settleAt = map[string]bool{}, time.Time{}
+		return fullScan("settled", settling, false)
+	}
 	for {
 		deadline := settleAt
 		for _, at := range []time.Time{churnAt, changeAt} {
@@ -299,16 +319,16 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		cancelWait()
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			now := time.Now()
-			if !changeAt.IsZero() && !now.Before(changeAt) {
-				if err := scanChanges(); err != nil {
+			// A settle scan is checked first: it is due when held-back
+			// changes are (both wait out the gap from the same scan), and
+			// as a full scan it carries that change work, so the two
+			// coalesce into one scan.
+			if settleDue(now) {
+				if err := settle(); err != nil {
 					return err
 				}
-			} else if !settleAt.IsZero() && !now.Before(settleAt) {
-				// Settling is a full scan too; it satisfies any deferred churn
-				// and any held-back change work.
-				settling := pendingSettle
-				pendingSettle, settleAt = map[string]bool{}, time.Time{}
-				if err := fullScan("settled", settling, false); err != nil {
+			} else if !changeAt.IsZero() && !now.Before(changeAt) {
+				if err := scanChanges(); err != nil {
 					return err
 				}
 			} else if !churnAt.IsZero() && !now.Before(churnAt) {
@@ -397,6 +417,14 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		if due := lastScan.Add(gap); time.Now().Before(due) {
 			if changeAt.IsZero() {
 				changeAt = due
+			}
+			continue
+		}
+		if settleDue(time.Now()) {
+			// A due settle revisit runs as this scan and carries the
+			// changes, instead of a second full scan right after it.
+			if err := settle(); err != nil {
+				return err
 			}
 			continue
 		}
