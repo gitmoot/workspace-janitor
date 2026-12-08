@@ -146,6 +146,87 @@ func TestWatchCreateRenameDeleteGuidesCloneWithoutMoving(t *testing.T) {
 	}
 }
 
+// An owner may delete or replace a configured root at any time. The watcher
+// must keep running and reconciling the remaining roots when a root is
+// deleted and replaced by a file under it, and when it starts with roots that
+// are missing, files, or unreadable (live 2026-12-08: a deleted root
+// crash-looped janitor-watch and stalled capacity sampling).
+func TestWatchSurvivesDeletedRoots(t *testing.T) {
+	f := newFixture(t)
+	root := filepath.Join(f.home, "workspace")
+	doomed := filepath.Join(f.home, "doomed")
+	gone := filepath.Join(f.home, "never-created")
+	file := filepath.Join(f.home, "now-a-file")
+	underFile := filepath.Join(file, "unreadable") // lstat fails with ENOTDIR
+	for _, path := range []string{root, doomed} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	policy := "roots:\n"
+	for _, path := range []string{root, doomed, gone, file, underFile} {
+		policy += "  - path: " + path + "\n"
+	}
+	// A threshold every volume crosses, so each scan measures every root.
+	f.writePolicy(t, policy+"collectors:\n  git: false\n  processes: false\n  services: false\nprevention:\n  min_free_percent: 100\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	sink := &watchSink{reports: make(chan watchReport, 32)}
+	var stderr bytes.Buffer
+	done := make(chan ExitCode, 1)
+	go func() {
+		done <- Run(ctx, Options{Args: []string{"watch"}, Stdout: sink, Stderr: &lockedWriter{w: &stderr},
+			Lookup: config.MapLookup(f.env)})
+	}()
+	waitFor := func(path string) {
+		t.Helper()
+		deadline := time.After(15 * time.Second)
+		for {
+			select {
+			case code := <-done:
+				t.Fatalf("watcher exited with %d: %s", code, stderr.String())
+			case report := <-sink.reports:
+				if path == "" && report.Reason == "startup" && report.Reconciled {
+					return
+				}
+				for _, guidance := range report.Paths {
+					if guidance.Path == path {
+						return
+					}
+				}
+			case <-deadline:
+				t.Fatalf("watcher did not report %q: %s", path, stderr.String())
+			}
+		}
+	}
+	waitFor("")
+	if err := os.RemoveAll(doomed); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(doomed, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The deletion re-arms the watcher; later changes in the remaining root
+	// are still seen and reconciled.
+	created := filepath.Join(root, "after-deletion")
+	if err := os.Mkdir(created, 0700); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(created)
+	cancel()
+	select {
+	case code := <-done:
+		if code != ExitOK {
+			t.Fatalf("watch stopped with exit %d: %s", code, stderr.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("watcher did not stop on cancellation")
+	}
+}
+
 func TestWatchGuidesCloneBuiltInsideRootAfterSettlement(t *testing.T) {
 	f, root, canonical := watchFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
