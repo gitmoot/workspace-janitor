@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -150,7 +152,9 @@ func TestWatchCreateRenameDeleteGuidesCloneWithoutMoving(t *testing.T) {
 // must keep running and reconciling the remaining roots when a root is
 // deleted and replaced by a file under it, and when it starts with roots that
 // are missing, files, or unreadable (live 2026-12-08: a deleted root
-// crash-looped janitor-watch and stalled capacity sampling).
+// crash-looped janitor-watch and stalled capacity sampling). Reports list the
+// roots it cannot watch, and a root that comes back is watched again without
+// a restart.
 func TestWatchSurvivesDeletedRoots(t *testing.T) {
 	f := newFixture(t)
 	root := filepath.Join(f.home, "workspace")
@@ -181,7 +185,7 @@ func TestWatchSurvivesDeletedRoots(t *testing.T) {
 		done <- Run(ctx, Options{Args: []string{"watch"}, Stdout: sink, Stderr: &lockedWriter{w: &stderr},
 			Lookup: config.MapLookup(f.env)})
 	}()
-	waitFor := func(path string) {
+	waitUntil := func(what string, match func(watchReport) bool) watchReport {
 		t.Helper()
 		deadline := time.After(15 * time.Second)
 		for {
@@ -189,20 +193,39 @@ func TestWatchSurvivesDeletedRoots(t *testing.T) {
 			case code := <-done:
 				t.Fatalf("watcher exited with %d: %s", code, stderr.String())
 			case report := <-sink.reports:
-				if path == "" && report.Reason == "startup" && report.Reconciled {
-					return
-				}
-				for _, guidance := range report.Paths {
-					if guidance.Path == path {
-						return
-					}
+				if match(report) {
+					return report
 				}
 			case <-deadline:
-				t.Fatalf("watcher did not report %q: %s", path, stderr.String())
+				t.Fatalf("watcher did not report %s: %s", what, stderr.String())
 			}
 		}
 	}
-	waitFor("")
+	waitFor := func(path string) {
+		t.Helper()
+		waitUntil(path, func(report watchReport) bool {
+			for _, guidance := range report.Paths {
+				if guidance.Path == path {
+					return true
+				}
+			}
+			return false
+		})
+	}
+	unwatched := func(report watchReport) []string {
+		var paths []string
+		for _, root := range report.UnwatchedRoots {
+			paths = append(paths, root.Path)
+		}
+		sort.Strings(paths)
+		return paths
+	}
+	startup := waitUntil("startup", func(report watchReport) bool { return report.Reason == "startup" && report.Reconciled })
+	want := []string{gone, file, underFile}
+	sort.Strings(want)
+	if got := unwatched(startup); !slices.Equal(got, want) {
+		t.Fatalf("startup report lists unwatched roots %v, want %v", got, want)
+	}
 	if err := os.RemoveAll(doomed); err != nil {
 		t.Fatal(err)
 	}
@@ -216,6 +239,29 @@ func TestWatchSurvivesDeletedRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(created)
+	// A root that comes back, whether replaced by a file and restored or
+	// missing at startup and created later, is watched again without a
+	// restart: a scan reports it watched, and a new clone in it is reported
+	// from its own event.
+	if err := os.Remove(doomed); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{doomed, gone} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want = []string{file, underFile}
+	sort.Strings(want)
+	waitUntil("both roots watched again", func(report watchReport) bool {
+		return report.ScanID != "" && slices.Equal(unwatched(report), want)
+	})
+	for _, path := range []string{filepath.Join(doomed, "clone"), filepath.Join(gone, "clone")} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(path)
+	}
 	cancel()
 	select {
 	case code := <-done:
@@ -279,7 +325,7 @@ func TestWatchMetadataDoesNotAdvanceWeeklyDeepScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reconcileWatch(context.Background(), e, paths, policy, "startup", nil, true, 0); err != nil {
+	if err := reconcileWatch(context.Background(), e, paths, policy, watchScan{reason: "startup", overflow: true}); err != nil {
 		t.Fatal(err)
 	}
 	due, err := deepScanDue(context.Background(), paths.DatabaseFile, 7*24*time.Hour, time.Now().UTC())
@@ -307,7 +353,8 @@ func (w *scriptedWatcher) next(ctx context.Context) (watchEvent, error) {
 	w.events = w.events[1:]
 	return event, nil
 }
-func (w *scriptedWatcher) close() error { w.closed = true; return nil }
+func (w *scriptedWatcher) close() error           { w.closed = true; return nil }
+func (*scriptedWatcher) unwatched() []skippedRoot { return nil }
 
 func TestWatchOverflowAndRestartReconcileMissedChanges(t *testing.T) {
 	f, root, _ := watchFixture(t)
@@ -379,7 +426,7 @@ func TestWatchOverflowAndRestartReconcileMissedChanges(t *testing.T) {
 	}
 	var out bytes.Buffer
 	e.stdout = &out
-	if err := reconcileWatch(context.Background(), e, paths, policy, "startup", nil, true, 0); err != nil {
+	if err := reconcileWatch(context.Background(), e, paths, policy, watchScan{reason: "startup", overflow: true}); err != nil {
 		t.Fatal(err)
 	}
 	var restart watchReport
@@ -435,7 +482,8 @@ func (w *pulseWatcher) next(ctx context.Context) (watchEvent, error) {
 	}
 }
 
-func (*pulseWatcher) close() error { return nil }
+func (*pulseWatcher) close() error             { return nil }
+func (*pulseWatcher) unwatched() []skippedRoot { return nil }
 
 func TestWatchBoundsProtectedChurnWithoutLosingRealDirectories(t *testing.T) {
 	f, root, canonical := watchFixture(t)
@@ -935,7 +983,8 @@ func (w *chanWatcher) next(ctx context.Context) (watchEvent, error) {
 		return watchEvent{}, ctx.Err()
 	}
 }
-func (w *chanWatcher) close() error { return nil }
+func (w *chanWatcher) close() error           { return nil }
+func (*chanWatcher) unwatched() []skippedRoot { return nil }
 
 // Live 2026-11-05: one path rewritten every ~30 s triggered a full scan of
 // every root each time and kept the watcher at 0.7 of a core. Changes inside

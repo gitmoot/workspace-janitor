@@ -90,8 +90,12 @@ func reportDiskPressure(ctx context.Context, policy config.Policy, paths config.
 		if err != nil {
 			// A root that is missing, unreadable or no longer a directory
 			// must not hide pressure on the volumes of the roots that
-			// remain; the scan reports that root's own state.
-			continue
+			// remain; the scan reports that root's own state. Any other
+			// failure leaves a volume unmeasured, so the report fails.
+			if rootStateError(err) {
+				continue
+			}
+			return nil, fmt.Errorf("measure disk for root %s: %w", root.Path, err)
 		}
 		alert := volumes[volume.Device]
 		if alert == nil {
