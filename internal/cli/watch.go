@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gitmoot/workspace-janitor/internal/collect"
@@ -56,7 +58,29 @@ type watchReport struct {
 	ScratchCleanup  []scratchRunReport     `json:"scratch_cleanup,omitempty"`
 	LowDisk         *lowDiskReport         `json:"low_disk,omitempty"`
 	Notify          *capacityNotifyReport  `json:"notify,omitempty"`
-	Error           string                 `json:"error,omitempty"`
+	// UnwatchedRoots lists configured roots the watcher could not arm when
+	// this scan ran; it does not see their changes until they come back.
+	UnwatchedRoots []skippedRoot `json:"unwatched_roots,omitempty"`
+	Error          string        `json:"error,omitempty"`
+}
+
+// skippedRoot is a configured root the watcher could not arm, and why.
+type skippedRoot struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+// errNotDirectory marks a root path that exists but is not a directory: a
+// file or a symlink.
+var errNotDirectory = errors.New("not a directory")
+
+// rootStateError reports whether err comes from the state of a root itself:
+// missing, replaced by a file or symlink, or unreadable. An owner may cause
+// any of these at any time, and the root may come back. Host faults such as
+// an exhausted inotify watch limit, ENOMEM or EIO are not root state.
+func rootStateError(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotDirectory) ||
+		errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.ELOOP)
 }
 
 type watchGuidance struct {
@@ -96,8 +120,8 @@ func runWatch(ctx context.Context, e *env, args []string) error {
 		if err != nil {
 			return nil, err
 		}
-		for _, root := range watcher.skipped {
-			fmt.Fprintf(e.stderr, "janitor: watch root %s skipped (%s); not watched until the watcher re-arms\n", root.Path, root.Reason)
+		for _, root := range watcher.unwatched() {
+			fmt.Fprintf(e.stderr, "janitor: watch root %s skipped (%s); not watched until it comes back\n", root.Path, root.Reason)
 		}
 		return watcher, nil
 	}, watchChurnInterval)
@@ -106,6 +130,8 @@ func runWatch(ctx context.Context, e *env, args []string) error {
 type eventWatcher interface {
 	next(context.Context) (watchEvent, error)
 	close() error
+	// unwatched lists the configured roots this watcher could not arm.
+	unwatched() []skippedRoot
 }
 
 func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Policy,
@@ -231,7 +257,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 	// Snapshot protected directory identities before the startup scan. Events
 	// queued during reconciliation still expose new, removed or replaced paths.
 	protected := newProtectedWatchDirs(policy)
-	if err := reconcileWatch(ctx, e, paths, policy, "startup", nil, true, 0); err != nil {
+	if err := reconcileWatch(ctx, e, paths, policy, watchScan{reason: "startup", overflow: true, unwatched: watcher.unwatched()}); err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -261,7 +287,8 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		for path := range pendingChanged {
 			changed[path] = true
 		}
-		if err := reconcileWatch(ctx, e, paths, policy, reason, changed, overflow || pendingOverflow, deferred); err != nil {
+		if err := reconcileWatch(ctx, e, paths, policy, watchScan{reason: reason, changed: changed, revisit: settling,
+			overflow: overflow || pendingOverflow, deferred: deferred, unwatched: watcher.unwatched()}); err != nil {
 			return err
 		}
 		now := time.Now()
@@ -288,14 +315,32 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		return nil
 	}
 	scanChanges := func() error { return fullScan("change", nil, false) }
-	// settleDue reports a settle revisit that has waited out its delay.
-	settleDue := func(now time.Time) bool { return !settleAt.IsZero() && !now.Before(settleAt) }
 	// Settling is a full scan too; it satisfies any deferred churn and any
 	// held-back change work.
 	settle := func() error {
 		settling := pendingSettle
 		pendingSettle, settleAt = map[string]bool{}, time.Time{}
 		return fullScan("settled", settling, false)
+	}
+	churn := func() error {
+		// Full reconciliation recovers even a top-level event lost during
+		// protected churn or an inotify overflow.
+		return fullScan("churn", nil, true)
+	}
+	// due picks the one scan whose time has come. A settle revisit goes
+	// first: it is due when held-back changes are (both wait out the gap
+	// from the same scan), and as a full scan it carries that change work, so
+	// the two coalesce into one scan.
+	due := func(now time.Time) func() error {
+		switch {
+		case !settleAt.IsZero() && !now.Before(settleAt):
+			return settle
+		case !changeAt.IsZero() && !now.Before(changeAt):
+			return scanChanges
+		case !churnAt.IsZero() && !now.Before(churnAt):
+			return churn
+		}
+		return nil
 	}
 	for {
 		deadline := settleAt
@@ -312,23 +357,8 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		first, err := watcher.next(eventCtx)
 		cancelWait()
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-			now := time.Now()
-			// A settle scan is checked first: it is due when held-back
-			// changes are (both wait out the gap from the same scan), and
-			// as a full scan it carries that change work, so the two
-			// coalesce into one scan.
-			if settleDue(now) {
-				if err := settle(); err != nil {
-					return err
-				}
-			} else if !changeAt.IsZero() && !now.Before(changeAt) {
-				if err := scanChanges(); err != nil {
-					return err
-				}
-			} else if !churnAt.IsZero() && !now.Before(churnAt) {
-				// Full reconciliation recovers even a top-level event lost
-				// during protected churn or an inotify overflow.
-				if err := fullScan("churn", nil, true); err != nil {
+			if run := due(time.Now()); run != nil {
+				if err := run(); err != nil {
 					return err
 				}
 			}
@@ -396,7 +426,8 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 			_ = watcher.close()
 			rearmed, openErr := open()
 			if openErr != nil {
-				return errors.Join(openErr, reconcileWatch(ctx, e, paths, policy, "change", changed, true, deferred))
+				return errors.Join(openErr, reconcileWatch(ctx, e, paths, policy,
+					watchScan{reason: "change", changed: changed, overflow: true, deferred: deferred}))
 			}
 			watcher = rearmed
 			protected = newProtectedWatchDirs(policy)
@@ -408,22 +439,14 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 			pendingChanged[path] = true
 		}
 		pendingOverflow = pendingOverflow || overflow
-		if due := lastScan.Add(gap); time.Now().Before(due) {
-			if changeAt.IsZero() {
-				changeAt = due
-			}
-			continue
+		// Held-back changes wait out the gap from the last scan.
+		if changeAt.IsZero() {
+			changeAt = lastScan.Add(gap)
 		}
-		if settleDue(time.Now()) {
-			// A due settle revisit runs as this scan and carries the
-			// changes, instead of a second full scan right after it.
-			if err := settle(); err != nil {
+		if run := due(time.Now()); run != nil {
+			if err := run(); err != nil {
 				return err
 			}
-			continue
-		}
-		if err := scanChanges(); err != nil {
-			return err
 		}
 	}
 }
@@ -574,8 +597,21 @@ func emitDeferredWatch(e *env, due time.Time) error {
 	return err
 }
 
-func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy config.Policy,
-	reason string, changed map[string]bool, overflow bool, deferred uint64) error {
+// watchScan is one reconciliation request.
+type watchScan struct {
+	reason string
+	// changed holds the paths events reported.
+	changed map[string]bool
+	// revisit holds the directories this scan revisits after they settled.
+	revisit  map[string]bool
+	overflow bool
+	deferred uint64
+	// unwatched lists the roots the watcher could not arm.
+	unwatched []skippedRoot
+}
+
+func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy config.Policy, req watchScan) error {
+	reason, changed, overflow := req.reason, req.changed, req.overflow
 	quiet, err := watchEnv(ctx, e, paths)
 	if err != nil {
 		return err
@@ -614,7 +650,7 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 		return err
 	}
 	report := watchReport{Reason: reason, ScanID: scan.ID, Reconciled: overflow,
-		Paths: []watchGuidance{}, DeferredEvents: deferred}
+		Paths: []watchGuidance{}, DeferredEvents: req.deferred, UnwatchedRoots: req.unwatched}
 	report.Capacity, err = sampleCapacity(ctx, policy, paths, time.Now().UTC(), false)
 	if err != nil {
 		return err
@@ -640,13 +676,19 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 	for _, entry := range entries {
 		byPath[entry.Path] = entry
 	}
-	if overflow {
+	if overflow || len(req.unwatched) != 0 {
 		// Merge the complete-scan delta with delivered events. The lost
 		// window can contain entries unrelated to the queued event paths.
+		// A root the watcher could not arm delivers no events at all, so
+		// its delta is merged on every scan; otherwise a scan run for an
+		// unrelated event would record a new path there unreported.
 		if changed == nil {
 			changed = make(map[string]bool)
 		}
 		for _, entry := range entries {
+			if !overflow && !withinUnwatched(entry.Path, req.unwatched) {
+				continue
+			}
 			for _, evidence := range entry.Evidence {
 				if evidence.Signal == "new_since_prior_scan" {
 					changed[entry.Path] = true
@@ -676,7 +718,10 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 					break
 				}
 			}
-			if guidance.New || reason == "settled" {
+			// Canonical-location guidance goes to a new path, or to one this
+			// scan revisits after it settled; a path carried only by an
+			// unrelated event gets none.
+			if guidance.New || req.revisit[path] {
 				for _, root := range policy.CanonicalRoots {
 					if root.Class == class.Class && !core.PathWithin(path, root.Path) {
 						guidance.CanonicalLocation = filepath.Join(root.Path, filepath.Base(path))
@@ -697,4 +742,13 @@ func writeWatchReport(e *env, report watchReport) error {
 	}
 	_, err = fmt.Fprintln(e.stdout, string(encoded))
 	return err
+}
+
+func withinUnwatched(path string, unwatched []skippedRoot) bool {
+	for _, root := range unwatched {
+		if core.PathWithin(path, root.Path) {
+			return true
+		}
+	}
+	return false
 }

@@ -20,7 +20,7 @@ func measureDisk(root string) (diskVolume, error) {
 		return diskVolume{}, err
 	}
 	if !info.IsDir() {
-		return diskVolume{}, fmt.Errorf("%s is not a directory", root)
+		return diskVolume{}, fmt.Errorf("%s: %w", root, errNotDirectory)
 	}
 	identity, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {

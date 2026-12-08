@@ -13,17 +13,13 @@ type watchEvent struct {
 	Overflow bool
 }
 
-type topWatcher struct{ skipped []skippedRoot }
-
-type skippedRoot struct {
-	Path   string
-	Reason string
-}
+type topWatcher struct{}
 
 func openTopWatcher([]string) (*topWatcher, error) {
 	return nil, errors.New("top-level watcher requires Linux inotify")
 }
-func (*topWatcher) close() error { return nil }
+func (*topWatcher) close() error             { return nil }
+func (*topWatcher) unwatched() []skippedRoot { return nil }
 func (*topWatcher) next(context.Context) (watchEvent, error) {
 	return watchEvent{}, errors.New("top-level watcher requires Linux inotify")
 }

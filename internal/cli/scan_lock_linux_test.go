@@ -91,7 +91,7 @@ func TestWatcherScanWaitsForTheScanLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	early, err := runsHeld(t, stateDir, func() error {
-		return reconcileWatch(context.Background(), e, paths, policy, "startup", nil, true, 0)
+		return reconcileWatch(context.Background(), e, paths, policy, watchScan{reason: "startup", overflow: true})
 	})
 	if early {
 		t.Fatal("watcher scanned while a cycle held the scan lock")

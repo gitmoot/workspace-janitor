@@ -26,21 +26,23 @@ type topWatcher struct {
 	roots   map[int32]string
 	pending []watchEvent
 	buffer  []byte
-	// skipped lists configured roots the watcher could not arm, each with
-	// why. They are not watched until the next re-arm.
+	// skipped lists the configured roots this watcher could not arm, each
+	// with why. next retries them every watchRearmInterval.
 	skipped []skippedRoot
+	retryAt time.Time
 }
 
-type skippedRoot struct {
-	Path   string
-	Reason string
-}
+// watchRearmInterval is how often the watcher retries a root it could not
+// arm. A root's parent is not watched, so nothing else tells it a missing
+// root came back.
+const watchRearmInterval = 5 * time.Second
 
 // openTopWatcher watches every root it can. A root that is missing,
 // unreadable, a symlink or no longer a directory is skipped, not fatal: an
 // owner may delete or replace a root at any time, and a watcher that exits on
 // it also stops capacity sampling (live 2026-12-08: a deleted root
-// crash-looped janitor-watch and stalled every review request).
+// crash-looped janitor-watch and stalled every review request). A host fault,
+// such as an exhausted inotify watch limit, still fails: no retry fixes it.
 func openTopWatcher(paths []string) (*topWatcher, error) {
 	for _, path := range paths {
 		if !filepath.IsAbs(path) {
@@ -51,34 +53,44 @@ func openTopWatcher(paths []string) (*topWatcher, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &topWatcher{fd: fd, roots: make(map[int32]string, len(paths)), buffer: make([]byte, 32*1024)}
+	w := &topWatcher{fd: fd, roots: make(map[int32]string, len(paths)), buffer: make([]byte, 32*1024),
+		retryAt: time.Now().Add(watchRearmInterval)}
 	for _, path := range paths {
-		info, err := os.Lstat(path)
-		switch {
-		case err != nil:
-			w.skipped = append(w.skipped, skippedRoot{path, err.Error()})
-			continue
-		case info.Mode()&os.ModeSymlink != 0:
-			w.skipped = append(w.skipped, skippedRoot{path, "it is a symlink"})
-			continue
-		case !info.IsDir():
-			w.skipped = append(w.skipped, skippedRoot{path, "it is not a directory"})
-			continue
+		if err := w.arm(path); err != nil {
+			if !rootStateError(err) {
+				_ = unix.Close(fd)
+				return nil, fmt.Errorf("watch root %s: %w", path, err)
+			}
+			w.skipped = append(w.skipped, skippedRoot{Path: path, Reason: err.Error()})
 		}
-		mask := uint32(unix.IN_CREATE | unix.IN_DELETE | unix.IN_MOVED_FROM | unix.IN_MOVED_TO |
-			unix.IN_ATTRIB | unix.IN_CLOSE_WRITE | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF |
-			unix.IN_ONLYDIR | unix.IN_DONT_FOLLOW)
-		wd, err := unix.InotifyAddWatch(fd, path, mask)
-		if err != nil {
-			// Replaced or removed since the Lstat, unreadable, or out of
-			// inotify watches.
-			w.skipped = append(w.skipped, skippedRoot{path, "inotify: " + err.Error()})
-			continue
-		}
-		w.roots[int32(wd)] = path
 	}
 	return w, nil
 }
+
+// arm adds a watch on one root directory, never following a symlink.
+func (w *topWatcher) arm(path string) error {
+	info, err := os.Lstat(path)
+	switch {
+	case err != nil:
+		return err
+	case info.Mode()&os.ModeSymlink != 0:
+		return fmt.Errorf("%s is a symlink: %w", path, errNotDirectory)
+	case !info.IsDir():
+		return fmt.Errorf("%s: %w", path, errNotDirectory)
+	}
+	mask := uint32(unix.IN_CREATE | unix.IN_DELETE | unix.IN_MOVED_FROM | unix.IN_MOVED_TO |
+		unix.IN_ATTRIB | unix.IN_CLOSE_WRITE | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF |
+		unix.IN_ONLYDIR | unix.IN_DONT_FOLLOW)
+	wd, err := unix.InotifyAddWatch(w.fd, path, mask)
+	if err != nil {
+		// Replaced or removed since the Lstat, or a host limit.
+		return fmt.Errorf("inotify %s: %w", path, err)
+	}
+	w.roots[int32(wd)] = path
+	return nil
+}
+
+func (w *topWatcher) unwatched() []skippedRoot { return w.skipped }
 
 func (w *topWatcher) close() error { return unix.Close(w.fd) }
 
@@ -93,6 +105,18 @@ func (w *topWatcher) next(ctx context.Context) (watchEvent, error) {
 		}
 		if err := ctx.Err(); err != nil {
 			return watchEvent{}, err
+		}
+		if len(w.skipped) != 0 && !time.Now().Before(w.retryAt) {
+			w.retryAt = time.Now().Add(watchRearmInterval)
+			for _, root := range w.skipped {
+				if w.arm(root.Path) == nil {
+					// A root came back. An overflow makes the loop re-open
+					// the watcher, which lists what is still skipped, and run
+					// a full scan that sees what appeared while it was
+					// unwatched.
+					return watchEvent{Overflow: true}, nil
+				}
+			}
 		}
 		fds := []unix.PollFd{{Fd: int32(w.fd), Events: unix.POLLIN}}
 		_, err := unix.Poll(fds, int((200 * time.Millisecond).Milliseconds()))
