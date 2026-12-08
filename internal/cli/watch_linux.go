@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,7 +62,7 @@ func openTopWatcher(paths []string) (*topWatcher, error) {
 				_ = unix.Close(fd)
 				return nil, fmt.Errorf("watch root %s: %w", path, err)
 			}
-			w.skipped = append(w.skipped, skippedRoot{Path: path, Reason: err.Error()})
+			w.skipped = append(w.skipped, skippedRoot{Path: path, Reason: rootCause(err)})
 		}
 	}
 	return w, nil
@@ -74,9 +75,9 @@ func (w *topWatcher) arm(path string) error {
 	case err != nil:
 		return err
 	case info.Mode()&os.ModeSymlink != 0:
-		return fmt.Errorf("%s is a symlink: %w", path, errNotDirectory)
+		return fmt.Errorf("symlink: %w", errNotDirectory)
 	case !info.IsDir():
-		return fmt.Errorf("%s: %w", path, errNotDirectory)
+		return errNotDirectory
 	}
 	mask := uint32(unix.IN_CREATE | unix.IN_DELETE | unix.IN_MOVED_FROM | unix.IN_MOVED_TO |
 		unix.IN_ATTRIB | unix.IN_CLOSE_WRITE | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF |
@@ -84,10 +85,41 @@ func (w *topWatcher) arm(path string) error {
 	wd, err := unix.InotifyAddWatch(w.fd, path, mask)
 	if err != nil {
 		// Replaced or removed since the Lstat, or a host limit.
-		return fmt.Errorf("inotify %s: %w", path, err)
+		return fmt.Errorf("inotify: %w", err)
 	}
 	w.roots[int32(wd)] = path
 	return nil
+}
+
+// rearm retries every skipped root. It reports whether any root came back;
+// a root still in a root state keeps its fresh reason, and a host fault
+// fails as it does when the watcher opens.
+func (w *topWatcher) rearm() (bool, error) {
+	armed := false
+	// A fresh slice: reports already written hold the previous one.
+	var still []skippedRoot
+	for _, root := range w.skipped {
+		err := w.arm(root.Path)
+		switch {
+		case err == nil:
+			armed = true
+		case rootStateError(err):
+			still = append(still, skippedRoot{Path: root.Path, Reason: rootCause(err)})
+		default:
+			return false, fmt.Errorf("watch root %s: %w", root.Path, err)
+		}
+	}
+	w.skipped = still
+	return armed, nil
+}
+
+// rootCause is err without the root path, which skippedRoot carries apart.
+func rootCause(err error) string {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		return pathErr.Op + ": " + pathErr.Err.Error()
+	}
+	return err.Error()
 }
 
 func (w *topWatcher) unwatched() []skippedRoot { return w.skipped }
@@ -108,14 +140,14 @@ func (w *topWatcher) next(ctx context.Context) (watchEvent, error) {
 		}
 		if len(w.skipped) != 0 && !time.Now().Before(w.retryAt) {
 			w.retryAt = time.Now().Add(watchRearmInterval)
-			for _, root := range w.skipped {
-				if w.arm(root.Path) == nil {
-					// A root came back. An overflow makes the loop re-open
-					// the watcher, which lists what is still skipped, and run
-					// a full scan that sees what appeared while it was
-					// unwatched.
-					return watchEvent{Overflow: true}, nil
-				}
+			armed, err := w.rearm()
+			if err != nil {
+				return watchEvent{}, err
+			}
+			if armed {
+				// A root came back. An overflow requests the full scan that
+				// sees what appeared there while it was unwatched.
+				return watchEvent{Overflow: true}, nil
 			}
 		}
 		fds := []unix.PollFd{{Fd: int32(w.fd), Events: unix.POLLIN}}
