@@ -92,7 +92,14 @@ func runWatch(ctx context.Context, e *env, args []string) error {
 		}
 	}
 	return watchLoop(ctx, e, paths, policy, func() (eventWatcher, error) {
-		return openTopWatcher(roots)
+		watcher, err := openTopWatcher(roots)
+		if err != nil {
+			return nil, err
+		}
+		for _, root := range watcher.skipped {
+			fmt.Fprintf(e.stderr, "janitor: watch root %s skipped (%s); not watched until the watcher re-arms\n", root.Path, root.Reason)
+		}
+		return watcher, nil
 	}, watchChurnInterval)
 }
 
