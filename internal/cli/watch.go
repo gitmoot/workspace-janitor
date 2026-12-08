@@ -287,8 +287,11 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		for path := range pendingChanged {
 			changed[path] = true
 		}
+		// Paths a scan reports from its delta, not from an event, settle
+		// like any other: a clone found that way may still lack its .git.
+		merged := map[string]bool{}
 		if err := reconcileWatch(ctx, e, paths, policy, watchScan{reason: reason, changed: changed, revisit: settling,
-			overflow: overflow || pendingOverflow, deferred: deferred, unwatched: watcher.unwatched()}); err != nil {
+			overflow: overflow || pendingOverflow, deferred: deferred, unwatched: watcher.unwatched(), merged: merged}); err != nil {
 			return err
 		}
 		now := time.Now()
@@ -305,10 +308,12 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		// every few seconds costs one scan per gap (live 2026-11-05: 165
 		// settle scans in 2 h when revisits ran 2 s after each scan). The
 		// watcher itself never acts on them.
-		for path := range pendingChanged {
-			if info, err := os.Lstat(path); err == nil && info.IsDir() {
-				pendingSettle[path] = true
-				settleAt = now.Add(max(watchSettleDelay, gap))
+		for _, set := range []map[string]bool{pendingChanged, merged} {
+			for path := range set {
+				if info, err := os.Lstat(path); err == nil && info.IsDir() {
+					pendingSettle[path] = true
+					settleAt = now.Add(max(watchSettleDelay, gap))
+				}
 			}
 		}
 		pendingChanged, pendingOverflow, changeAt = map[string]bool{}, false, time.Time{}
@@ -608,6 +613,9 @@ type watchScan struct {
 	deferred uint64
 	// unwatched lists the roots the watcher could not arm.
 	unwatched []skippedRoot
+	// merged, when not nil, receives the paths this scan reports from the
+	// scan delta rather than from an event.
+	merged map[string]bool
 }
 
 func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy config.Policy, req watchScan) error {
@@ -692,6 +700,9 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 			for _, evidence := range entry.Evidence {
 				if evidence.Signal == "new_since_prior_scan" {
 					changed[entry.Path] = true
+					if req.merged != nil {
+						req.merged[entry.Path] = true
+					}
 					break
 				}
 			}

@@ -151,17 +151,17 @@ func TestWatchCreateRenameDeleteGuidesCloneWithoutMoving(t *testing.T) {
 // An owner may delete or replace a configured root at any time. The watcher
 // must keep running and reconciling the remaining roots when a root is
 // deleted and replaced by a file under it, and when it starts with roots that
-// are missing, files, or unreadable (live 2026-12-08: a deleted root
+// are missing, files, or below a file (live 2026-12-08: a deleted root
 // crash-looped janitor-watch and stalled capacity sampling). Reports list the
-// roots it cannot watch, and a root that comes back is watched again without
-// a restart.
+// roots it cannot watch with the cause, and a root that comes back is watched
+// again without a restart.
 func TestWatchSurvivesDeletedRoots(t *testing.T) {
 	f := newFixture(t)
 	root := filepath.Join(f.home, "workspace")
 	doomed := filepath.Join(f.home, "doomed")
 	gone := filepath.Join(f.home, "never-created")
 	file := filepath.Join(f.home, "now-a-file")
-	underFile := filepath.Join(file, "unreadable") // lstat fails with ENOTDIR
+	underFile := filepath.Join(file, "below-a-file") // lstat fails with ENOTDIR
 	for _, path := range []string{root, doomed} {
 		if err := os.MkdirAll(path, 0700); err != nil {
 			t.Fatal(err)
@@ -226,6 +226,11 @@ func TestWatchSurvivesDeletedRoots(t *testing.T) {
 	if got := unwatched(startup); !slices.Equal(got, want) {
 		t.Fatalf("startup report lists unwatched roots %v, want %v", got, want)
 	}
+	for _, root := range startup.UnwatchedRoots {
+		if root.Reason == "" || strings.Contains(root.Reason, root.Path) {
+			t.Fatalf("unwatched root %s: reason %q should give the cause alone", root.Path, root.Reason)
+		}
+	}
 	if err := os.RemoveAll(doomed); err != nil {
 		t.Fatal(err)
 	}
@@ -270,6 +275,47 @@ func TestWatchSurvivesDeletedRoots(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("watcher did not stop on cancellation")
+	}
+}
+
+// A clone found in a root that comes back is reported from the scan delta,
+// not from an event, and may still lack its .git at that moment. It still
+// gets a settle revisit, which classifies it once the clone is complete.
+func TestWatchSettlesCloneFoundInReturnedRoot(t *testing.T) {
+	f, root, canonical := watchFixture(t)
+	late := filepath.Join(f.home, "late")
+	f.writePolicy(t, "roots:\n  - path: "+root+"\n  - path: "+late+"\ncanonical_roots:\n  - class: primary_project\n    path: "+canonical+"\ncollectors:\n  git: true\n  processes: false\n  services: false\nprevention:\n  min_free_percent: 0\n  min_free_bytes: 0\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := &watchSink{reports: make(chan watchReport, 16)}
+	done := make(chan ExitCode, 1)
+	go func() {
+		done <- Run(ctx, Options{Args: []string{"watch"}, Stdout: sink, Stderr: io.Discard,
+			Lookup: config.MapLookup(f.env)})
+	}()
+	nextWatchReport(t, sink.reports, "")
+	clone := filepath.Join(late, "clone")
+	if err := os.MkdirAll(clone, 0700); err != nil {
+		t.Fatal(err)
+	}
+	nextWatchReport(t, sink.reports, clone) // found incomplete when the root re-arms
+	if output, err := exec.Command("git", "init", "-q", clone).CombinedOutput(); err != nil {
+		t.Fatalf("finish clone: %v %s", err, output)
+	}
+	for {
+		report := nextWatchReport(t, sink.reports, clone)
+		if report.Reason != "settled" {
+			continue
+		}
+		guidance := guidanceFor(t, report, clone)
+		if guidance.Class != "primary_project" || guidance.CanonicalLocation != filepath.Join(canonical, "clone") {
+			t.Fatalf("settled clone lacked guidance: %+v", guidance)
+		}
+		break
+	}
+	cancel()
+	if code := <-done; code != ExitOK {
+		t.Fatalf("watch stopped with exit %d", code)
 	}
 }
 
