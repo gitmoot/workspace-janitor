@@ -68,6 +68,9 @@ type watchReport struct {
 type skippedRoot struct {
 	Path   string `json:"path"`
 	Reason string `json:"reason"`
+	// cause is the stable state behind Reason, which is only diagnostic:
+	// a change of cause makes the watcher rescan.
+	cause string
 }
 
 // errNotDirectory marks a root path that exists but is not a directory: a

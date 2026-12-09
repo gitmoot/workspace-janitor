@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -492,43 +493,58 @@ func TestWatchRebindsARootBelowARetargetedLink(t *testing.T) {
 	}
 }
 
-// A root replaced before the retry tick reads its queue keeps the deletions
-// queued on its old descriptor: rebinding first would discard them, and the
-// rescan after it reports only new paths (#319).
-func TestWatchRebindKeepsTheReplacedRootsQueuedDeletion(t *testing.T) {
-	dir := t.TempDir()
-	root := filepath.Join(dir, "workspace")
-	if err := os.MkdirAll(filepath.Join(root, "child"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	w, err := openTopWatcher([]string{root})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = w.close() }()
-	if err := os.Remove(filepath.Join(root, "child")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(root, filepath.Join(dir, "aside")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(root, 0700); err != nil {
-		t.Fatal(err)
-	}
-	w.retryAt = time.Time{}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	for {
-		event, err := w.next(ctx)
-		if err != nil {
-			t.Fatalf("no rescan for the replaced root: %v", err)
-		}
-		if event.Name == "child" && event.Root == root {
-			return
-		}
-		if event.Rescan {
-			t.Fatal("rescan came without the deletion queued on the replaced root's old descriptor")
-		}
+// Replacing one root in place ends its descriptor. That is the root's own
+// event: the watcher rebinds it and asks for a rescan, while the deletions
+// queued on its old descriptor still name it (#319) and another root's
+// queued deletion still arrives. A global overflow would reopen every watch
+// and discard both, and the scan after it reports only new paths (#320
+// review). Whether the retry or the queue read comes first must not matter.
+func TestWatchReplacedRootKeepsEveryQueuedDeletion(t *testing.T) {
+	for _, retryFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("retry first %v", retryFirst), func(t *testing.T) {
+			dir := t.TempDir()
+			a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+			for _, root := range []string{a, b} {
+				if err := os.MkdirAll(filepath.Join(root, "child"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w, err := openTopWatcher([]string{a, b})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = w.close() }()
+			if err := os.Remove(filepath.Join(a, "child")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(a, filepath.Join(dir, "a-aside")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(a, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(b, "child")); err != nil {
+				t.Fatal(err)
+			}
+			if retryFirst {
+				w.retryAt = time.Time{}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			want := map[string]bool{filepath.Join(a, "child"): true, filepath.Join(b, "child"): true}
+			rescan := false
+			for len(want) != 0 || !rescan {
+				event, err := w.next(ctx)
+				if err != nil {
+					t.Fatalf("missing deletions %v or rescan (%v): %v", want, rescan, err)
+				}
+				if event.Overflow {
+					t.Fatal("replacing one root overflowed every watch")
+				}
+				rescan = rescan || event.Rescan
+				delete(want, filepath.Join(event.Root, event.Name))
+			}
+		})
 	}
 }
 
