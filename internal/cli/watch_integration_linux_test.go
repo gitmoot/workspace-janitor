@@ -548,6 +548,91 @@ func TestWatchReplacedRootKeepsEveryQueuedDeletion(t *testing.T) {
 	}
 }
 
+// A root's move is an attribution boundary. Events from the moved-aside
+// directory never name the root, and a directory that is moved away and
+// straight back still gets the rescan that re-inventories it: a scan may
+// have run while it was gone (#320 review). Whether the retry or the queue
+// read comes first must not matter.
+func TestWatchRootMoveIsAnAttributionBoundary(t *testing.T) {
+	collect := func(t *testing.T, w *topWatcher) (events []watchEvent) {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		for {
+			event, err := w.next(ctx)
+			if err != nil {
+				return events
+			}
+			if event.Overflow {
+				t.Fatal("a root's move overflowed every watch")
+			}
+			events = append(events, event)
+		}
+	}
+	for _, retryFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("moved aside, retry first %v", retryFirst), func(t *testing.T) {
+			dir := t.TempDir()
+			root, aside := filepath.Join(dir, "workspace"), filepath.Join(dir, "aside")
+			if err := os.Mkdir(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			w, err := openTopWatcher([]string{root})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = w.close() }()
+			if err := os.Rename(root, aside); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(aside, "elsewhere"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if retryFirst {
+				w.retryAt = time.Time{}
+			}
+			rescan := false
+			for _, event := range collect(t, w) {
+				if event.Name == "elsewhere" {
+					t.Fatalf("an event from the moved-aside directory named %s", event.Root)
+				}
+				rescan = rescan || event.Rescan
+			}
+			if !rescan {
+				t.Fatal("no rescan after the root moved away")
+			}
+		})
+		t.Run(fmt.Sprintf("moved and restored, retry first %v", retryFirst), func(t *testing.T) {
+			dir := t.TempDir()
+			root, aside := filepath.Join(dir, "workspace"), filepath.Join(dir, "aside")
+			if err := os.Mkdir(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			w, err := openTopWatcher([]string{root})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = w.close() }()
+			if err := os.Rename(root, aside); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(aside, root); err != nil {
+				t.Fatal(err)
+			}
+			if retryFirst {
+				w.retryAt = time.Time{}
+			}
+			if !slices.ContainsFunc(collect(t, w), func(event watchEvent) bool { return event.Rescan }) {
+				t.Fatal("the same directory came back without a rescan")
+			}
+			if err := os.Mkdir(filepath.Join(root, "after"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.ContainsFunc(collect(t, w), func(event watchEvent) bool { return event.Root == root && event.Name == "after" }) {
+				t.Fatal("the restored root is no longer watched")
+			}
+		})
+	}
+}
+
 // A skipped root that comes back must not cost the other roots their queued
 // events: reopening the watcher would discard them, and the full scan after
 // it reports only new paths, never a known one that went away (post-merge

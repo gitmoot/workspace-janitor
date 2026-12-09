@@ -81,9 +81,22 @@ var errNotDirectory = errors.New("not a directory")
 // missing, replaced by a file or symlink, or unreadable. An owner may cause
 // any of these at any time, and the root may come back. Host faults such as
 // an exhausted inotify watch limit, ENOMEM or EIO are not root state.
-func rootStateError(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotDirectory) ||
-		errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.ELOOP)
+func rootStateError(err error) bool { return rootState(err) != "" }
+
+// rootState is the stable cause of a root-state error, or "" for any other
+// error. The watcher compares it, never the diagnostic text, to decide
+// whether a skipped root changed.
+func rootState(err error) string {
+	for _, state := range []struct {
+		err   error
+		cause string
+	}{{fs.ErrNotExist, "missing"}, {errNotDirectory, "not a directory"}, {syscall.ENOTDIR, "not a directory"},
+		{syscall.EACCES, "denied"}, {syscall.ELOOP, "loop"}} {
+		if errors.Is(err, state.err) {
+			return state.cause
+		}
+	}
+	return ""
 }
 
 type watchGuidance struct {

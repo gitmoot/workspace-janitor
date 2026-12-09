@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -23,8 +22,8 @@ type topWatcher struct {
 	// it and the directory it was armed on.
 	roots map[int32]armedRoot
 	// retired maps a descriptor unbindStale removed to its root until the
-	// kernel's IN_IGNORED for it arrives: events queued on it before the
-	// removal still name that root (#319).
+	// kernel ends it (IN_IGNORED) or reports its directory moved: events
+	// queued on it before then still name that root (#319).
 	retired map[int32]string
 	pending []watchEvent
 	buffer  []byte
@@ -112,11 +111,10 @@ func (w *topWatcher) arm(path string) (int32, os.FileInfo, error) {
 // arms it once it names a directory of its own.
 func (w *topWatcher) tryArm(path string) (*skippedRoot, bool, error) {
 	wd, info, err := w.arm(path)
-	switch {
-	case err == nil:
-	case rootStateError(err):
-		return &skippedRoot{Path: path, Reason: rootCause(err), cause: skipCause(err)}, false, nil
-	default:
+	if err != nil {
+		if cause := rootState(err); cause != "" {
+			return &skippedRoot{Path: path, Reason: rootCause(err), cause: cause}, false, nil
+		}
 		return nil, false, fmt.Errorf("watch root %s: %w", path, err)
 	}
 	owner, shared := w.roots[wd]
@@ -136,21 +134,6 @@ func aliasOf(path, owner string) *skippedRoot {
 	return &skippedRoot{Path: path, Reason: "same directory as " + owner, cause: "alias of " + owner}
 }
 
-// skipCause is the stable state behind a root-state error: rearm compares
-// it, never the diagnostic text, to decide whether a root changed.
-func skipCause(err error) string {
-	for _, cause := range []struct {
-		err  error
-		name string
-	}{{fs.ErrNotExist, "missing"}, {errNotDirectory, "not a directory"}, {syscall.ENOTDIR, "not a directory"},
-		{syscall.EACCES, "denied"}, {syscall.ELOOP, "loop"}} {
-		if errors.Is(err, cause.err) {
-			return cause.name
-		}
-	}
-	return "unavailable"
-}
-
 // physicalPath reports whether path names its directory without a symlink.
 func physicalPath(path string) bool {
 	resolved, err := filepath.EvalSymlinks(path)
@@ -162,9 +145,8 @@ func physicalPath(path string) bool {
 // root replaced in place: the descriptor would keep reporting the old
 // directory under that path. Its kernel watch goes too, so the old
 // directory stops filling the queue, but the descriptor stays retired to
-// its root until the kernel confirms the removal, so the deletions queued
-// on it are still reported (#319). The root joins the skipped list with no
-// cause; the rearm that always follows arms it afresh or supplies one. It
+// its root until the kernel confirms the removal or reports the directory
+// moved, so the deletions queued on it are still reported (#319). It
 // reports whether any root was dropped.
 func (w *topWatcher) unbindStale() bool {
 	dropped := false
@@ -172,20 +154,20 @@ func (w *topWatcher) unbindStale() bool {
 		if info, err := os.Lstat(root.path); err == nil && os.SameFile(info, root.info) {
 			continue
 		}
-		w.release(wd)
-		// EINVAL: the kernel already removed it, its IN_IGNORED queued.
-		_, _ = unix.InotifyRmWatch(w.fd, uint32(wd))
+		w.end(wd)
+		w.retired[wd] = root.path
 		dropped = true
 	}
 	return dropped
 }
 
-// release moves wd's root to the skipped list and keeps wd retired to it
-// until the kernel's IN_IGNORED for wd.
-func (w *topWatcher) release(wd int32) {
+// end unbinds wd: its kernel watch goes and its root joins the skipped list
+// with no cause, for the rearm that follows to arm afresh or explain.
+func (w *topWatcher) end(wd int32) {
 	root := w.roots[wd]
 	delete(w.roots, wd)
-	w.retired[wd] = root.path
+	// EINVAL: the kernel already removed it, its IN_IGNORED queued.
+	_, _ = unix.InotifyRmWatch(w.fd, uint32(wd))
 	w.skipped = append(w.skipped, skippedRoot{Path: root.path})
 }
 
@@ -287,10 +269,12 @@ func (w *topWatcher) next(ctx context.Context) (watchEvent, error) {
 }
 
 // parse queues one kernel batch in order. Only a kernel queue overflow is a
-// global gap. A root's own end is that root's alone: IN_IGNORED (its
-// directory deleted or unmounted) releases the root, and IN_DELETE_SELF or
-// IN_MOVE_SELF brings the retry forward, which rebinds the root and asks for
-// a rescan, so nothing queued behind it is discarded by a reopen.
+// global gap. A root's own end (IN_DELETE_SELF, IN_MOVE_SELF, IN_IGNORED)
+// is that root's alone and a boundary: what its descriptor queued before
+// still names the root, nothing after it does, since a moved directory now
+// lives elsewhere. The root is unbound and retried at once, and the retry's
+// rescan re-inventories it, even when the same directory came straight back,
+// without reopening any other watch or discarding what is queued behind it.
 func (w *topWatcher) parse(data []byte) error {
 	const header = 16 // struct inotify_event, before its variable-length name
 	for len(data) > 0 {
@@ -310,16 +294,12 @@ func (w *topWatcher) parse(data []byte) error {
 		switch {
 		case mask&unix.IN_Q_OVERFLOW != 0:
 			w.pending = append(w.pending, watchEvent{Overflow: true})
-		case mask&unix.IN_IGNORED != 0:
+		case mask&(unix.IN_IGNORED|unix.IN_DELETE_SELF|unix.IN_MOVE_SELF) != 0:
 			if bound {
-				w.release(wd)
+				w.end(wd)
 				w.retryAt = time.Time{}
 			}
 			delete(w.retired, wd)
-		case mask&(unix.IN_DELETE_SELF|unix.IN_MOVE_SELF) != 0:
-			if bound {
-				w.retryAt = time.Time{}
-			}
 		case name == "":
 		case bound:
 			w.pending = append(w.pending, watchEvent{Root: root.path, Name: name})
