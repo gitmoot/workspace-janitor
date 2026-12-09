@@ -150,17 +150,13 @@ func physicalPath(path string) bool {
 // unbindStale drops every armed root whose path no longer names the
 // directory its watch observes, such as one below a retargeted symlink, a
 // renamed ancestor or a root replaced in place: the descriptor would keep
-// reporting another directory under that path. It reports whether any root
-// was dropped.
-func (w *topWatcher) unbindStale() bool {
-	dropped := false
+// reporting another directory under that path.
+func (w *topWatcher) unbindStale() {
 	for wd, root := range w.roots {
 		if !root.current() {
 			w.unbind(wd)
-			dropped = true
 		}
 	}
-	return dropped
 }
 
 // unbind ends wd and removes its kernel watch, which still exists.
@@ -239,8 +235,7 @@ func (w *topWatcher) next(ctx context.Context) (watchEvent, error) {
 			return watchEvent{}, err
 		}
 		if !time.Now().Before(w.retryAt) {
-			w.retryAt = time.Now().Add(watchRearmInterval)
-			dropped := w.unbindStale()
+			w.unbindStale()
 			changed := false
 			if len(w.skipped) != 0 {
 				var err error
@@ -248,7 +243,10 @@ func (w *topWatcher) next(ctx context.Context) (watchEvent, error) {
 					return watchEvent{}, err
 				}
 			}
-			if dropped || changed || len(w.rebound) != 0 {
+			// After the work: an unbind above asks for a retry this tick
+			// has just made.
+			w.retryAt = time.Now().Add(watchRearmInterval)
+			if changed || len(w.rebound) != 0 {
 				// A root came back or was rebound, its watch already in
 				// place. A rescan requests the full scan that sees what
 				// changed there meanwhile, without reopening every other

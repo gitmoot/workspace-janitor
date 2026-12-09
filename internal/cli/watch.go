@@ -296,7 +296,11 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 	gap := watchChangeGap
 	// Changes held back by the gap, and when they are due.
 	pendingChanged := map[string]bool{}
+	// Roots whose events around a change were dropped or lost, kept until
+	// a complete scan compares them with baseline (reconcileWatch clears
+	// them then).
 	pendingRebound := map[string]bool{}
+	baseline := watchBaseline{}
 	pendingOverflow := false
 	var changeAt, lastScan time.Time
 	// fullScan runs one full reconciliation. Every full scan also carries
@@ -317,7 +321,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		merged := map[string]bool{}
 		if err := reconcileWatch(ctx, e, paths, policy, watchScan{reason: reason, changed: changed, revisit: settling,
 			overflow: overflow || pendingOverflow, deferred: deferred, unwatched: watcher.unwatched(), merged: merged,
-			rebound: pendingRebound}); err != nil {
+			rebound: pendingRebound, baseline: baseline}); err != nil {
 			return err
 		}
 		now := time.Now()
@@ -343,7 +347,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 				settleAt = now.Add(max(watchSettleDelay, gap))
 			}
 		}
-		pendingChanged, pendingRebound, pendingOverflow, changeAt = map[string]bool{}, map[string]bool{}, false, time.Time{}
+		pendingChanged, pendingOverflow, changeAt = map[string]bool{}, false, time.Time{}
 		return nil
 	}
 	// The startup scan is a full scan like any other, so a clone it finds
@@ -464,6 +468,11 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 			return nil
 		}
 		if overflow {
+			// The lost events may have deleted known paths in any root:
+			// every root is compared with its baseline, as a rebound one.
+			for root := range baseline {
+				pendingRebound[root] = true
+			}
 			// Re-arm before reconciliation: changes during the scan stay
 			// queued rather than falling into an unobserved gap.
 			_ = watcher.close()
@@ -658,10 +667,20 @@ type watchScan struct {
 	// merged, when not nil, receives the paths this scan reports from the
 	// scan delta rather than from an event.
 	merged map[string]bool
-	// rebound holds the roots whose watch changed identity; each prior
-	// top-level path of theirs that is gone now is reported absent.
+	// rebound holds the roots whose events around a change were dropped or
+	// lost; each baseline path of theirs that a complete scan no longer
+	// finds is reported absent, and the root is then removed from rebound.
 	rebound map[string]bool
+	// baseline, when not nil, holds each root's top-level paths as the
+	// watcher's last complete scan found them; a complete scan replaces it.
+	baseline watchBaseline
 }
+
+// watchBaseline maps each configured root to the top-level paths the
+// watcher's own last complete scan found under it. It is the watcher's
+// observation, not the latest scan in the store: a scan of other roots
+// (janitor scan <root>) or an incomplete scan says nothing about a root.
+type watchBaseline map[string][]string
 
 func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy config.Policy, req watchScan) error {
 	reason, changed, overflow := req.reason, req.changed, req.overflow
@@ -677,16 +696,6 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 	unlockScan, err := lockScan(ctx, paths.StateDir)
 	if err != nil {
 		return err
-	}
-	// The prior inventory of a rebound root, read under the lock so it is
-	// the inventory this scan replaces.
-	var prior []string
-	if len(req.rebound) != 0 {
-		prior, err = priorChildren(ctx, paths, req.rebound)
-		if err != nil {
-			unlockScan()
-			return err
-		}
 	}
 	err = runScan(ctx, quiet, nil, scanOptions{noDeepSize: true, recordScanID: &scanID})
 	unlockScan()
@@ -739,14 +748,34 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 	for _, entry := range entries {
 		byPath[entry.Path] = entry
 	}
-	// A rebound root's events around the change were dropped; what its
-	// prior inventory held and this scan does not find went away then.
-	for _, path := range prior {
-		if _, ok := byPath[path]; !ok {
-			if changed == nil {
-				changed = make(map[string]bool)
+	if req.baseline != nil {
+		// A rebound root's events around the change were dropped; what its
+		// baseline held and this scan does not find went away then, or is
+		// unknown while the filesystem walk is incomplete.
+		for root := range req.rebound {
+			for _, path := range req.baseline[root] {
+				if _, ok := byPath[path]; !ok {
+					if changed == nil {
+						changed = make(map[string]bool)
+					}
+					changed[path] = true
+				}
 			}
-			changed[path] = true
+		}
+		// Only a complete walk resolves a rebound root and replaces the
+		// baseline (#322).
+		if filesystemComplete {
+			clear(req.rebound)
+			roots := make(map[string]bool, len(scan.Roots))
+			for _, root := range scan.Roots {
+				roots[root] = true
+			}
+			clear(req.baseline)
+			for _, entry := range entries {
+				if root := filepath.Dir(entry.Path); roots[root] {
+					req.baseline[root] = append(req.baseline[root], entry.Path)
+				}
+			}
 		}
 	}
 	if overflow || len(req.unwatched) != 0 {
@@ -827,25 +856,4 @@ func withinUnwatched(path string, unwatched []skippedRoot) bool {
 		}
 	}
 	return false
-}
-
-// priorChildren lists the top-level paths the latest completed scan
-// inventoried under roots.
-func priorChildren(ctx context.Context, paths config.Paths, roots map[string]bool) ([]string, error) {
-	db, err := store.OpenReadOnly(ctx, paths.DatabaseFile)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	entries, _, err := priorInventory(ctx, db, scanOptions{})
-	if err != nil {
-		return nil, err
-	}
-	var children []string
-	for _, entry := range entries {
-		if roots[filepath.Dir(entry.Path)] {
-			children = append(children, entry.Path)
-		}
-	}
-	return children, nil
 }
