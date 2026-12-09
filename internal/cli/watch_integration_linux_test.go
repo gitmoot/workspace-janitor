@@ -638,8 +638,9 @@ func TestWatchKeepsQueuedDeletionWhenAnotherRootReturns(t *testing.T) {
 }
 
 // A root's watch may change identity with events still queued, or lose them.
-// Its queued names stay credited to it, and its scan also reports what the
-// root's baseline (the watcher's own last complete scan) lost. The queue is
+// The queued names are dropped and the root is reconciled whole: its scan
+// reports what the root's baseline (the watcher's own last complete scan)
+// lost. The queue is
 // read only once every change is made, so no case passes on an event read
 // before it. Probes from the #320 reviews: a child deleted just after the
 // same directory came back; a parent renamed (no event on the root itself)
@@ -964,17 +965,21 @@ func TestWatchBaselineIsComparedPerRoot(t *testing.T) {
 	}
 }
 
-// A name retained from a root's old directory may only report an absence.
-// Activity in the detached directory must not make the replacement's
-// project at the same name look observed: no canonical-location advice and
-// no settle revisit come from that name alone (#320 round-6 review, P1).
-func TestWatchDetachedActivityGivesNoAdviceForTheReplacement(t *testing.T) {
+// A root whose directory changes identity is reconciled whole: the names
+// its old watch queued are dropped, and everything the root now holds is
+// reported and settles. Probe from the #328 post-merge review: the root
+// moved away and back (same directory, IN_MOVE_SELF), then an inventoried
+// checkout replaced at the same name before the queue is read. The restored
+// root's real events arrive on its unbound watch and are dropped; the
+// reclone must still get its settled canonical-location guidance, as it did
+// before #320.
+func TestWatchReboundRootIsReconciledWhole(t *testing.T) {
 	f, root, canonical := watchFixture(t)
 	proj := filepath.Join(root, "proj")
 	if output, err := exec.Command("git", "init", "-q", proj).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v %s", err, output)
 	}
-	// A prior scan, so startup finds nothing new and schedules no revisit.
+	// A prior scan, so the path is inventoried and its reclone is not new.
 	if _, stderr, code := f.run(t, "scan"); code != ExitOK {
 		t.Fatalf("prior scan exited %d: %s", code, stderr)
 	}
@@ -1008,43 +1013,39 @@ func TestWatchDetachedActivityGivesNoAdviceForTheReplacement(t *testing.T) {
 			t.Fatal("no startup report")
 		}
 	}
-	detached := root + ".old"
-	if err := os.Rename(root, detached); err != nil {
+	aside := root + ".aside"
+	for _, step := range [][2]string{{root, aside}, {aside, root}} {
+		if err := os.Rename(step[0], step[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.RemoveAll(proj); err != nil {
 		t.Fatal(err)
 	}
 	if output, err := exec.Command("git", "init", "-q", proj).CombinedOutput(); err != nil {
-		t.Fatalf("git init replacement: %v %s", err, output)
-	}
-	if err := os.Chmod(filepath.Join(detached, "proj"), 0750); err != nil {
-		t.Fatal(err)
+		t.Fatalf("reclone: %v %s", err, output)
 	}
 	close(gate)
-	// The rebound rescan, then past any settle revisit it could schedule.
-	quiet := time.After(20 * time.Second)
-	var rebound bool
+	want := filepath.Join(canonical, "proj")
 	for {
 		select {
 		case report := <-sink.reports:
-			for _, g := range report.Paths {
-				if g.Path == proj && g.CanonicalLocation != "" {
-					t.Fatalf("%s report advised %s from detached activity: %+v", report.Reason, proj, g)
-				}
+			if report.Reason != "settled" {
+				continue
 			}
-			if !rebound && report.Reason == "change" {
-				rebound = true
-				quiet = time.After(watchSettleDelay + 3*time.Second)
+			for _, g := range report.Paths {
+				if g.Path == proj && g.CanonicalLocation == want {
+					cancel()
+					if err := <-done; err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
 			}
 		case err := <-done:
 			t.Fatalf("watch loop exited: %v", err)
-		case <-quiet:
-			if !rebound {
-				t.Fatal("no rescan after the root was replaced")
-			}
-			cancel()
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
-			return
+		case <-deadline:
+			t.Fatalf("reclone of %s in a rebound root never got settled guidance", proj)
 		}
 	}
 }
