@@ -68,6 +68,9 @@ type watchReport struct {
 type skippedRoot struct {
 	Path   string `json:"path"`
 	Reason string `json:"reason"`
+	// cause is the stable state behind Reason, which is only diagnostic:
+	// a change of cause makes the watcher rescan.
+	cause string
 }
 
 // errNotDirectory marks a root path that exists but is not a directory: a
@@ -78,9 +81,22 @@ var errNotDirectory = errors.New("not a directory")
 // missing, replaced by a file or symlink, or unreadable. An owner may cause
 // any of these at any time, and the root may come back. Host faults such as
 // an exhausted inotify watch limit, ENOMEM or EIO are not root state.
-func rootStateError(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotDirectory) ||
-		errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.ELOOP)
+func rootStateError(err error) bool { return rootState(err) != "" }
+
+// rootState is the stable cause of a root-state error, or "" for any other
+// error. The watcher compares it, never the diagnostic text, to decide
+// whether a skipped root changed.
+func rootState(err error) string {
+	for _, state := range []struct {
+		err   error
+		cause string
+	}{{fs.ErrNotExist, "missing"}, {errNotDirectory, "not a directory"}, {syscall.ENOTDIR, "not a directory"},
+		{syscall.EACCES, "denied"}, {syscall.ELOOP, "loop"}} {
+		if errors.Is(err, state.err) {
+			return state.cause
+		}
+	}
+	return ""
 }
 
 type watchGuidance struct {
@@ -133,8 +149,13 @@ type watchEvent struct {
 	Name     string
 	Overflow bool
 	// Rescan requests a full reconciliation without reopening the watcher:
-	// a skipped root came back and its watch is already armed.
+	// a root came back, was rebound or became scannable, any watch it has
+	// already armed.
 	Rescan bool
+	// Rebound lists the roots whose watch ended or went stale before this
+	// rescan. Events around the change may be lost with the old watch, so
+	// the rescan also reports what their baseline lost.
+	Rebound []string
 }
 
 type eventWatcher interface {
@@ -275,6 +296,10 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 	gap := watchChangeGap
 	// Changes held back by the gap, and when they are due.
 	pendingChanged := map[string]bool{}
+	// Roots whose events around a change may be lost, kept until a complete
+	// scan compares them with baseline (reconcileWatch clears them then).
+	pendingRebound := map[string]bool{}
+	baseline := watchBaseline{}
 	pendingOverflow := false
 	var changeAt, lastScan time.Time
 	// fullScan runs one full reconciliation. Every full scan also carries
@@ -294,7 +319,8 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		// like any other: a clone found that way may still lack its .git.
 		merged := map[string]bool{}
 		if err := reconcileWatch(ctx, e, paths, policy, watchScan{reason: reason, changed: changed, revisit: settling,
-			overflow: overflow || pendingOverflow, deferred: deferred, unwatched: watcher.unwatched(), merged: merged}); err != nil {
+			overflow: overflow || pendingOverflow, deferred: deferred, unwatched: watcher.unwatched(), merged: merged,
+			rebound: pendingRebound, baseline: baseline}); err != nil {
 			return err
 		}
 		now := time.Now()
@@ -389,6 +415,9 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		}
 		var changed map[string]bool
 		add := func(event watchEvent) error {
+			for _, root := range event.Rebound {
+				pendingRebound[root] = true
+			}
 			if event.Name == "" {
 				return nil
 			}
@@ -438,13 +467,20 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 			return nil
 		}
 		if overflow {
+			// The lost events may have deleted known paths in any root:
+			// every root is compared with its baseline, as a rebound one.
+			for root := range baseline {
+				pendingRebound[root] = true
+			}
 			// Re-arm before reconciliation: changes during the scan stay
 			// queued rather than falling into an unobserved gap.
 			_ = watcher.close()
 			rearmed, openErr := open()
 			if openErr != nil {
+				// The final scan still reports what the gap lost (#325).
 				return errors.Join(openErr, reconcileWatch(ctx, e, paths, policy,
-					watchScan{reason: "change", changed: changed, overflow: true, deferred: deferred}))
+					watchScan{reason: "change", changed: changed, overflow: true, deferred: deferred,
+						rebound: pendingRebound, baseline: baseline}))
 			}
 			watcher = rearmed
 			protected = newProtectedWatchDirs(policy)
@@ -632,7 +668,20 @@ type watchScan struct {
 	// merged, when not nil, receives the paths this scan reports from the
 	// scan delta rather than from an event.
 	merged map[string]bool
+	// rebound holds the roots whose events around a change may be lost;
+	// each baseline path of theirs that a complete scan no longer finds is
+	// reported absent, and the root is then removed from rebound.
+	rebound map[string]bool
+	// baseline, when not nil, holds each root's top-level paths as the
+	// watcher's last complete scan found them; a complete scan replaces it.
+	baseline watchBaseline
 }
+
+// watchBaseline maps each configured root to the top-level paths the
+// watcher's own last complete scan found under it. It is the watcher's
+// observation, not the latest scan in the store: a scan of other roots
+// (janitor scan <root>) or an incomplete scan says nothing about a root.
+type watchBaseline map[string][]string
 
 func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy config.Policy, req watchScan) error {
 	reason, changed, overflow := req.reason, req.changed, req.overflow
@@ -699,6 +748,36 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 	byPath := make(map[string]core.Entry, len(entries))
 	for _, entry := range entries {
 		byPath[entry.Path] = entry
+	}
+	if req.baseline != nil {
+		// A rebound root's events around the change may be lost; what its
+		// baseline held and this scan does not find went away then, or is
+		// unknown while the filesystem walk is incomplete.
+		for root := range req.rebound {
+			for _, path := range req.baseline[root] {
+				if _, ok := byPath[path]; !ok {
+					if changed == nil {
+						changed = make(map[string]bool)
+					}
+					changed[path] = true
+				}
+			}
+		}
+		// Only a complete walk resolves a rebound root and replaces the
+		// baseline (#322).
+		if filesystemComplete {
+			clear(req.rebound)
+			roots := make(map[string]bool, len(scan.Roots))
+			for _, root := range scan.Roots {
+				roots[root] = true
+			}
+			clear(req.baseline)
+			for _, entry := range entries {
+				if root := filepath.Dir(entry.Path); roots[root] {
+					req.baseline[root] = append(req.baseline[root], entry.Path)
+				}
+			}
+		}
 	}
 	if overflow || len(req.unwatched) != 0 {
 		// Merge the complete-scan delta with delivered events. The lost
