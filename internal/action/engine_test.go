@@ -206,6 +206,50 @@ func TestQuarantineRefusesOccupiedDestinationWithoutMovingSource(t *testing.T) {
 	}
 }
 
+// Revalidation observes the source's directory one level deep. A sibling the
+// walk cannot read, such as a dangling symlink, says nothing about the source
+// and must not refuse it (live 2026-12-09: /root/.codex-shared-sessions
+// refused every quarantine of a /root child). The source's own unknown state
+// still refuses.
+func TestQuarantineIgnoresAnUnreadableSiblingButNotAnUnreadableSource(t *testing.T) {
+	t.Run("dangling sibling", func(t *testing.T) {
+		e, root, _ := fixtureEngine(t)
+		source := filepath.Join(root, "cache")
+		if err := os.Mkdir(source, 0700); err != nil {
+			t.Fatal(err)
+		}
+		item := prepareFixture(t, e, source, core.Retention30Days)
+		if err := os.Symlink(filepath.Join(root, "gone"), filepath.Join(root, "dangling")); err != nil {
+			t.Fatal(err)
+		}
+		item, err := e.Quarantine(context.Background(), item)
+		if err != nil || item.State != core.CleanupQuarantined {
+			t.Fatalf("an unreadable sibling refused the source: state %s, %v", item.State, err)
+		}
+	})
+	t.Run("dangling source", func(t *testing.T) {
+		e, root, _ := fixtureEngine(t)
+		target := filepath.Join(root, "target")
+		if err := os.WriteFile(target, []byte("target"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		source := filepath.Join(root, "link")
+		if err := os.Symlink(target, source); err != nil {
+			t.Fatal(err)
+		}
+		item := prepareFixture(t, e, source, core.Retention30Days)
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Quarantine(context.Background(), item); err == nil {
+			t.Fatal("quarantined a source whose own state is unknown")
+		}
+		if _, err := os.Lstat(source); err != nil {
+			t.Fatalf("refused source moved: %v", err)
+		}
+	})
+}
+
 func TestPreparedManifestRecoversAfterInterruptedWrite(t *testing.T) {
 	e, root, _ := fixtureEngine(t)
 	ctx := context.Background()

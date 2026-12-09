@@ -2,6 +2,8 @@ package collect
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/gitmoot/workspace-janitor/internal/core"
 )
@@ -39,6 +41,37 @@ func EvidenceGap(reports []core.CollectorReport, agentSources bool) error {
 		}
 	}
 	return nil
+}
+
+// EntryEvidenceGap is EvidenceGap for one observed path. A partial
+// filesystem walk counts against path only when path's own entry is missing
+// or carries unknown evidence: every per-entry failure (lstat, readlink or an
+// unresolvable symlink, a truncated listing) is recorded on its own entry, so
+// a sibling that could not be read, such as a dangling symlink beside the
+// path, says nothing about it. Every other collector counts as in
+// EvidenceGap.
+func EntryEvidenceGap(result Result, path string, agentSources bool) error {
+	reports := result.Reports
+	for i, report := range reports {
+		if report.Name == CollectorFilesystem && report.Status == core.CollectorPartial && entryComplete(result.Entries, path) {
+			reports = slices.Clone(reports)
+			reports[i].Status = core.CollectorRan
+			break
+		}
+	}
+	return EvidenceGap(reports, agentSources)
+}
+
+// entryComplete reports whether path was observed without unknown evidence.
+func entryComplete(entries []core.Entry, path string) bool {
+	for _, entry := range entries {
+		if entry.Path == path {
+			return !slices.ContainsFunc(entry.Evidence, func(evidence core.Evidence) bool {
+				return strings.HasPrefix(evidence.Signal, "unknown:")
+			})
+		}
+	}
+	return false
 }
 
 // HerdrGap reports a herdr collector that was needed (collectors.herdr set,
