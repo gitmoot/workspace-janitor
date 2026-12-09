@@ -1063,15 +1063,16 @@ func TestWatchReboundRootIsReconciledWhole(t *testing.T) {
 // A rebound root whose own listing is incomplete still reports the paths the
 // scan positively found in it: completeness gates confirmed absence and the
 // baseline, not presence. A root that stays over its listing budget would
-// otherwise never get that guidance (#330 post-merge review). The listing
-// keeps whichever entries the directory order yields, so any present path
-// under the root counts.
+// otherwise never get that guidance (#330 post-merge review). The prior
+// scan lists both known names completely; the replacement adds a third, so
+// its truncated listing keeps at least one known name, which is not new and
+// so reported only by the rebound (#331 review).
 func TestWatchPartiallyListedReboundRootReportsWhatItFound(t *testing.T) {
 	f, root, _ := watchFixture(t)
 	f.writePolicy(t, "roots:\n  - path: "+root+"\nlimits:\n  max_dir_entries: 2\ncollectors:\n  git: false\n  processes: false\n  services: false\nprevention:\n  min_free_percent: 0\n  min_free_bytes: 0\n")
-	names := []string{"a", "b", "c"}
-	for _, name := range names {
-		if err := os.Mkdir(filepath.Join(root, name), 0700); err != nil {
+	known := []string{filepath.Join(root, "a"), filepath.Join(root, "b")}
+	for _, path := range known {
+		if err := os.Mkdir(path, 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1112,8 +1113,8 @@ func TestWatchPartiallyListedReboundRootReportsWhatItFound(t *testing.T) {
 	if err := os.Rename(root, root+".aside"); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range names {
-		if err := os.MkdirAll(filepath.Join(root, name), 0700); err != nil {
+	for _, path := range append(known, filepath.Join(root, "c")) {
+		if err := os.MkdirAll(path, 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1123,7 +1124,7 @@ func TestWatchPartiallyListedReboundRootReportsWhatItFound(t *testing.T) {
 		case report := <-sink.reports:
 			// Only a path the scan found is classified.
 			if slices.ContainsFunc(report.Paths, func(g watchGuidance) bool {
-				return filepath.Dir(g.Path) == root && g.Class != ""
+				return slices.Contains(known, g.Path) && g.Class != "" && !g.New
 			}) {
 				cancel()
 				if err := <-done; err != nil {
@@ -1134,8 +1135,95 @@ func TestWatchPartiallyListedReboundRootReportsWhatItFound(t *testing.T) {
 		case err := <-done:
 			t.Fatalf("watch loop exited: %v", err)
 		case <-deadline:
-			t.Fatalf("no path found in the partially listed rebound root %s was reported", root)
+			t.Fatalf("no known path found in the partially listed rebound root %s was reported", root)
 		}
+	}
+}
+
+// A rebound's report must not be spent before anything is observed, and an
+// overflow must not hide a root replaced while events were lost (#331
+// post-merge review). In both, the replacement's path is inventoried by an
+// earlier scan, so only the rebound reports it.
+func TestWatchReboundReportSurvivesWhatCannotObserveIt(t *testing.T) {
+	for _, order := range []string{"root missing at the rebound scan", "root replaced within an overflow"} {
+		t.Run(order, func(t *testing.T) {
+			f, root, _ := watchFixture(t)
+			proj := filepath.Join(root, "proj")
+			if err := os.Mkdir(proj, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if _, stderr, code := f.run(t, "scan"); code != ExitOK {
+				t.Fatalf("prior scan exited %d: %s", code, stderr)
+			}
+			armedOn, err := os.Lstat(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sink := &watchSink{reports: make(chan watchReport, 64)}
+			e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
+			paths, err := e.resolvePaths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy, err := e.loadPolicy(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			events := make(chan watchEvent)
+			open := func() (eventWatcher, error) {
+				return &chanWatcher{events: events, roots: map[string]os.FileInfo{root: armedOn}}, nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- watchLoop(ctx, e, paths, policy, open, watchChurnInterval) }()
+			deadline := time.After(30 * time.Second)
+			next := func(what string) watchReport {
+				select {
+				case report := <-sink.reports:
+					return report
+				case err := <-done:
+					t.Fatalf("watch loop exited: %v", err)
+				case <-deadline:
+					t.Fatalf("no %s report", what)
+				}
+				return watchReport{}
+			}
+			for next("startup").Reason != "startup" {
+			}
+			if err := os.Rename(root, root+".aside"); err != nil {
+				t.Fatal(err)
+			}
+			replace := func() {
+				if err := os.MkdirAll(proj, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if order == "root missing at the rebound scan" {
+				events <- watchEvent{Rescan: true, Rebound: []string{root}}
+				for next("rebound").Reason != "change" {
+				}
+				replace()
+				// An ordinary scan inventories the replacement first.
+				if _, stderr, code := f.run(t, "scan"); code != ExitOK {
+					t.Fatalf("scan exited %d: %s", code, stderr)
+				}
+				events <- watchEvent{Rescan: true}
+			} else {
+				replace()
+				events <- watchEvent{Overflow: true}
+			}
+			for {
+				report := next("replacement")
+				if slices.ContainsFunc(report.Paths, func(g watchGuidance) bool { return g.Path == proj && g.Class != "" }) {
+					cancel()
+					if err := <-done; err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+			}
+		})
 	}
 }
 
@@ -1219,8 +1307,9 @@ func (w *scriptedWatcher) next(ctx context.Context) (watchEvent, error) {
 	w.events = w.events[1:]
 	return event, nil
 }
-func (w *scriptedWatcher) close() error           { w.closed = true; return nil }
-func (*scriptedWatcher) unwatched() []skippedRoot { return nil }
+func (w *scriptedWatcher) close() error                { w.closed = true; return nil }
+func (*scriptedWatcher) unwatched() []skippedRoot      { return nil }
+func (*scriptedWatcher) armed() map[string]os.FileInfo { return nil }
 
 func TestWatchOverflowAndRestartReconcileMissedChanges(t *testing.T) {
 	f, root, _ := watchFixture(t)
@@ -1348,8 +1437,9 @@ func (w *pulseWatcher) next(ctx context.Context) (watchEvent, error) {
 	}
 }
 
-func (*pulseWatcher) close() error             { return nil }
-func (*pulseWatcher) unwatched() []skippedRoot { return nil }
+func (*pulseWatcher) close() error                  { return nil }
+func (*pulseWatcher) unwatched() []skippedRoot      { return nil }
+func (*pulseWatcher) armed() map[string]os.FileInfo { return nil }
 
 func TestWatchBoundsProtectedChurnWithoutLosingRealDirectories(t *testing.T) {
 	f, root, canonical := watchFixture(t)
@@ -1839,7 +1929,11 @@ func TestWatchExitsWhenItsCapacitySampleGoesStale(t *testing.T) {
 }
 
 // chanWatcher delivers events when the test sends them.
-type chanWatcher struct{ events chan watchEvent }
+type chanWatcher struct {
+	events chan watchEvent
+	// roots is what armed reports: each root and the directory it armed.
+	roots map[string]os.FileInfo
+}
 
 func (w *chanWatcher) next(ctx context.Context) (watchEvent, error) {
 	select {
@@ -1849,8 +1943,9 @@ func (w *chanWatcher) next(ctx context.Context) (watchEvent, error) {
 		return watchEvent{}, ctx.Err()
 	}
 }
-func (w *chanWatcher) close() error           { return nil }
-func (*chanWatcher) unwatched() []skippedRoot { return nil }
+func (w *chanWatcher) close() error                  { return nil }
+func (*chanWatcher) unwatched() []skippedRoot        { return nil }
+func (w *chanWatcher) armed() map[string]os.FileInfo { return w.roots }
 
 // Live 2026-11-05: one path rewritten every ~30 s triggered a full scan of
 // every root each time and kept the watcher at 0.7 of a core. Changes inside

@@ -164,6 +164,8 @@ type eventWatcher interface {
 	close() error
 	// unwatched lists the configured roots this watcher could not arm.
 	unwatched() []skippedRoot
+	// armed maps each root this watcher armed to the directory it armed.
+	armed() map[string]os.FileInfo
 }
 
 func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Policy,
@@ -297,10 +299,9 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 	gap := watchChangeGap
 	// Changes held back by the gap, and when they are due.
 	pendingChanged := map[string]bool{}
-	// Roots whose directory changed identity: true while the paths they
-	// hold are still to be reported, false once reported and only their
-	// baseline losses wait for a complete listing (reconcileWatch).
-	pendingRebound := map[string]bool{}
+	// Roots whose directory changed identity, and what is still owed for
+	// each (reconcileWatch).
+	pendingRebound := map[string]reboundState{}
 	baseline := watchBaseline{}
 	pendingOverflow := false
 	var changeAt, lastScan time.Time
@@ -418,7 +419,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		var changed map[string]bool
 		add := func(event watchEvent) error {
 			for _, root := range event.Rebound {
-				pendingRebound[root] = true
+				pendingRebound[root] = reboundOwed
 			}
 			if event.Name == "" {
 				return nil
@@ -471,9 +472,11 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		if overflow {
 			// The lost events may have deleted known paths in any root:
 			// every scan compares each completely listed root with its
-			// baseline, so no root is marked rebound here. A rebound reports
-			// everything a root holds, which an overflow does not justify
-			// for a root whose directory never changed (#330 review).
+			// baseline. A rebound reports everything a root holds, which an
+			// overflow justifies only for a root whose directory changed
+			// within it (#330, #331 reviews): its own event may be among
+			// the lost ones, so each armed root's directory is compared now.
+			markReplaced(pendingRebound, watcher.armed())
 			// Re-arm before reconciliation: changes during the scan stay
 			// queued rather than falling into an unobserved gap.
 			_ = watcher.close()
@@ -670,10 +673,10 @@ type watchScan struct {
 	// merged, when not nil, receives the paths this scan reports from the
 	// scan delta rather than from an event.
 	merged map[string]bool
-	// rebound holds the roots whose directory changed identity: true while
-	// the paths they hold are still to be reported, false once they were.
-	// Each stays until a complete listing of it resolves its baseline.
-	rebound map[string]bool
+	// rebound holds the roots whose directory changed identity and what is
+	// still owed for each; a root stays until a complete listing of it
+	// resolves its baseline.
+	rebound map[string]reboundState
 	// baseline, when not nil, holds each root's top-level paths as the
 	// watcher's last complete scan found them; a complete scan replaces it.
 	baseline watchBaseline
@@ -684,6 +687,29 @@ type watchScan struct {
 // observation, not the latest scan in the store: a scan of other roots
 // (janitor scan <root>) or an incomplete scan says nothing about a root.
 type watchBaseline map[string][]string
+
+// reboundState is what a root whose directory changed identity still owes;
+// the zero value means it did not change.
+type reboundState uint8
+
+const (
+	reboundNone reboundState = iota
+	// reboundOwed: the paths the root holds are still to be reported.
+	reboundOwed
+	// reboundReported: they were; only a complete listing that resolves
+	// the root's baseline remains.
+	reboundReported
+)
+
+// markReplaced marks owed every armed root whose path no longer names the
+// directory it was armed on, or names nothing.
+func markReplaced(rebound map[string]reboundState, armed map[string]os.FileInfo) {
+	for root, info := range armed {
+		if current, err := os.Lstat(root); err != nil || !os.SameFile(current, info) {
+			rebound[root] = reboundOwed
+		}
+	}
+}
 
 func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy config.Policy, req watchScan) error {
 	reason, changed, overflow := req.reason, req.changed, req.overflow
@@ -800,24 +826,28 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 			// as unknown and stays pending; another incomplete root keeps
 			// its baseline and claims nothing.
 			listed := listedRoots[root]
-			owed, rebound := req.rebound[root]
-			if listed || rebound {
+			state := req.rebound[root]
+			if listed || state != reboundNone {
 				for _, path := range req.baseline[root] {
 					if _, ok := byPath[path]; !ok {
 						flag(path)
 					}
 				}
 			}
-			if owed {
+			if state == reboundOwed {
 				// The root's directory changed identity and the names queued
 				// around it were dropped: whatever this scan found in it is
 				// reported and settles, once per rebound and complete listing
 				// or not, as no per-name event can say which of these
-				// changed (#328, #330 reviews).
+				// changed (#328, #330 reviews). A scan that found nothing
+				// in a root it could not list (still missing, say) has
+				// observed nothing, so the report stays owed (#331 review).
 				for _, path := range top[root] {
 					discover(path)
 				}
-				req.rebound[root] = false
+				if listed || len(top[root]) != 0 {
+					req.rebound[root] = reboundReported
+				}
 			}
 			if listed {
 				delete(req.rebound, root)
