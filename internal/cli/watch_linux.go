@@ -41,10 +41,7 @@ type armedRoot struct {
 
 // current reports whether the root's path still names the directory its
 // watch observes.
-func (r armedRoot) current() bool {
-	info, err := os.Lstat(r.path)
-	return err == nil && os.SameFile(info, r.info)
-}
+func (r armedRoot) current() bool { return sameDirectory(r.path, r.info) }
 
 // watchRearmInterval is how often the watcher retries a root it could not
 // arm and checks that every armed root still names the directory it
@@ -228,6 +225,12 @@ func (w *topWatcher) armed() map[string]os.FileInfo {
 		armed[root.path] = root.info
 	}
 	return armed
+}
+
+func (w *topWatcher) takeRebound() []string {
+	rebound := w.rebound
+	w.rebound = nil
+	return rebound
 }
 
 func (w *topWatcher) close() error { return unix.Close(w.fd) }

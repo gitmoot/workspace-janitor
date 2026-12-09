@@ -1142,10 +1142,13 @@ func TestWatchPartiallyListedReboundRootReportsWhatItFound(t *testing.T) {
 
 // A rebound's report must not be spent before anything is observed, and an
 // overflow must not hide a root replaced while events were lost (#331
-// post-merge review). In both, the replacement's path is inventoried by an
-// earlier scan, so only the rebound reports it.
+// post-merge review), nor one whose move was decoded with the overflow or
+// that was replaced while the watcher reopened (#332 post-merge review). In
+// each, the replacement's path is inventoried by an earlier scan, so only
+// the rebound reports it.
 func TestWatchReboundReportSurvivesWhatCannotObserveIt(t *testing.T) {
-	for _, order := range []string{"root missing at the rebound scan", "root replaced within an overflow"} {
+	for _, order := range []string{"root missing at the rebound scan", "root replaced within an overflow",
+		"root move decoded with the overflow", "root replaced while the watcher reopens"} {
 		t.Run(order, func(t *testing.T) {
 			f, root, _ := watchFixture(t)
 			proj := filepath.Join(root, "proj")
@@ -1154,10 +1157,6 @@ func TestWatchReboundReportSurvivesWhatCannotObserveIt(t *testing.T) {
 			}
 			if _, stderr, code := f.run(t, "scan"); code != ExitOK {
 				t.Fatalf("prior scan exited %d: %s", code, stderr)
-			}
-			armedOn, err := os.Lstat(root)
-			if err != nil {
-				t.Fatal(err)
 			}
 			sink := &watchSink{reports: make(chan watchReport, 64)}
 			e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
@@ -1169,9 +1168,32 @@ func TestWatchReboundReportSurvivesWhatCannotObserveIt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			replace := func() error {
+				if err := os.Rename(root, root+".aside"); err != nil {
+					return err
+				}
+				return os.MkdirAll(proj, 0700)
+			}
 			events := make(chan watchEvent)
+			opens := 0
 			open := func() (eventWatcher, error) {
-				return &chanWatcher{events: events, roots: map[string]os.FileInfo{root: armedOn}}, nil
+				opens++
+				switch {
+				case order == "root move decoded with the overflow" && opens == 1:
+					// The root's move is decoded, in the read that held the
+					// overflow, and not yet returned in a Rescan.
+					return &chanWatcher{events: events, rebound: []string{root}}, nil
+				case order == "root replaced while the watcher reopens" && opens == 2:
+					if err := replace(); err != nil {
+						return nil, err
+					}
+				}
+				// Like a real watcher, arm whatever the root names now.
+				roots := map[string]os.FileInfo{}
+				if info, err := os.Lstat(root); err == nil {
+					roots[root] = info
+				}
+				return &chanWatcher{events: events, roots: roots}, nil
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -1191,26 +1213,28 @@ func TestWatchReboundReportSurvivesWhatCannotObserveIt(t *testing.T) {
 			}
 			for next("startup").Reason != "startup" {
 			}
-			if err := os.Rename(root, root+".aside"); err != nil {
-				t.Fatal(err)
-			}
-			replace := func() {
-				if err := os.MkdirAll(proj, 0700); err != nil {
+			switch order {
+			case "root missing at the rebound scan":
+				if err := os.Rename(root, root+".aside"); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if order == "root missing at the rebound scan" {
 				events <- watchEvent{Rescan: true, Rebound: []string{root}}
 				for next("rebound").Reason != "change" {
 				}
-				replace()
+				if err := os.MkdirAll(proj, 0700); err != nil {
+					t.Fatal(err)
+				}
 				// An ordinary scan inventories the replacement first.
 				if _, stderr, code := f.run(t, "scan"); code != ExitOK {
 					t.Fatalf("scan exited %d: %s", code, stderr)
 				}
 				events <- watchEvent{Rescan: true}
-			} else {
-				replace()
+			case "root replaced while the watcher reopens":
+				events <- watchEvent{Overflow: true}
+			default:
+				if err := replace(); err != nil {
+					t.Fatal(err)
+				}
 				events <- watchEvent{Overflow: true}
 			}
 			for {
@@ -1310,6 +1334,7 @@ func (w *scriptedWatcher) next(ctx context.Context) (watchEvent, error) {
 func (w *scriptedWatcher) close() error                { w.closed = true; return nil }
 func (*scriptedWatcher) unwatched() []skippedRoot      { return nil }
 func (*scriptedWatcher) armed() map[string]os.FileInfo { return nil }
+func (*scriptedWatcher) takeRebound() []string         { return nil }
 
 func TestWatchOverflowAndRestartReconcileMissedChanges(t *testing.T) {
 	f, root, _ := watchFixture(t)
@@ -1440,6 +1465,7 @@ func (w *pulseWatcher) next(ctx context.Context) (watchEvent, error) {
 func (*pulseWatcher) close() error                  { return nil }
 func (*pulseWatcher) unwatched() []skippedRoot      { return nil }
 func (*pulseWatcher) armed() map[string]os.FileInfo { return nil }
+func (*pulseWatcher) takeRebound() []string         { return nil }
 
 func TestWatchBoundsProtectedChurnWithoutLosingRealDirectories(t *testing.T) {
 	f, root, canonical := watchFixture(t)
@@ -1933,6 +1959,8 @@ type chanWatcher struct {
 	events chan watchEvent
 	// roots is what armed reports: each root and the directory it armed.
 	roots map[string]os.FileInfo
+	// rebound is what takeRebound returns once.
+	rebound []string
 }
 
 func (w *chanWatcher) next(ctx context.Context) (watchEvent, error) {
@@ -1946,6 +1974,11 @@ func (w *chanWatcher) next(ctx context.Context) (watchEvent, error) {
 func (w *chanWatcher) close() error                  { return nil }
 func (*chanWatcher) unwatched() []skippedRoot        { return nil }
 func (w *chanWatcher) armed() map[string]os.FileInfo { return w.roots }
+func (w *chanWatcher) takeRebound() []string {
+	rebound := w.rebound
+	w.rebound = nil
+	return rebound
+}
 
 // Live 2026-11-05: one path rewritten every ~30 s triggered a full scan of
 // every root each time and kept the watcher at 0.7 of a core. Changes inside

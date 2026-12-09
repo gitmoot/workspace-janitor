@@ -166,6 +166,9 @@ type eventWatcher interface {
 	unwatched() []skippedRoot
 	// armed maps each root this watcher armed to the directory it armed.
 	armed() map[string]os.FileInfo
+	// takeRebound returns, and forgets, the roots this watcher found
+	// rebound but has not yet reported in a Rescan.
+	takeRebound() []string
 }
 
 func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Policy,
@@ -474,13 +477,24 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 			// every scan compares each completely listed root with its
 			// baseline. A rebound reports everything a root holds, which an
 			// overflow justifies only for a root whose directory changed
-			// within it (#330, #331 reviews): its own event may be among
-			// the lost ones, so each armed root's directory is compared now.
-			markReplaced(pendingRebound, watcher.armed())
+			// (#330-#332 reviews). Its own event may be among the lost ones,
+			// or decoded with the overflow and not yet returned, or the root
+			// may be replaced while the watcher reopens: the roots already
+			// found rebound are carried over, and each root armed before
+			// the overflow is compared with what the reopened watcher armed.
+			before := watcher.armed()
+			for _, root := range watcher.takeRebound() {
+				pendingRebound[root] = reboundOwed
+			}
 			// Re-arm before reconciliation: changes during the scan stay
 			// queued rather than falling into an unobserved gap.
 			_ = watcher.close()
 			rearmed, openErr := open()
+			var after map[string]os.FileInfo
+			if openErr == nil {
+				after = rearmed.armed()
+			}
+			markReplaced(pendingRebound, before, after)
 			if openErr != nil {
 				// The final scan still reports what the gap lost (#325).
 				return errors.Join(openErr, reconcileWatch(ctx, e, paths, policy,
@@ -701,14 +715,31 @@ const (
 	reboundReported
 )
 
-// markReplaced marks owed every armed root whose path no longer names the
-// directory it was armed on, or names nothing.
-func markReplaced(rebound map[string]reboundState, armed map[string]os.FileInfo) {
-	for root, info := range armed {
-		if current, err := os.Lstat(root); err != nil || !os.SameFile(current, info) {
+// markReplaced marks owed every root armed before an overflow whose
+// directory is not the one armed after it. A root the reopened watcher did
+// not arm is checked by path; one whose identity cannot be read (gone,
+// unreadable, an I/O error) is marked too. That is the safe direction: a
+// rebound costs one report of the paths the root really holds, while a
+// missed replacement loses its guidance for good (#332 review).
+func markReplaced(rebound map[string]reboundState, before, after map[string]os.FileInfo) {
+	for root, info := range before {
+		if now, ok := after[root]; ok {
+			if !os.SameFile(now, info) {
+				rebound[root] = reboundOwed
+			}
+			continue
+		}
+		if !sameDirectory(root, info) {
 			rebound[root] = reboundOwed
 		}
 	}
+}
+
+// sameDirectory reports whether path still names the directory info
+// describes.
+func sameDirectory(path string, info os.FileInfo) bool {
+	now, err := os.Lstat(path)
+	return err == nil && os.SameFile(now, info)
 }
 
 func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy config.Policy, req watchScan) error {
