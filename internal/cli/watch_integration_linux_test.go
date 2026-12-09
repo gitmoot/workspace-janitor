@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -364,49 +365,118 @@ func TestWatchSettlesCloneFoundAtStartup(t *testing.T) {
 }
 
 // Two configured roots can name one directory through a symlinked parent,
-// and the kernel gives both one watch descriptor. When the second comes back
-// after startup, events in that directory still reach the first root, whose
-// protected children and guidance are keyed by its own path, and never the
+// and the kernel gives both one watch descriptor. Whichever order they are
+// configured or come back in, the directory is watched under its own path,
+// the alias stays listed unwatched with why, and events never go to the
 // alias, which a retargeted link could make name another directory.
-func TestWatchReArmedAliasKeepsTheOtherRootsEvents(t *testing.T) {
+func TestWatchAliasOfAWatchedDirectoryStaysUnwatched(t *testing.T) {
+	for _, aliasFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("alias first %v", aliasFirst), func(t *testing.T) {
+			dir := t.TempDir()
+			root := filepath.Join(dir, "workspace")
+			if err := os.Mkdir(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(dir, "link")
+			alias := filepath.Join(link, "workspace")
+			roots := []string{root, alias}
+			if aliasFirst {
+				roots = []string{alias, root}
+				if err := os.Symlink(dir, link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w, err := openTopWatcher(roots)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = w.close() }()
+			if !aliasFirst {
+				// The alias comes back after startup.
+				if err := os.Symlink(dir, link); err != nil {
+					t.Fatal(err)
+				}
+				if armed, err := w.rearm(); err != nil || armed {
+					t.Fatalf("rearm = %v, %v; the alias of a watched directory must stay unwatched", armed, err)
+				}
+			}
+			if got := w.unwatched(); len(got) != 1 || got[0].Path != alias || got[0].Reason != "same directory as "+root {
+				t.Fatalf("unwatched = %+v, want only %s as the same directory as %s", got, alias, root)
+			}
+			if err := os.Mkdir(filepath.Join(root, "child"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			for {
+				event, err := w.next(ctx)
+				if err != nil {
+					t.Fatalf("child event never reached %s: %v", root, err)
+				}
+				if event.Name != "child" {
+					continue
+				}
+				if event.Root != root {
+					t.Fatalf("child event went to %s, want %s", event.Root, root)
+				}
+				break
+			}
+		})
+	}
+}
+
+// A root below a symlinked parent keeps naming its path when the link is
+// retargeted, but its watch still observes the old directory. The watcher
+// rebinds it to the directory it names now: events from the old directory
+// never reach it, and events from the new one do.
+func TestWatchRebindsARootBelowARetargetedLink(t *testing.T) {
 	dir := t.TempDir()
-	root := filepath.Join(dir, "workspace")
-	if err := os.Mkdir(root, 0700); err != nil {
-		t.Fatal(err)
+	before, after := filepath.Join(dir, "before"), filepath.Join(dir, "after")
+	for _, path := range []string{filepath.Join(before, "workspace"), filepath.Join(after, "workspace")} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	link := filepath.Join(dir, "link")
-	alias := filepath.Join(link, "workspace")
-	w, err := openTopWatcher([]string{root, alias})
+	if err := os.Symlink(before, link); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(link, "workspace")
+	w, err := openTopWatcher([]string{root})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = w.close() }()
-	if len(w.unwatched()) != 1 {
-		t.Fatalf("alias below a missing link should start unwatched: %+v", w.unwatched())
-	}
-	if err := os.Symlink(dir, link); err != nil {
+	// Retarget atomically, as a deploy switching a "current" link does.
+	staged := filepath.Join(dir, "link.new")
+	if err := os.Symlink(after, staged); err != nil {
 		t.Fatal(err)
 	}
-	if armed, err := w.rearm(); err != nil || !armed {
-		t.Fatalf("rearm = %v, %v; want the alias armed", armed, err)
-	}
-	if err := os.Mkdir(filepath.Join(root, "child"), 0700); err != nil {
+	if err := os.Rename(staged, link); err != nil {
 		t.Fatal(err)
 	}
+	w.retryAt = time.Time{}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if event, err := w.next(ctx); err != nil || !event.Rescan {
+		t.Fatalf("retargeted root: next = %+v, %v; want a rescan", event, err)
+	}
+	for _, path := range []string{filepath.Join(before, "workspace", "old"), filepath.Join(after, "workspace", "new")} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for {
 		event, err := w.next(ctx)
 		if err != nil {
-			t.Fatalf("child event never reached %s: %v", root, err)
+			t.Fatalf("event from the new directory never arrived: %v", err)
 		}
-		if event.Name != "child" {
-			continue
+		if event.Name == "old" {
+			t.Fatalf("event from the old directory reached %s", event.Root)
 		}
-		if event.Root != root {
-			t.Fatalf("child event went to %s, want the first armed root %s", event.Root, root)
+		if event.Name == "new" && event.Root == root {
+			break
 		}
-		break
 	}
 }
 

@@ -18,11 +18,9 @@ import (
 
 type topWatcher struct {
 	fd int
-	// roots maps a watch descriptor to the first configured path armed on
-	// it. Two roots can alias one directory (a symlinked parent) and the
-	// kernel gives both the same descriptor; a later alias never takes over
-	// an armed root's events, and a retargeted alias never inherits them.
-	roots   map[int32]string
+	// roots maps each watch descriptor to the one configured root armed on
+	// it and the directory it was armed on.
+	roots   map[int32]armedRoot
 	pending []watchEvent
 	buffer  []byte
 	// skipped lists the configured roots this watcher could not arm, each
@@ -31,9 +29,16 @@ type topWatcher struct {
 	retryAt time.Time
 }
 
+// armedRoot is a configured root and the directory its watch observes.
+type armedRoot struct {
+	path string
+	info os.FileInfo
+}
+
 // watchRearmInterval is how often the watcher retries a root it could not
-// arm. A root's parent is not watched, so nothing else tells it a missing
-// root came back.
+// arm and checks that every armed root still names the directory it
+// watches. A root's parent is not watched, so nothing else tells it a
+// missing root came back or a symlinked parent was retargeted.
 const watchRearmInterval = 5 * time.Second
 
 // openTopWatcher watches every root it can. A root that is missing,
@@ -52,31 +57,40 @@ func openTopWatcher(paths []string) (*topWatcher, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &topWatcher{fd: fd, roots: make(map[int32]string, len(paths)), buffer: make([]byte, 32*1024),
+	w := &topWatcher{fd: fd, roots: make(map[int32]armedRoot, len(paths)), buffer: make([]byte, 32*1024),
 		retryAt: time.Now().Add(watchRearmInterval)}
-	for _, path := range paths {
-		skip, err := w.tryArm(path)
-		if err != nil {
-			_ = unix.Close(fd)
-			return nil, err
-		}
-		if skip != nil {
-			w.skipped = append(w.skipped, *skip)
+	// A directory named by its own path arms first, so one also configured
+	// through a symlinked parent is watched under the path that keeps naming
+	// it if the link is retargeted.
+	for _, physical := range []bool{true, false} {
+		for _, path := range paths {
+			if resolved, err := filepath.EvalSymlinks(path); (err == nil && resolved == path) != physical {
+				continue
+			}
+			skip, err := w.tryArm(path)
+			if err != nil {
+				_ = unix.Close(fd)
+				return nil, err
+			}
+			if skip != nil {
+				w.skipped = append(w.skipped, *skip)
+			}
 		}
 	}
 	return w, nil
 }
 
-// arm adds a watch on one root directory, never following a symlink.
-func (w *topWatcher) arm(path string) error {
+// arm adds a watch on one root directory, never following a symlink, and
+// returns its descriptor and the directory it observes.
+func (w *topWatcher) arm(path string) (int32, os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	switch {
 	case err != nil:
-		return err
+		return 0, nil, err
 	case info.Mode()&os.ModeSymlink != 0:
-		return fmt.Errorf("symlink: %w", errNotDirectory)
+		return 0, nil, fmt.Errorf("symlink: %w", errNotDirectory)
 	case !info.IsDir():
-		return errNotDirectory
+		return 0, nil, errNotDirectory
 	}
 	mask := uint32(unix.IN_CREATE | unix.IN_DELETE | unix.IN_MOVED_FROM | unix.IN_MOVED_TO |
 		unix.IN_ATTRIB | unix.IN_CLOSE_WRITE | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF |
@@ -84,25 +98,49 @@ func (w *topWatcher) arm(path string) error {
 	wd, err := unix.InotifyAddWatch(w.fd, path, mask)
 	if err != nil {
 		// Replaced or removed since the Lstat, or a host limit.
-		return fmt.Errorf("inotify: %w", err)
+		return 0, nil, fmt.Errorf("inotify: %w", err)
 	}
-	if _, armed := w.roots[int32(wd)]; !armed {
-		w.roots[int32(wd)] = path
-	}
-	return nil
+	return int32(wd), info, nil
 }
 
 // tryArm arms one root. A root in a root state comes back as the skippedRoot
-// to keep, its reason without the path; a host fault is an error.
+// to keep, its reason without the path; a host fault is an error. A root
+// naming a directory another root already watches (a symlinked parent) is
+// skipped too: the kernel gives both one descriptor, and its events can only
+// be attributed to one path. Unwatched, its new paths still come from each
+// scan's delta, and the retry arms it once it names a directory of its own.
 func (w *topWatcher) tryArm(path string) (*skippedRoot, error) {
-	err := w.arm(path)
+	wd, info, err := w.arm(path)
 	switch {
 	case err == nil:
-		return nil, nil
 	case rootStateError(err):
 		return &skippedRoot{Path: path, Reason: rootCause(err)}, nil
+	default:
+		return nil, fmt.Errorf("watch root %s: %w", path, err)
 	}
-	return nil, fmt.Errorf("watch root %s: %w", path, err)
+	if owner, shared := w.roots[wd]; shared {
+		return &skippedRoot{Path: path, Reason: "same directory as " + owner.path}, nil
+	}
+	w.roots[wd] = armedRoot{path: path, info: info}
+	return nil, nil
+}
+
+// unbindStale drops every armed root whose path no longer names the
+// directory its watch observes, such as one below a retargeted symlink: the
+// descriptor would keep reporting the old directory under that path. The
+// root joins the skipped list for the retry to arm afresh. It reports
+// whether any root was dropped.
+func (w *topWatcher) unbindStale() bool {
+	dropped := false
+	for wd, root := range w.roots {
+		if info, err := os.Lstat(root.path); err == nil && os.SameFile(info, root.info) {
+			continue
+		}
+		delete(w.roots, wd)
+		w.skipped = append(w.skipped, skippedRoot{Path: root.path, Reason: "no longer names the directory it was watched on"})
+		dropped = true
+	}
+	return dropped
 }
 
 // rearm retries every skipped root. It reports whether any root came back;
@@ -152,16 +190,21 @@ func (w *topWatcher) next(ctx context.Context) (watchEvent, error) {
 		if err := ctx.Err(); err != nil {
 			return watchEvent{}, err
 		}
-		if len(w.skipped) != 0 && !time.Now().Before(w.retryAt) {
+		if !time.Now().Before(w.retryAt) {
 			w.retryAt = time.Now().Add(watchRearmInterval)
-			armed, err := w.rearm()
-			if err != nil {
-				return watchEvent{}, err
+			dropped := w.unbindStale()
+			armed := false
+			if len(w.skipped) != 0 {
+				var err error
+				if armed, err = w.rearm(); err != nil {
+					return watchEvent{}, err
+				}
 			}
-			if armed {
-				// A root came back, already armed. A rescan requests the
-				// full scan that sees what appeared there while it was
-				// unwatched, without reopening every other watch.
+			if dropped || armed {
+				// A root came back or was rebound, its watch already in
+				// place. A rescan requests the full scan that sees what
+				// changed there meanwhile, without reopening every other
+				// watch.
 				return watchEvent{Rescan: true}, nil
 			}
 		}
@@ -191,7 +234,7 @@ func (w *topWatcher) next(ctx context.Context) (watchEvent, error) {
 	}
 }
 
-func parseWatchEvents(data []byte, roots map[int32]string) ([]watchEvent, error) {
+func parseWatchEvents(data []byte, roots map[int32]armedRoot) ([]watchEvent, error) {
 	const header = 16 // struct inotify_event, before its variable-length name
 	var events []watchEvent
 	for len(data) > 0 {
@@ -206,12 +249,18 @@ func parseWatchEvents(data []byte, roots map[int32]string) ([]watchEvent, error)
 		}
 		name := strings.TrimRight(string(data[header:header+int(nameLen)]), "\x00")
 		data = data[header+int(nameLen):]
-		if mask&(unix.IN_Q_OVERFLOW|unix.IN_IGNORED|unix.IN_DELETE_SELF|unix.IN_MOVE_SELF) != 0 {
+		root, bound := roots[wd]
+		switch {
+		case mask&unix.IN_Q_OVERFLOW != 0:
 			events = append(events, watchEvent{Overflow: true})
-			continue
-		}
-		if root, ok := roots[wd]; ok && name != "" {
-			events = append(events, watchEvent{Root: root, Name: name})
+		case mask&(unix.IN_IGNORED|unix.IN_DELETE_SELF|unix.IN_MOVE_SELF) != 0:
+			// The end of a descriptor unbindStale already dropped says
+			// nothing about any root.
+			if bound {
+				events = append(events, watchEvent{Overflow: true})
+			}
+		case bound && name != "":
+			events = append(events, watchEvent{Root: root.path, Name: name})
 		}
 	}
 	return events, nil
