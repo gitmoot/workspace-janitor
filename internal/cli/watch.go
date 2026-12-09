@@ -297,8 +297,9 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 	gap := watchChangeGap
 	// Changes held back by the gap, and when they are due.
 	pendingChanged := map[string]bool{}
-	// Roots whose events around a change may be lost, kept until a complete
-	// scan compares them with baseline (reconcileWatch clears them then).
+	// Roots whose directory changed identity: true while the paths they
+	// hold are still to be reported, false once reported and only their
+	// baseline losses wait for a complete listing (reconcileWatch).
 	pendingRebound := map[string]bool{}
 	baseline := watchBaseline{}
 	pendingOverflow := false
@@ -469,10 +470,10 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		}
 		if overflow {
 			// The lost events may have deleted known paths in any root:
-			// every root is compared with its baseline, as a rebound one.
-			for root := range baseline {
-				pendingRebound[root] = true
-			}
+			// every scan compares each completely listed root with its
+			// baseline, so no root is marked rebound here. A rebound reports
+			// everything a root holds, which an overflow does not justify
+			// for a root whose directory never changed (#330 review).
 			// Re-arm before reconciliation: changes during the scan stay
 			// queued rather than falling into an unobserved gap.
 			_ = watcher.close()
@@ -669,9 +670,9 @@ type watchScan struct {
 	// merged, when not nil, receives the paths this scan reports from the
 	// scan delta rather than from an event.
 	merged map[string]bool
-	// rebound holds the roots whose events around a change may be lost;
-	// each baseline path of theirs that a complete scan no longer finds is
-	// reported absent, and the root is then removed from rebound.
+	// rebound holds the roots whose directory changed identity: true while
+	// the paths they hold are still to be reported, false once they were.
+	// Each stays until a complete listing of it resolves its baseline.
 	rebound map[string]bool
 	// baseline, when not nil, holds each root's top-level paths as the
 	// watcher's last complete scan found them; a complete scan replaces it.
@@ -765,6 +766,20 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 	for _, entry := range entries {
 		byPath[entry.Path] = entry
 	}
+	// flag puts a path in the report; discover also settles it, as a path
+	// found other than by an event may still be filling in.
+	flag := func(path string) {
+		if changed == nil {
+			changed = make(map[string]bool)
+		}
+		changed[path] = true
+	}
+	discover := func(path string) {
+		flag(path)
+		if req.merged != nil {
+			req.merged[path] = true
+		}
+	}
 	if req.baseline != nil {
 		// One index of the configured roots, to group their direct children.
 		top := make(map[string][]string, len(scan.Roots))
@@ -776,12 +791,6 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 				top[filepath.Dir(entry.Path)] = append(children, entry.Path)
 			}
 		}
-		addChanged := func(path string) {
-			if changed == nil {
-				changed = make(map[string]bool)
-			}
-			changed[path] = true
-		}
 		for _, root := range scan.Roots {
 			// Every complete listing is compared with the root's baseline
 			// before replacing it, flagged or not: a root replaced or moved
@@ -791,30 +800,29 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 			// as unknown and stays pending; another incomplete root keeps
 			// its baseline and claims nothing.
 			listed := listedRoots[root]
-			if listed || req.rebound[root] {
+			owed, rebound := req.rebound[root]
+			if listed || rebound {
 				for _, path := range req.baseline[root] {
 					if _, ok := byPath[path]; !ok {
-						addChanged(path)
+						flag(path)
 					}
 				}
 			}
-			if !listed {
-				continue
-			}
-			if req.rebound[root] {
+			if owed {
 				// The root's directory changed identity and the names queued
-				// around it were dropped: whatever it holds now is reported
-				// and settles like a path an event named, as no per-name
-				// event can say which of these changed (#328 review).
+				// around it were dropped: whatever this scan found in it is
+				// reported and settles, once per rebound and complete listing
+				// or not, as no per-name event can say which of these
+				// changed (#328, #330 reviews).
 				for _, path := range top[root] {
-					addChanged(path)
-					if req.merged != nil {
-						req.merged[path] = true
-					}
+					discover(path)
 				}
-				delete(req.rebound, root)
+				req.rebound[root] = false
 			}
-			req.baseline[root] = top[root]
+			if listed {
+				delete(req.rebound, root)
+				req.baseline[root] = top[root]
+			}
 		}
 	}
 	if overflow || len(req.unwatched) != 0 {
@@ -823,19 +831,13 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 		// A root the watcher could not arm delivers no events at all, so
 		// its delta is merged on every scan; otherwise a scan run for an
 		// unrelated event would record a new path there unreported.
-		if changed == nil {
-			changed = make(map[string]bool)
-		}
 		for _, entry := range entries {
 			if !overflow && !withinUnwatched(entry.Path, req.unwatched) {
 				continue
 			}
 			for _, evidence := range entry.Evidence {
 				if evidence.Signal == "new_since_prior_scan" {
-					changed[entry.Path] = true
-					if req.merged != nil {
-						req.merged[entry.Path] = true
-					}
+					discover(entry.Path)
 					break
 				}
 			}
