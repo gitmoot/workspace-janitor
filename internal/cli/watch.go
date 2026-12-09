@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"syscall"
@@ -148,6 +149,12 @@ type watchEvent struct {
 	Root     string
 	Name     string
 	Overflow bool
+	// Uncertain marks a name from a watch not confirmed to observe the
+	// root's current directory (retired, or found stale with the name
+	// queued): it may come from a directory the root no longer names. Such
+	// a name only asks whether root/name went away; a present path gets no
+	// guidance or settle revisit from it alone (#320 round-6 review).
+	Uncertain bool
 	// Rescan requests a full reconciliation without reopening the watcher:
 	// a root came back, was rebound or became scannable, any watch it has
 	// already armed.
@@ -312,8 +319,8 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		for path := range settling {
 			changed[path] = true
 		}
-		for path := range pendingChanged {
-			changed[path] = true
+		for path, certain := range pendingChanged {
+			changed[path] = changed[path] || certain
 		}
 		// Paths a scan reports from its delta, not from an event, settle
 		// like any other: a clone found that way may still lack its .git.
@@ -340,7 +347,10 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		for path := range merged {
 			pendingChanged[path] = true
 		}
-		for path := range pendingChanged {
+		for path, certain := range pendingChanged {
+			if !certain {
+				continue
+			}
 			if info, err := os.Lstat(path); err == nil && info.IsDir() {
 				pendingSettle[path] = true
 				settleAt = now.Add(max(watchSettleDelay, gap))
@@ -437,7 +447,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 			if changed == nil {
 				changed = make(map[string]bool)
 			}
-			changed[path] = true
+			changed[path] = changed[path] || !event.Uncertain
 			return nil
 		}
 		overflow, rescan := first.Overflow, first.Rescan
@@ -492,8 +502,8 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		if !overflow && !rescan && len(changed) == 0 {
 			continue
 		}
-		for path := range changed {
-			pendingChanged[path] = true
+		for path, certain := range changed {
+			pendingChanged[path] = pendingChanged[path] || certain
 		}
 		pendingOverflow = pendingOverflow || overflow || rescan
 		// Held-back changes wait out the gap from the last scan.
@@ -657,7 +667,9 @@ func emitDeferredWatch(e *env, due time.Time) error {
 // watchScan is one reconciliation request.
 type watchScan struct {
 	reason string
-	// changed holds the paths events reported.
+	// changed holds the paths events reported: true for a name from a
+	// watch on the root's current directory, false for an uncertain one
+	// (watchEvent.Uncertain), reported only if the path is absent.
 	changed map[string]bool
 	// revisit holds the directories this scan revisits after they settled.
 	revisit  map[string]bool
@@ -734,6 +746,8 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 	}
 	report.DiskAlerts = alerts
 	filesystemComplete := true
+	// listedRoots marks each root whose own top-level listing is complete.
+	listedRoots := map[string]bool{}
 	for _, collector := range scan.Collectors {
 		switch collector.Name {
 		case collect.CollectorFilesystem, collect.CollectorGit, collect.CollectorProcesses, collect.CollectorServices:
@@ -741,41 +755,56 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 		default:
 			report.Incomplete = report.Incomplete || collector.Status == core.CollectorPartial || collector.Status == core.CollectorFailed
 		}
-		if collector.Name == collect.CollectorFilesystem && collector.Status != core.CollectorRan {
-			filesystemComplete = false
+		if collector.Name != collect.CollectorFilesystem {
+			continue
 		}
+		filesystemComplete = collector.Status == core.CollectorRan
+		if collector.Status == core.CollectorRan || collector.Status == core.CollectorPartial {
+			for _, root := range scan.Roots {
+				listedRoots[root] = !slices.Contains(collector.IncompleteRoots, root)
+			}
+		}
+	}
+	// absenceObserved reports whether a path missing from this scan is
+	// observed absent: its root's listing is complete, whatever happened
+	// in other roots (#322). A path below the top level needs the whole walk.
+	absenceObserved := func(path string) bool {
+		listed, ok := listedRoots[filepath.Dir(path)]
+		return filesystemComplete || ok && listed
 	}
 	byPath := make(map[string]core.Entry, len(entries))
 	for _, entry := range entries {
 		byPath[entry.Path] = entry
 	}
 	if req.baseline != nil {
-		// A rebound root's events around the change may be lost; what its
-		// baseline held and this scan does not find went away then, or is
-		// unknown while the filesystem walk is incomplete.
-		for root := range req.rebound {
-			for _, path := range req.baseline[root] {
-				if _, ok := byPath[path]; !ok {
-					if changed == nil {
-						changed = make(map[string]bool)
-					}
-					changed[path] = true
-				}
+		top := make(map[string][]string, len(scan.Roots))
+		for _, entry := range entries {
+			if root := filepath.Dir(entry.Path); slices.Contains(scan.Roots, root) {
+				top[root] = append(top[root], entry.Path)
 			}
 		}
-		// Only a complete walk resolves a rebound root and replaces the
-		// baseline (#322).
-		if filesystemComplete {
-			clear(req.rebound)
-			roots := make(map[string]bool, len(scan.Roots))
-			for _, root := range scan.Roots {
-				roots[root] = true
-			}
-			clear(req.baseline)
-			for _, entry := range entries {
-				if root := filepath.Dir(entry.Path); roots[root] {
-					req.baseline[root] = append(req.baseline[root], entry.Path)
+		for _, root := range scan.Roots {
+			// Every complete listing is compared with the root's baseline
+			// before replacing it, flagged or not: a root replaced or moved
+			// aside whole gives no event per child, and a scan may see it
+			// before the watcher reads the root's own event (#320 round 6).
+			// A rebound root whose listing is incomplete reports its losses
+			// as unknown and stays pending; another incomplete root keeps
+			// its baseline and claims nothing.
+			listed := listedRoots[root]
+			if listed || req.rebound[root] {
+				for _, path := range req.baseline[root] {
+					if _, ok := byPath[path]; !ok {
+						if changed == nil {
+							changed = make(map[string]bool)
+						}
+						changed[path] = true
+					}
 				}
+			}
+			if listed {
+				req.baseline[root] = top[root]
+				delete(req.rebound, root)
 			}
 		}
 	}
@@ -812,8 +841,12 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 		guidance := watchGuidance{Path: path}
 		entry, ok := byPath[path]
 		if !ok {
-			guidance.ObservedAbsent = filesystemComplete
-			guidance.Unknown = !filesystemComplete
+			guidance.ObservedAbsent = absenceObserved(path)
+			guidance.Unknown = !guidance.ObservedAbsent
+		} else if !changed[path] {
+			// An uncertain name of a present path: nothing was observed
+			// in the directory the root names.
+			continue
 		} else {
 			class := plan.Classify(entry, policy)
 			guidance.Class = class.Class

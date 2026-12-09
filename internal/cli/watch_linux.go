@@ -162,27 +162,27 @@ func (w *topWatcher) unbindStale() {
 	}
 }
 
-// unbind ends wd and removes its kernel watch, which still exists.
+// unbind ends wd and removes its kernel watch, which still exists. Until
+// its IN_IGNORED arrives, the names the descriptor still has queued stay
+// credited to the root as uncertain: a name is only a hint of which path to
+// check, and the scan establishes each one's real state. Such a name can
+// only report its path absent, which it then truly is; dropping it would
+// lose a deletion no scan can see afterwards (#320 reviews, rounds 2-5).
 func (w *topWatcher) unbind(wd int32) {
+	path := w.roots[wd].path
 	w.end(wd)
+	w.retired[wd] = path
 	// EINVAL: the kernel removed it meanwhile, its IN_IGNORED queued.
 	_, _ = unix.InotifyRmWatch(w.fd, uint32(wd))
 	w.retryAt = time.Time{}
 }
 
-// end unbinds wd. The names its descriptor still has queued stay credited to
-// the root until IN_IGNORED: a name is only a hint of which path to check,
-// and the scan establishes each one's real state. Crediting a name that came
-// from the directory the root named before a move at worst checks a path
-// the root never had, which is then truly absent; dropping it would lose a
-// deletion no scan can see afterwards (#320 reviews, rounds 2-5). The root
-// joins the skipped list with no cause, for the rearm that follows to arm
-// afresh or explain, and joins rebound, so the rescan compares its baseline
-// with the directory it names now.
+// end unbinds wd. The root joins the skipped list with no cause, for the
+// rearm that follows to arm afresh or explain, and joins rebound, so the
+// rescan compares its baseline with the directory it names now.
 func (w *topWatcher) end(wd int32) {
 	root := w.roots[wd]
 	delete(w.roots, wd)
-	w.retired[wd] = root.path
 	w.skipped = append(w.skipped, skippedRoot{Path: root.path})
 	w.rebound = append(w.rebound, root.path)
 }
@@ -333,6 +333,9 @@ func (w *topWatcher) parse(data []byte) error {
 			}
 		case name == "":
 		default:
+			// A retired descriptor's names, and the name that shows a bound
+			// one stale, may come from a directory the root no longer names.
+			uncertain := !bound
 			if bound && !current[wd] {
 				if root.current() {
 					if current == nil {
@@ -341,9 +344,10 @@ func (w *topWatcher) parse(data []byte) error {
 					current[wd] = true
 				} else {
 					w.unbind(wd)
+					uncertain = true
 				}
 			}
-			w.pending = append(w.pending, watchEvent{Root: path, Name: name})
+			w.pending = append(w.pending, watchEvent{Root: path, Name: name, Uncertain: uncertain})
 		}
 	}
 	return nil

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -209,6 +210,27 @@ func TestDirectoryListingBoundIsReported(t *testing.T) {
 		if !hasSignal(entry, "unknown:directory_truncated") {
 			t.Errorf("%s does not record that its sibling listing was truncated", entry.Path)
 		}
+	}
+}
+
+// Only a gap in a root's own listing makes that root incomplete: the watch
+// trusts every other root's listing to establish absence (#322).
+func TestFilesystemReportNamesRootsWithIncompleteListings(t *testing.T) {
+	base := t.TempDir()
+	truncated, small, deep := mustMkdir(t, filepath.Join(base, "truncated")), mustMkdir(t, filepath.Join(base, "small")), mustMkdir(t, filepath.Join(base, "deep"))
+	missing := filepath.Join(base, "missing")
+	for _, name := range []string{"a", "b", "c", "d"} {
+		mustWrite(t, filepath.Join(truncated, name), name)
+		mustWrite(t, filepath.Join(deep, "sub", name), name)
+	}
+	mustWrite(t, filepath.Join(small, "a"), "a")
+	opts := fixtureOptions(base)
+	opts.Roots = []RootSpec{{Path: truncated, MaxDepth: 1}, {Path: small, MaxDepth: 1}, {Path: deep, MaxDepth: 2}, {Path: missing, MaxDepth: 1}}
+	opts.Limits.MaxDirEntries = 3
+
+	report := reportFor(t, run(t, opts), CollectorFilesystem)
+	if want := []string{missing, truncated}; !slices.Equal(report.IncompleteRoots, want) {
+		t.Fatalf("incomplete roots = %v, want %v", report.IncompleteRoots, want)
 	}
 }
 
