@@ -121,10 +121,20 @@ func runWatch(ctx context.Context, e *env, args []string) error {
 			return nil, err
 		}
 		for _, root := range watcher.unwatched() {
-			fmt.Fprintf(e.stderr, "janitor: watch root %s skipped (%s); not watched until it comes back\n", root.Path, root.Reason)
+			fmt.Fprintf(e.stderr, "janitor: watch root %s not watched (%s); scans still cover it\n", root.Path, root.Reason)
 		}
 		return watcher, nil
 	}, watchChurnInterval)
+}
+
+// watchEvent is one top-level change in a watched root.
+type watchEvent struct {
+	Root     string
+	Name     string
+	Overflow bool
+	// Rescan requests a full reconciliation without reopening the watcher:
+	// a skipped root came back and its watch is already armed.
+	Rescan bool
 }
 
 type eventWatcher interface {
@@ -439,6 +449,10 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 			watcher = rearmed
 			protected = newProtectedWatchDirs(policy)
 		}
+		// A rescan keeps the protected snapshot. A child of a root that came
+		// back has no identity yet, so its first touch costs one scan; a
+		// snapshot taken now could absorb a replacement already queued since
+		// the re-arm and suppress it as churn (review of #316).
 		if !overflow && !rescan && len(changed) == 0 {
 			continue
 		}

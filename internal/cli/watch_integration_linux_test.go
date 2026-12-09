@@ -363,6 +363,200 @@ func TestWatchSettlesCloneFoundAtStartup(t *testing.T) {
 	}
 }
 
+// Two configured roots can name one directory through a symlinked parent,
+// and the kernel gives both one watch descriptor. Whichever order they are
+// configured or come back in, the directory is watched under its own path,
+// the alias stays listed unwatched with why, and events never go to the
+// alias, which a retargeted link could make name another directory.
+func TestWatchAliasOfAWatchedDirectoryStaysUnwatched(t *testing.T) {
+	for _, order := range []string{"alias returns", "alias first", "both return, alias first"} {
+		t.Run(order, func(t *testing.T) {
+			dir := t.TempDir()
+			root := filepath.Join(dir, "workspace")
+			link := filepath.Join(dir, "link")
+			alias := filepath.Join(link, "workspace")
+			roots := []string{root, alias}
+			if order != "alias returns" {
+				roots = []string{alias, root}
+				if err := os.Symlink(dir, link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if order != "both return, alias first" {
+				if err := os.Mkdir(root, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w, err := openTopWatcher(roots)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = w.close() }()
+			switch order {
+			case "alias returns":
+				if err := os.Symlink(dir, link); err != nil {
+					t.Fatal(err)
+				}
+				if changed, err := w.rearm(); err != nil || changed {
+					t.Fatalf("rearm = %v, %v; the alias of a watched directory must stay unwatched", changed, err)
+				}
+			case "both return, alias first":
+				// Both roots were skipped at startup and are retried in
+				// configuration order, the alias first.
+				if err := os.Mkdir(root, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if changed, err := w.rearm(); err != nil || !changed {
+					t.Fatalf("rearm = %v, %v; want the returned directory armed", changed, err)
+				}
+			}
+			if got := w.unwatched(); len(got) != 1 || got[0].Path != alias || got[0].Reason != "same directory as "+root {
+				t.Fatalf("unwatched = %+v, want only %s as the same directory as %s", got, alias, root)
+			}
+			if err := os.Mkdir(filepath.Join(root, "child"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			for {
+				event, err := w.next(ctx)
+				if err != nil {
+					t.Fatalf("child event never reached %s: %v", root, err)
+				}
+				if event.Name != "child" {
+					continue
+				}
+				if event.Root != root {
+					t.Fatalf("child event went to %s, want %s", event.Root, root)
+				}
+				break
+			}
+		})
+	}
+}
+
+// A root below a symlinked parent keeps naming its path when the link is
+// retargeted, but its watch still observes the old directory. The watcher
+// rebinds it to the directory it names now: events from the old directory
+// never reach it, and events from the new one do.
+func TestWatchRebindsARootBelowARetargetedLink(t *testing.T) {
+	dir := t.TempDir()
+	before, after := filepath.Join(dir, "before"), filepath.Join(dir, "after")
+	for _, path := range []string{filepath.Join(before, "workspace"), filepath.Join(after, "workspace")} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(before, link); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(link, "workspace")
+	w, err := openTopWatcher([]string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.close() }()
+	// Retarget atomically, as a deploy switching a "current" link does.
+	staged := filepath.Join(dir, "link.new")
+	if err := os.Symlink(after, staged); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(staged, link); err != nil {
+		t.Fatal(err)
+	}
+	w.retryAt = time.Time{}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if event, err := w.next(ctx); err != nil || !event.Rescan {
+		t.Fatalf("retargeted root: next = %+v, %v; want a rescan", event, err)
+	}
+	for _, path := range []string{filepath.Join(before, "workspace", "old"), filepath.Join(after, "workspace", "new")} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for {
+		event, err := w.next(ctx)
+		if err != nil {
+			t.Fatalf("event from the new directory never arrived: %v", err)
+		}
+		if event.Name == "old" {
+			t.Fatalf("event from the old directory reached %s", event.Root)
+		}
+		if event.Name == "new" && event.Root == root {
+			break
+		}
+	}
+}
+
+// A skipped root that comes back must not cost the other roots their queued
+// events: reopening the watcher would discard them, and the full scan after
+// it reports only new paths, never a known one that went away (post-merge
+// review of #307, P1).
+func TestWatchKeepsQueuedDeletionWhenAnotherRootReturns(t *testing.T) {
+	f, root, _ := watchFixture(t)
+	late := filepath.Join(f.home, "late")
+	f.writePolicy(t, "roots:\n  - path: "+root+"\n  - path: "+late+"\ncollectors:\n  git: false\n  processes: false\n  services: false\nprevention:\n  min_free_percent: 0\n  min_free_bytes: 0\n")
+	known := filepath.Join(root, "known")
+	if err := os.Mkdir(known, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := f.run(t, "scan"); code != ExitOK {
+		t.Fatalf("prior scan exited %d: %s", code, stderr)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := &watchSink{reports: make(chan watchReport, 16)}
+	e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
+	paths, err := e.resolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := e.loadPolicy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	opens := 0
+	open := func() (eventWatcher, error) {
+		opens++
+		w, err := openTopWatcher([]string{root, late})
+		if err != nil || opens > 1 {
+			return w, err
+		}
+		// The deletion waits unread in the descriptor when the missing root
+		// comes back on the very first retry.
+		if err := os.Mkdir(late, 0700); err != nil {
+			t.Error(err)
+		}
+		if err := os.Remove(known); err != nil {
+			t.Error(err)
+		}
+		w.retryAt = time.Time{}
+		return w, nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- watchLoop(ctx, e, paths, policy, open, watchChurnInterval) }()
+	deadline := time.After(10 * time.Second)
+	for {
+		var report watchReport
+		select {
+		case report = <-sink.reports:
+		case err := <-done:
+			t.Fatalf("watch loop exited: %v", err)
+		case <-deadline:
+			t.Fatalf("deletion of %s was never reported", known)
+		}
+		if slices.ContainsFunc(report.Paths, func(g watchGuidance) bool { return g.Path == known && g.ObservedAbsent }) {
+			break
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWatchGuidesCloneBuiltInsideRootAfterSettlement(t *testing.T) {
 	f, root, canonical := watchFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
