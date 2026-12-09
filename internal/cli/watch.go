@@ -149,19 +149,13 @@ type watchEvent struct {
 	Root     string
 	Name     string
 	Overflow bool
-	// Uncertain marks a name from a watch not confirmed to observe the
-	// root's current directory (retired, or found stale with the name
-	// queued): it may come from a directory the root no longer names. Such
-	// a name only asks whether root/name went away; a present path gets no
-	// guidance or settle revisit from it alone (#320 round-6 review).
-	Uncertain bool
 	// Rescan requests a full reconciliation without reopening the watcher:
 	// a root came back, was rebound or became scannable, any watch it has
 	// already armed.
 	Rescan bool
 	// Rebound lists the roots whose watch ended or went stale before this
-	// rescan. Events around the change may be lost with the old watch, so
-	// the rescan also reports what their baseline lost.
+	// rescan. Their queued names were dropped, so the rescan reconciles
+	// each of them whole.
 	Rebound []string
 }
 
@@ -319,8 +313,8 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		for path := range settling {
 			changed[path] = true
 		}
-		for path, certain := range pendingChanged {
-			changed[path] = changed[path] || certain
+		for path := range pendingChanged {
+			changed[path] = true
 		}
 		// Paths a scan reports from its delta, not from an event, settle
 		// like any other: a clone found that way may still lack its .git.
@@ -347,10 +341,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		for path := range merged {
 			pendingChanged[path] = true
 		}
-		for path, certain := range pendingChanged {
-			if !certain {
-				continue
-			}
+		for path := range pendingChanged {
 			if info, err := os.Lstat(path); err == nil && info.IsDir() {
 				pendingSettle[path] = true
 				settleAt = now.Add(max(watchSettleDelay, gap))
@@ -447,7 +438,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 			if changed == nil {
 				changed = make(map[string]bool)
 			}
-			changed[path] = changed[path] || !event.Uncertain
+			changed[path] = true
 			return nil
 		}
 		overflow, rescan := first.Overflow, first.Rescan
@@ -502,8 +493,8 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		if !overflow && !rescan && len(changed) == 0 {
 			continue
 		}
-		for path, certain := range changed {
-			pendingChanged[path] = pendingChanged[path] || certain
+		for path := range changed {
+			pendingChanged[path] = true
 		}
 		pendingOverflow = pendingOverflow || overflow || rescan
 		// Held-back changes wait out the gap from the last scan.
@@ -667,9 +658,7 @@ func emitDeferredWatch(e *env, due time.Time) error {
 // watchScan is one reconciliation request.
 type watchScan struct {
 	reason string
-	// changed holds the paths events reported: true for a name from a
-	// watch on the root's current directory, false for an uncertain one
-	// (watchEvent.Uncertain), reported only if the path is absent.
+	// changed holds the paths events reported.
 	changed map[string]bool
 	// revisit holds the directories this scan revisits after they settled.
 	revisit  map[string]bool
@@ -777,11 +766,21 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 		byPath[entry.Path] = entry
 	}
 	if req.baseline != nil {
+		// One index of the configured roots, to group their direct children.
 		top := make(map[string][]string, len(scan.Roots))
+		for _, root := range scan.Roots {
+			top[root] = nil
+		}
 		for _, entry := range entries {
-			if root := filepath.Dir(entry.Path); slices.Contains(scan.Roots, root) {
-				top[root] = append(top[root], entry.Path)
+			if children, ok := top[filepath.Dir(entry.Path)]; ok {
+				top[filepath.Dir(entry.Path)] = append(children, entry.Path)
 			}
+		}
+		addChanged := func(path string) {
+			if changed == nil {
+				changed = make(map[string]bool)
+			}
+			changed[path] = true
 		}
 		for _, root := range scan.Roots {
 			// Every complete listing is compared with the root's baseline
@@ -795,17 +794,27 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 			if listed || req.rebound[root] {
 				for _, path := range req.baseline[root] {
 					if _, ok := byPath[path]; !ok {
-						if changed == nil {
-							changed = make(map[string]bool)
-						}
-						changed[path] = true
+						addChanged(path)
 					}
 				}
 			}
-			if listed {
-				req.baseline[root] = top[root]
+			if !listed {
+				continue
+			}
+			if req.rebound[root] {
+				// The root's directory changed identity and the names queued
+				// around it were dropped: whatever it holds now is reported
+				// and settles like a path an event named, as no per-name
+				// event can say which of these changed (#328 review).
+				for _, path := range top[root] {
+					addChanged(path)
+					if req.merged != nil {
+						req.merged[path] = true
+					}
+				}
 				delete(req.rebound, root)
 			}
+			req.baseline[root] = top[root]
 		}
 	}
 	if overflow || len(req.unwatched) != 0 {
@@ -843,10 +852,6 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 		if !ok {
 			guidance.ObservedAbsent = absenceObserved(path)
 			guidance.Unknown = !guidance.ObservedAbsent
-		} else if !changed[path] {
-			// An uncertain name of a present path: nothing was observed
-			// in the directory the root names.
-			continue
 		} else {
 			class := plan.Classify(entry, policy)
 			guidance.Class = class.Class

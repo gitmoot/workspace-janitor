@@ -22,12 +22,9 @@ type topWatcher struct {
 	// it and the directory it was armed on.
 	roots map[int32]armedRoot
 	// rebound lists the roots whose watch ended or went stale since the
-	// last rescan. Their events around the change may be lost, so the
-	// rescan also compares each one's baseline with what it finds.
+	// last rescan. No name queued around such a change can be attributed
+	// to one directory, so the rescan reconciles each of these roots whole.
 	rebound []string
-	// retired maps each descriptor this watcher unbound, until the kernel
-	// confirms its end with IN_IGNORED, to the root it was armed for.
-	retired map[int32]string
 	pending []watchEvent
 	buffer  []byte
 	// skipped lists the configured roots this watcher could not arm, each
@@ -71,7 +68,7 @@ func openTopWatcher(paths []string) (*topWatcher, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &topWatcher{fd: fd, roots: make(map[int32]armedRoot, len(paths)), retired: make(map[int32]string),
+	w := &topWatcher{fd: fd, roots: make(map[int32]armedRoot, len(paths)),
 		buffer: make([]byte, 32*1024), retryAt: time.Now().Add(watchRearmInterval)}
 	for _, path := range paths {
 		skip, _, err := w.tryArm(path)
@@ -162,24 +159,22 @@ func (w *topWatcher) unbindStale() {
 	}
 }
 
-// unbind ends wd and removes its kernel watch, which still exists. Until
-// its IN_IGNORED arrives, the names the descriptor still has queued stay
-// credited to the root as uncertain: a name is only a hint of which path to
-// check, and the scan establishes each one's real state. Such a name can
-// only report its path absent, which it then truly is; dropping it would
-// lose a deletion no scan can see afterwards (#320 reviews, rounds 2-5).
+// unbind ends wd and removes its kernel watch, which still exists.
 func (w *topWatcher) unbind(wd int32) {
-	path := w.roots[wd].path
 	w.end(wd)
-	w.retired[wd] = path
 	// EINVAL: the kernel removed it meanwhile, its IN_IGNORED queued.
 	_, _ = unix.InotifyRmWatch(w.fd, uint32(wd))
 	w.retryAt = time.Time{}
 }
 
-// end unbinds wd. The root joins the skipped list with no cause, for the
-// rearm that follows to arm afresh or explain, and joins rebound, so the
-// rescan compares its baseline with the directory it names now.
+// end unbinds wd. Whatever its descriptor still has queued is dropped: a
+// name queued around the change may come from the directory the root named
+// or from the one it names now, and no event says which. Neither keeping
+// such names as hints nor narrowing what they may claim survived review
+// (#320 rounds 2-6, #328): the root is instead reconciled whole. It joins
+// the skipped list with no cause, for the rearm that follows to arm afresh
+// or explain, and joins rebound, so the rescan reports everything it now
+// holds and everything its baseline lost (reconcileWatch).
 func (w *topWatcher) end(wd int32) {
 	root := w.roots[wd]
 	delete(w.roots, wd)
@@ -297,7 +292,8 @@ func (w *topWatcher) parse(data []byte) error {
 	const header = 16 // struct inotify_event, before its variable-length name
 	// The roots this batch confirmed still name their directory. A renamed
 	// ancestor or retargeted parent link gives the root no event of its
-	// own; the first name after one unbinds the root for a prompt rebind.
+	// own; the first name after one unbinds the root, whose rescan then
+	// reconciles it whole.
 	var current map[int32]bool
 	for len(data) > 0 {
 		if len(data) < header {
@@ -312,42 +308,26 @@ func (w *topWatcher) parse(data []byte) error {
 		name := strings.TrimRight(string(data[header:header+int(nameLen)]), "\x00")
 		data = data[header+int(nameLen):]
 		root, bound := w.roots[wd]
-		path := root.path
-		if !bound {
-			path = w.retired[wd]
-		}
 		switch {
 		case mask&unix.IN_Q_OVERFLOW != 0:
 			w.pending = append(w.pending, watchEvent{Overflow: true})
+		case !bound:
+			// An unbound descriptor: its root is reconciled whole.
 		case mask&unix.IN_IGNORED != 0:
-			// The kernel removed the watch; nothing more comes from wd.
-			if bound {
-				w.end(wd)
-				w.retryAt = time.Time{}
-			}
-			delete(w.retired, wd)
-		case path == "":
+			// The kernel already removed the watch.
+			w.end(wd)
+			w.retryAt = time.Time{}
 		case mask&(unix.IN_DELETE_SELF|unix.IN_MOVE_SELF) != 0:
-			if bound {
-				w.unbind(wd)
-			}
+			w.unbind(wd)
 		case name == "":
+		case !current[wd] && !root.current():
+			w.unbind(wd)
 		default:
-			// A retired descriptor's names, and the name that shows a bound
-			// one stale, may come from a directory the root no longer names.
-			uncertain := !bound
-			if bound && !current[wd] {
-				if root.current() {
-					if current == nil {
-						current = make(map[int32]bool)
-					}
-					current[wd] = true
-				} else {
-					w.unbind(wd)
-					uncertain = true
-				}
+			if current == nil {
+				current = make(map[int32]bool)
 			}
-			w.pending = append(w.pending, watchEvent{Root: path, Name: name, Uncertain: uncertain})
+			current[wd] = true
+			w.pending = append(w.pending, watchEvent{Root: root.path, Name: name})
 		}
 	}
 	return nil
