@@ -21,7 +21,7 @@ import (
 // depth. It reads no file contents, follows no symlink unless the root
 // permits it, and never leaves the root's filesystem unless the root permits
 // that either.
-func collectFilesystem(ctx context.Context, opts *Options, now time.Time) ([]core.Entry, []core.CollectorReport) {
+func collectFilesystem(ctx context.Context, opts *Options, now time.Time) ([]core.Entry, []core.CollectorReport, bool) {
 	report := core.CollectorReport{Name: CollectorFilesystem, Status: core.CollectorRan}
 	var (
 		entries []core.Entry
@@ -59,6 +59,10 @@ func collectFilesystem(ctx context.Context, opts *Options, now time.Time) ([]cor
 		}
 	}
 
+	// Every walk-level gap (a root that could not be listed, a truncated
+	// listing, the entry limit, cancellation) adds a detail; an entry that
+	// could not be fully observed records its unknown on that entry alone.
+	listed := len(details) == 0
 	report.Recorded = len(entries)
 	if report.Unknowns > 0 && report.Status == core.CollectorRan {
 		report.Status = core.CollectorPartial
@@ -70,7 +74,7 @@ func collectFilesystem(ctx context.Context, opts *Options, now time.Time) ([]cor
 	if report.Detail == "" {
 		report.Detail = fmt.Sprintf("%d root(s), lstat metadata only", len(opts.Roots))
 	}
-	return entries, []core.CollectorReport{report}
+	return entries, []core.CollectorReport{report}, listed
 }
 
 // metadataWalk carries the bounds and bookkeeping of one root's walk.

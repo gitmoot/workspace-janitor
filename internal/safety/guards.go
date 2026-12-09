@@ -30,15 +30,16 @@ func guardCollectedProtections(in Input) []core.Protection {
 func guardUnknownEvidence(in Input) []core.Protection {
 	var out []core.Protection
 	for _, evidence := range in.Entry.Evidence {
-		if !strings.HasPrefix(evidence.Signal, "unknown:") {
+		if !evidence.Unknown() {
 			continue
 		}
+		signal := strings.TrimPrefix(evidence.Signal, core.UnknownSignalPrefix)
 		detail := evidence.Detail
 		if detail == "" {
-			detail = strings.TrimPrefix(evidence.Signal, "unknown:")
+			detail = signal
 		}
 		out = append(out, protect(core.ProtectCollectorFailure, evidence.Source,
-			fmt.Sprintf("unresolved observation %q: %s", strings.TrimPrefix(evidence.Signal, "unknown:"), detail)))
+			fmt.Sprintf("unresolved observation %q: %s", signal, detail)))
 	}
 	return out
 }

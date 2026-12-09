@@ -204,6 +204,14 @@ type Evidence struct {
 	ObservedAt time.Time      `json:"observed_at"`
 }
 
+// UnknownSignalPrefix starts the signal of evidence a collector could not
+// observe.
+const UnknownSignalPrefix = "unknown:"
+
+// Unknown reports whether e records something a collector could not
+// observe; unknown state is never absence of risk.
+func (e Evidence) Unknown() bool { return strings.HasPrefix(e.Signal, UnknownSignalPrefix) }
+
 // Validate checks a single evidence record.
 func (e Evidence) Validate(field string) FieldErrors {
 	var errs FieldErrors
