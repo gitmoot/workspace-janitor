@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"sync"
 	"syscall"
@@ -268,9 +267,6 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 	// Snapshot protected directory identities before the startup scan. Events
 	// queued during reconciliation still expose new, removed or replaced paths.
 	protected := newProtectedWatchDirs(policy)
-	// The roots this watcher has not armed; a rescan event means some of
-	// them came back.
-	unwatched := watcher.unwatched()
 	// Directories awaiting their settle revisit.
 	pendingSettle := map[string]bool{}
 	var settleAt, churnAt time.Time
@@ -393,21 +389,6 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		}
 		var changed map[string]bool
 		add := func(event watchEvent) error {
-			if event.Rescan {
-				// Protected children of a root that came back were
-				// snapshotted while it was missing. Snapshot them before
-				// any of their events is judged; healthy roots keep theirs
-				// (#315).
-				still := watcher.unwatched()
-				recovered := make(map[string]bool, len(unwatched))
-				for _, root := range unwatched {
-					if !slices.ContainsFunc(still, func(s skippedRoot) bool { return s.Path == root.Path }) {
-						recovered[root.Path] = true
-					}
-				}
-				protected.snapshot(recovered)
-				unwatched = still
-			}
 			if event.Name == "" {
 				return nil
 			}
@@ -466,7 +447,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 					watchScan{reason: "change", changed: changed, overflow: true, deferred: deferred}))
 			}
 			watcher = rearmed
-			protected, unwatched = newProtectedWatchDirs(policy), watcher.unwatched()
+			protected = newProtectedWatchDirs(policy)
 		}
 		if !overflow && !rescan && len(changed) == 0 {
 			continue
@@ -595,18 +576,6 @@ func newProtectedWatchDirs(policy config.Policy) protectedWatchDirs {
 	}
 	dirs := make(protectedWatchDirs)
 	for _, path := range policy.Protect.Paths {
-		if roots[filepath.Dir(path)] {
-			dirs[path] = nil
-		}
-	}
-	dirs.snapshot(roots)
-	return dirs
-}
-
-// snapshot records the current identity of the protected directories
-// directly under roots; one that is missing or not a directory has none.
-func (dirs protectedWatchDirs) snapshot(roots map[string]bool) {
-	for path := range dirs {
 		if !roots[filepath.Dir(path)] {
 			continue
 		}
@@ -616,6 +585,7 @@ func (dirs protectedWatchDirs) snapshot(roots map[string]bool) {
 			dirs[path] = nil
 		}
 	}
+	return dirs
 }
 
 func (dirs protectedWatchDirs) suppress(path string) bool {
