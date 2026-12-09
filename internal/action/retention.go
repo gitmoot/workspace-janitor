@@ -112,8 +112,11 @@ func (e *Engine) observeEntry(ctx context.Context, path string, deep, full bool)
 }
 
 // observeAround collects path's directory one level deep and refuses a
-// result whose reference collectors did not all complete. With full, path's
-// workspace archive is verified in full, under its own budget.
+// result whose reference collectors did not all complete. A sibling the
+// walk could not read counts against neither path nor its absence
+// (collect.ObservedEvidenceGap): live 2026-12-09, a dangling symlink in /root
+// refused every quarantine of a /root child. With full, path's workspace
+// archive is verified in full, under its own budget.
 func (e *Engine) observeAround(ctx context.Context, path string, deep, full bool) (collect.Result, error) {
 	opts := e.Collect
 	opts.DeepSize = deep
@@ -129,7 +132,7 @@ func (e *Engine) observeAround(ctx context.Context, path string, deep, full bool
 	if err != nil {
 		return collect.Result{}, err
 	}
-	if err := collect.EvidenceGap(result.Reports, len(opts.AgentSources) != 0); err != nil {
+	if err := collect.ObservedEvidenceGap(result, path, len(opts.AgentSources) != 0); err != nil {
 		return collect.Result{}, fmt.Errorf("%s %w", path, err)
 	}
 	return result, nil

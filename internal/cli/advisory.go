@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/gitmoot/workspace-janitor/internal/collect"
@@ -216,7 +215,7 @@ func runDailyAdvisory(ctx context.Context, e *env, keyFile string) error {
 		entry := byPath[trace.Path]
 		unknown := globalUnknown || !advisorySafeForAdvice(entry, built.Verdicts[i], reportOnlyReasons)
 		for _, evidence := range entry.Evidence {
-			if strings.HasPrefix(evidence.Signal, "unknown:") {
+			if evidence.Unknown() {
 				unknown = true
 				break
 			}

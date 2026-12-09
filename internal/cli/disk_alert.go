@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/gitmoot/workspace-janitor/internal/action"
@@ -127,7 +126,7 @@ func reportDiskPressure(ctx context.Context, policy config.Policy, paths config.
 			}
 			uncertain := incomplete || containsSelection[entry.Path] || entry.FilesystemID.Inode == 0
 			for _, evidence := range entry.Evidence {
-				uncertain = uncertain || strings.HasPrefix(evidence.Signal, "unknown:")
+				uncertain = uncertain || evidence.Unknown()
 			}
 			if uncertain {
 				unknown = append(unknown, entry)

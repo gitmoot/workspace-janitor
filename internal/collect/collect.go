@@ -198,6 +198,10 @@ type Result struct {
 	// References are the process, agent, and service references observed,
 	// including those naming a path no entry covers.
 	References []Reference
+	// ListingComplete reports that every root was listed in full and within
+	// bounds. A partial filesystem report then comes only from entries that
+	// could not be fully observed, each recording its unknown on itself.
+	ListingComplete bool
 }
 
 // Validate reports option problems that would make a run meaningless.
@@ -271,9 +275,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 	now := opts.now()
 
-	entries, fsReports := collectFilesystem(ctx, &opts, now)
+	entries, fsReports, listed := collectFilesystem(ctx, &opts, now)
 
-	result := Result{Entries: entries, Reports: fsReports}
+	result := Result{Entries: entries, Reports: fsReports, ListingComplete: listed}
 	if opts.DeepSize {
 		result.Reports = append(result.Reports, collectDeepSize(ctx, &opts, entries, now))
 	} else {
@@ -487,7 +491,7 @@ func addProtection(entry *core.Entry, protection core.Protection) {
 func addUnknown(entry *core.Entry, source core.EvidenceSource, kind core.ProtectionKind, signal, detail string, now time.Time) {
 	addEvidence(entry, core.Evidence{
 		Source:     source,
-		Signal:     "unknown:" + signal,
+		Signal:     core.UnknownSignalPrefix + signal,
 		Detail:     detail,
 		ObservedAt: now,
 	})
