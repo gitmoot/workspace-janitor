@@ -28,18 +28,24 @@ func collectFilesystem(ctx context.Context, opts *Options, now time.Time) ([]cor
 		details []string
 	)
 
+	// The roots whose own top-level listing is incomplete: a gap below the
+	// top level is recorded on its entry, a gap in the listing hides which
+	// top-level paths exist.
+	var incomplete []string
 	for _, root := range opts.Roots {
 		rootInfo, err := os.Lstat(root.Path)
 		if err != nil {
 			report.Unknowns++
 			report.Status = core.CollectorPartial
 			details = append(details, fmt.Sprintf("%s: %v", root.Path, err))
+			incomplete = append(incomplete, root.Path)
 			continue
 		}
 		if !rootInfo.IsDir() {
 			report.Unknowns++
 			report.Status = core.CollectorPartial
 			details = append(details, fmt.Sprintf("%s: not a directory", root.Path))
+			incomplete = append(incomplete, root.Path)
 			continue
 		}
 		rootStat := statOf(rootInfo)
@@ -57,7 +63,12 @@ func collectFilesystem(ctx context.Context, opts *Options, now time.Time) ([]cor
 		if err != nil {
 			details = append(details, fmt.Sprintf("%s: %v", root.Path, err))
 		}
+		if err != nil || walker.topBounded {
+			incomplete = append(incomplete, root.Path)
+		}
 	}
+	sort.Strings(incomplete)
+	report.IncompleteRoots = incomplete
 
 	// Every walk-level gap (a root that could not be listed, a truncated
 	// listing, the entry limit, cancellation) adds a detail; an entry that
@@ -86,6 +97,8 @@ type metadataWalk struct {
 	seen    map[core.FilesystemID]struct{}
 	report  *core.CollectorReport
 	details *[]string
+	// topBounded records that the root's own listing was truncated.
+	topBounded bool
 }
 
 // note records a scan-wide explanation of a bound or failure.
@@ -111,6 +124,7 @@ func (w *metadataWalk) walk(ctx context.Context, dir string, depth int) ([]core.
 	if names.bounded {
 		w.report.Status = core.CollectorPartial
 		w.note(fmt.Sprintf("listing of %s was truncated at %d entries", dir, w.opts.Limits.MaxDirEntries))
+		w.topBounded = w.topBounded || depth == 1
 	}
 
 	var entries []core.Entry

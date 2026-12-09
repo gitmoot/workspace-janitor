@@ -718,9 +718,6 @@ func TestWatchReboundRootReportsWhatItsPriorInventoryLost(t *testing.T) {
 						t.Fatalf("scan of %s exited %d: %s", other, code, stderr)
 					}
 				}
-				if err := os.Remove(known); err != nil {
-					t.Fatal(err)
-				}
 				if err := os.Rename(root, filepath.Join(parent, "aside")); err != nil {
 					t.Fatal(err)
 				}
@@ -865,6 +862,190 @@ func TestWatchOverflowReportsWhatABaselineLost(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A root moved aside whole and replaced gives no event per child. Each
+// root's complete listing is compared with its baseline before replacing
+// it, flagged or not, and completeness is judged per root (post-merge
+// review of #320, P1s): a scan an event elsewhere triggers before the
+// root's own event is read, and another root missing at startup or gone
+// meanwhile, must not hide or downgrade the loss.
+func TestWatchBaselineIsComparedPerRoot(t *testing.T) {
+	for _, order := range []string{"scan before the root's own event", "other root missing at startup", "other root lost meanwhile"} {
+		t.Run(order, func(t *testing.T) {
+			f, root, _ := watchFixture(t)
+			other := filepath.Join(f.home, "other")
+			known := filepath.Join(root, "known")
+			if err := os.Mkdir(known, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if order != "other root missing at startup" {
+				if err := os.Mkdir(other, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.writePolicy(t, "roots:\n  - path: "+root+"\n  - path: "+other+"\ncollectors:\n  git: false\n  processes: false\n  services: false\nprevention:\n  min_free_percent: 0\n  min_free_bytes: 0\n")
+			sink := &watchSink{reports: make(chan watchReport, 64)}
+			e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
+			paths, err := e.resolvePaths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy, err := e.loadPolicy(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			watcher := &chanWatcher{events: make(chan watchEvent)}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- watchLoop(ctx, e, paths, policy, func() (eventWatcher, error) { return watcher, nil }, watchChurnInterval)
+			}()
+			deadline := time.After(30 * time.Second)
+			for started := false; !started; {
+				select {
+				case report := <-sink.reports:
+					started = report.Reason == "startup"
+				case err := <-done:
+					t.Fatalf("watch loop exited: %v", err)
+				case <-deadline:
+					t.Fatal("no startup report")
+				}
+			}
+			if err := os.Rename(root, root+".aside"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			switch order {
+			case "scan before the root's own event":
+				// Only the other root's event arrives before this scan.
+				if err := os.Mkdir(filepath.Join(other, "x"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				watcher.events <- watchEvent{Root: other, Name: "x"}
+			case "other root missing at startup":
+				if err := os.Mkdir(other, 0700); err != nil {
+					t.Fatal(err)
+				}
+				watcher.events <- watchEvent{Rescan: true, Rebound: []string{root}}
+			case "other root lost meanwhile":
+				if err := os.Remove(other); err != nil {
+					t.Fatal(err)
+				}
+				watcher.events <- watchEvent{Rescan: true, Rebound: []string{root}}
+			}
+			for {
+				select {
+				case report := <-sink.reports:
+					for _, g := range report.Paths {
+						if g.Path != known {
+							continue
+						}
+						if !g.ObservedAbsent || g.Unknown {
+							t.Fatalf("%s reported as %+v, not observed absent", known, g)
+						}
+						cancel()
+						if err := <-done; err != nil {
+							t.Fatal(err)
+						}
+						return
+					}
+				case err := <-done:
+					t.Fatalf("watch loop exited: %v", err)
+				case <-deadline:
+					t.Fatalf("%s, lost with its moved-aside root, was never reported", known)
+				}
+			}
+		})
+	}
+}
+
+// A name retained from a root's old directory may only report an absence.
+// Activity in the detached directory must not make the replacement's
+// project at the same name look observed: no canonical-location advice and
+// no settle revisit come from that name alone (#320 round-6 review, P1).
+func TestWatchDetachedActivityGivesNoAdviceForTheReplacement(t *testing.T) {
+	f, root, canonical := watchFixture(t)
+	proj := filepath.Join(root, "proj")
+	if output, err := exec.Command("git", "init", "-q", proj).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, output)
+	}
+	// A prior scan, so startup finds nothing new and schedules no revisit.
+	if _, stderr, code := f.run(t, "scan"); code != ExitOK {
+		t.Fatalf("prior scan exited %d: %s", code, stderr)
+	}
+	sink := &watchSink{reports: make(chan watchReport, 64)}
+	e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
+	paths, err := e.resolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := e.loadPolicy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := make(chan struct{})
+	open := func() (eventWatcher, error) {
+		w, err := openTopWatcher([]string{root, canonical})
+		return &gatedWatcher{eventWatcher: w, gate: gate}, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- watchLoop(ctx, e, paths, policy, open, watchChurnInterval) }()
+	deadline := time.After(30 * time.Second)
+	for started := false; !started; {
+		select {
+		case report := <-sink.reports:
+			started = report.Reason == "startup"
+		case err := <-done:
+			t.Fatalf("watch loop exited: %v", err)
+		case <-deadline:
+			t.Fatal("no startup report")
+		}
+	}
+	detached := root + ".old"
+	if err := os.Rename(root, detached); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command("git", "init", "-q", proj).CombinedOutput(); err != nil {
+		t.Fatalf("git init replacement: %v %s", err, output)
+	}
+	if err := os.Chmod(filepath.Join(detached, "proj"), 0750); err != nil {
+		t.Fatal(err)
+	}
+	close(gate)
+	// The rebound rescan, then past any settle revisit it could schedule.
+	quiet := time.After(20 * time.Second)
+	var rebound bool
+	for {
+		select {
+		case report := <-sink.reports:
+			for _, g := range report.Paths {
+				if g.Path == proj && g.CanonicalLocation != "" {
+					t.Fatalf("%s report advised %s from detached activity: %+v", report.Reason, proj, g)
+				}
+			}
+			if !rebound && report.Reason == "change" {
+				rebound = true
+				quiet = time.After(watchSettleDelay + 3*time.Second)
+			}
+		case err := <-done:
+			t.Fatalf("watch loop exited: %v", err)
+		case <-quiet:
+			if !rebound {
+				t.Fatal("no rescan after the root was replaced")
+			}
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
 	}
 }
 

@@ -158,6 +158,9 @@ type CollectorReport struct {
 	Visited  int             `json:"visited"`
 	Recorded int             `json:"recorded"`
 	Unknowns int             `json:"unknowns"`
+	// IncompleteRoots lists the roots whose own top-level listing this
+	// collector could not complete (filesystem collector only).
+	IncompleteRoots []string `json:"incomplete_roots,omitempty"`
 }
 
 // Validate reports every field-level problem with the report.
