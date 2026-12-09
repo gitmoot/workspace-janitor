@@ -222,6 +222,14 @@ func rootCause(err error) string {
 
 func (w *topWatcher) unwatched() []skippedRoot { return w.skipped }
 
+func (w *topWatcher) armed() map[string]os.FileInfo {
+	armed := make(map[string]os.FileInfo, len(w.roots))
+	for _, root := range w.roots {
+		armed[root.path] = root.info
+	}
+	return armed
+}
+
 func (w *topWatcher) close() error { return unix.Close(w.fd) }
 
 // next reports top-level changes only. The fixed poll interval bounds context
