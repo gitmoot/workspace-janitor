@@ -449,6 +449,10 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 			watcher = rearmed
 			protected = newProtectedWatchDirs(policy)
 		}
+		// A rescan keeps the protected snapshot. A child of a root that came
+		// back has no identity yet, so its first touch costs one scan; a
+		// snapshot taken now could absorb a replacement already queued since
+		// the re-arm and suppress it as churn (review of #316).
 		if !overflow && !rescan && len(changed) == 0 {
 			continue
 		}

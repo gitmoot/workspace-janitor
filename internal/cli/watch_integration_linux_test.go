@@ -366,7 +366,8 @@ func TestWatchSettlesCloneFoundAtStartup(t *testing.T) {
 // Two configured roots can name one directory through a symlinked parent,
 // and the kernel gives both one watch descriptor. When the second comes back
 // after startup, events in that directory still reach the first root, whose
-// protected children and guidance are keyed by its own path.
+// protected children and guidance are keyed by its own path, and never the
+// alias, which a retargeted link could make name another directory.
 func TestWatchReArmedAliasKeepsTheOtherRootsEvents(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "workspace")
@@ -394,15 +395,18 @@ func TestWatchReArmedAliasKeepsTheOtherRootsEvents(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	got := map[string]bool{}
-	for !got[root] || !got[alias] {
+	for {
 		event, err := w.next(ctx)
 		if err != nil {
-			t.Fatalf("child event reached roots %v, want both %s and %s: %v", got, root, alias, err)
+			t.Fatalf("child event never reached %s: %v", root, err)
 		}
-		if event.Name == "child" {
-			got[event.Root] = true
+		if event.Name != "child" {
+			continue
 		}
+		if event.Root != root {
+			t.Fatalf("child event went to %s, want the first armed root %s", event.Root, root)
+		}
+		break
 	}
 }
 
