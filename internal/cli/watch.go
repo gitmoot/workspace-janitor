@@ -127,6 +127,16 @@ func runWatch(ctx context.Context, e *env, args []string) error {
 	}, watchChurnInterval)
 }
 
+// watchEvent is one top-level change in a watched root.
+type watchEvent struct {
+	Root     string
+	Name     string
+	Overflow bool
+	// Rescan requests a full reconciliation without reopening the watcher:
+	// a skipped root came back and its watch is already armed.
+	Rescan bool
+}
+
 type eventWatcher interface {
 	next(context.Context) (watchEvent, error)
 	close() error

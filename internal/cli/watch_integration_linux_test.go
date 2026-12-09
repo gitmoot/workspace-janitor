@@ -363,6 +363,116 @@ func TestWatchSettlesCloneFoundAtStartup(t *testing.T) {
 	}
 }
 
+// Two configured roots can name one directory through a symlinked parent,
+// and the kernel gives both one watch descriptor. When the second comes back
+// after startup, events in that directory still reach the first root, whose
+// protected children and guidance are keyed by its own path.
+func TestWatchReArmedAliasKeepsTheOtherRootsEvents(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "workspace")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	alias := filepath.Join(link, "workspace")
+	w, err := openTopWatcher([]string{root, alias})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.close() }()
+	if len(w.unwatched()) != 1 {
+		t.Fatalf("alias below a missing link should start unwatched: %+v", w.unwatched())
+	}
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if armed, err := w.rearm(); err != nil || !armed {
+		t.Fatalf("rearm = %v, %v; want the alias armed", armed, err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "child"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	got := map[string]bool{}
+	for !got[root] || !got[alias] {
+		event, err := w.next(ctx)
+		if err != nil {
+			t.Fatalf("child event reached roots %v, want both %s and %s: %v", got, root, alias, err)
+		}
+		if event.Name == "child" {
+			got[event.Root] = true
+		}
+	}
+}
+
+// A skipped root that comes back must not cost the other roots their queued
+// events: reopening the watcher would discard them, and the full scan after
+// it reports only new paths, never a known one that went away (post-merge
+// review of #307, P1).
+func TestWatchKeepsQueuedDeletionWhenAnotherRootReturns(t *testing.T) {
+	f, root, _ := watchFixture(t)
+	late := filepath.Join(f.home, "late")
+	f.writePolicy(t, "roots:\n  - path: "+root+"\n  - path: "+late+"\ncollectors:\n  git: false\n  processes: false\n  services: false\nprevention:\n  min_free_percent: 0\n  min_free_bytes: 0\n")
+	known := filepath.Join(root, "known")
+	if err := os.Mkdir(known, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := f.run(t, "scan"); code != ExitOK {
+		t.Fatalf("prior scan exited %d: %s", code, stderr)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := &watchSink{reports: make(chan watchReport, 16)}
+	e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
+	paths, err := e.resolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := e.loadPolicy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	opens := 0
+	open := func() (eventWatcher, error) {
+		opens++
+		w, err := openTopWatcher([]string{root, late})
+		if err != nil || opens > 1 {
+			return w, err
+		}
+		// The deletion waits unread in the descriptor when the missing root
+		// comes back on the very first retry.
+		if err := os.Mkdir(late, 0700); err != nil {
+			t.Error(err)
+		}
+		if err := os.Remove(known); err != nil {
+			t.Error(err)
+		}
+		w.retryAt = time.Time{}
+		return w, nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- watchLoop(ctx, e, paths, policy, open, watchChurnInterval) }()
+	deadline := time.After(10 * time.Second)
+	for {
+		var report watchReport
+		select {
+		case report = <-sink.reports:
+		case err := <-done:
+			t.Fatalf("watch loop exited: %v", err)
+		case <-deadline:
+			t.Fatalf("deletion of %s was never reported", known)
+		}
+		if slices.ContainsFunc(report.Paths, func(g watchGuidance) bool { return g.Path == known && g.ObservedAbsent }) {
+			break
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWatchGuidesCloneBuiltInsideRootAfterSettlement(t *testing.T) {
 	f, root, canonical := watchFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())

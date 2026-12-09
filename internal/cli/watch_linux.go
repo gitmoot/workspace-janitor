@@ -16,18 +16,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-type watchEvent struct {
-	Root     string
-	Name     string
-	Overflow bool
-	// Rescan requests a full reconciliation without reopening the watcher:
-	// a skipped root came back and its watch is already armed.
-	Rescan bool
-}
-
 type topWatcher struct {
-	fd      int
-	roots   map[int32]string
+	fd int
+	// roots maps a watch descriptor to every configured path that names its
+	// directory: two roots can alias one directory (a symlinked parent), and
+	// the kernel gives both the same descriptor.
+	roots   map[int32][]string
 	pending []watchEvent
 	buffer  []byte
 	// skipped lists the configured roots this watcher could not arm, each
@@ -57,7 +51,7 @@ func openTopWatcher(paths []string) (*topWatcher, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &topWatcher{fd: fd, roots: make(map[int32]string, len(paths)), buffer: make([]byte, 32*1024),
+	w := &topWatcher{fd: fd, roots: make(map[int32][]string, len(paths)), buffer: make([]byte, 32*1024),
 		retryAt: time.Now().Add(watchRearmInterval)}
 	for _, path := range paths {
 		skip, err := w.tryArm(path)
@@ -91,7 +85,7 @@ func (w *topWatcher) arm(path string) error {
 		// Replaced or removed since the Lstat, or a host limit.
 		return fmt.Errorf("inotify: %w", err)
 	}
-	w.roots[int32(wd)] = path
+	w.roots[int32(wd)] = append(w.roots[int32(wd)], path)
 	return nil
 }
 
@@ -194,7 +188,7 @@ func (w *topWatcher) next(ctx context.Context) (watchEvent, error) {
 	}
 }
 
-func parseWatchEvents(data []byte, roots map[int32]string) ([]watchEvent, error) {
+func parseWatchEvents(data []byte, roots map[int32][]string) ([]watchEvent, error) {
 	const header = 16 // struct inotify_event, before its variable-length name
 	var events []watchEvent
 	for len(data) > 0 {
@@ -213,7 +207,10 @@ func parseWatchEvents(data []byte, roots map[int32]string) ([]watchEvent, error)
 			events = append(events, watchEvent{Overflow: true})
 			continue
 		}
-		if root, ok := roots[wd]; ok && name != "" {
+		if name == "" {
+			continue
+		}
+		for _, root := range roots[wd] {
 			events = append(events, watchEvent{Root: root, Name: name})
 		}
 	}
