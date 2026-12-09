@@ -786,14 +786,21 @@ func (g *gatedWatcher) next(ctx context.Context) (watchEvent, error) {
 // scan after it finds only new paths in its delta. Every root is therefore
 // compared with its baseline, so a known path deleted in the lost window is
 // still reported absent (#320 round-4 review), also by the final scan when
-// the watcher cannot be reopened (#325).
+// the watcher cannot be reopened (#325). An overflow is no rebound: an
+// unchanged path is not reported (#330 post-merge review).
 func TestWatchOverflowReportsWhatABaselineLost(t *testing.T) {
 	for _, reopenFails := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reopen fails %v", reopenFails), func(t *testing.T) {
 			f, root, _ := watchFixture(t)
-			known := filepath.Join(root, "known")
-			if err := os.Mkdir(known, 0700); err != nil {
-				t.Fatal(err)
+			known, kept := filepath.Join(root, "known"), filepath.Join(root, "kept")
+			for _, dir := range []string{known, kept} {
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// A prior scan, so startup finds nothing new to report.
+			if _, stderr, code := f.run(t, "scan"); code != ExitOK {
+				t.Fatalf("prior scan exited %d: %s", code, stderr)
 			}
 			sink := &watchSink{reports: make(chan watchReport, 64)}
 			e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
@@ -835,6 +842,9 @@ func TestWatchOverflowReportsWhatABaselineLost(t *testing.T) {
 			// The deletion's event is lost in the overflow.
 			watcher.events <- watchEvent{Overflow: true}
 			reported := func(report watchReport) bool {
+				if slices.ContainsFunc(report.Paths, func(g watchGuidance) bool { return g.Path == kept }) {
+					t.Fatalf("overflow reported unchanged %s: %+v", kept, report.Paths)
+				}
 				return slices.ContainsFunc(report.Paths, func(g watchGuidance) bool { return g.Path == known && g.ObservedAbsent })
 			}
 			for {
@@ -1046,6 +1056,85 @@ func TestWatchReboundRootIsReconciledWhole(t *testing.T) {
 			t.Fatalf("watch loop exited: %v", err)
 		case <-deadline:
 			t.Fatalf("reclone of %s in a rebound root never got settled guidance", proj)
+		}
+	}
+}
+
+// A rebound root whose own listing is incomplete still reports the paths the
+// scan positively found in it: completeness gates confirmed absence and the
+// baseline, not presence. A root that stays over its listing budget would
+// otherwise never get that guidance (#330 post-merge review). The listing
+// keeps whichever entries the directory order yields, so any present path
+// under the root counts.
+func TestWatchPartiallyListedReboundRootReportsWhatItFound(t *testing.T) {
+	f, root, _ := watchFixture(t)
+	f.writePolicy(t, "roots:\n  - path: "+root+"\nlimits:\n  max_dir_entries: 2\ncollectors:\n  git: false\n  processes: false\n  services: false\nprevention:\n  min_free_percent: 0\n  min_free_bytes: 0\n")
+	names := []string{"a", "b", "c"}
+	for _, name := range names {
+		if err := os.Mkdir(filepath.Join(root, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A prior scan, so the same names in the replacement are not new.
+	if _, stderr, code := f.run(t, "scan"); code != ExitOK {
+		t.Fatalf("prior scan exited %d: %s", code, stderr)
+	}
+	sink := &watchSink{reports: make(chan watchReport, 64)}
+	e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
+	paths, err := e.resolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := e.loadPolicy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := make(chan struct{})
+	open := func() (eventWatcher, error) {
+		w, err := openTopWatcher([]string{root})
+		return &gatedWatcher{eventWatcher: w, gate: gate}, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- watchLoop(ctx, e, paths, policy, open, watchChurnInterval) }()
+	deadline := time.After(30 * time.Second)
+	for started := false; !started; {
+		select {
+		case report := <-sink.reports:
+			started = report.Reason == "startup"
+		case err := <-done:
+			t.Fatalf("watch loop exited: %v", err)
+		case <-deadline:
+			t.Fatal("no startup report")
+		}
+	}
+	if err := os.Rename(root, root+".aside"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		if err := os.MkdirAll(filepath.Join(root, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(gate)
+	for {
+		select {
+		case report := <-sink.reports:
+			// Only a path the scan found is classified.
+			if slices.ContainsFunc(report.Paths, func(g watchGuidance) bool {
+				return filepath.Dir(g.Path) == root && g.Class != ""
+			}) {
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+		case err := <-done:
+			t.Fatalf("watch loop exited: %v", err)
+		case <-deadline:
+			t.Fatalf("no path found in the partially listed rebound root %s was reported", root)
 		}
 	}
 }

@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -10,7 +11,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -305,7 +305,8 @@ func (w *topWatcher) parse(data []byte) error {
 		if nameLen > uint32(len(data)-header) {
 			return errors.New("truncated inotify name")
 		}
-		name := strings.TrimRight(string(data[header:header+int(nameLen)]), "\x00")
+		// The kernel pads the name with NULs; it is decoded only if queued.
+		name := bytes.TrimRight(data[header:header+int(nameLen)], "\x00")
 		data = data[header+int(nameLen):]
 		root, bound := w.roots[wd]
 		switch {
@@ -319,7 +320,7 @@ func (w *topWatcher) parse(data []byte) error {
 			w.retryAt = time.Time{}
 		case mask&(unix.IN_DELETE_SELF|unix.IN_MOVE_SELF) != 0:
 			w.unbind(wd)
-		case name == "":
+		case len(name) == 0:
 		case !current[wd] && !root.current():
 			w.unbind(wd)
 		default:
@@ -327,7 +328,7 @@ func (w *topWatcher) parse(data []byte) error {
 				current = make(map[int32]bool)
 			}
 			current[wd] = true
-			w.pending = append(w.pending, watchEvent{Root: root.path, Name: name})
+			w.pending = append(w.pending, watchEvent{Root: root.path, Name: string(name)})
 		}
 	}
 	return nil
