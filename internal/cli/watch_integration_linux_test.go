@@ -493,143 +493,84 @@ func TestWatchRebindsARootBelowARetargetedLink(t *testing.T) {
 	}
 }
 
-// Replacing one root in place ends its descriptor. That is the root's own
-// event: the watcher rebinds it and asks for a rescan, while the deletions
-// queued on its old descriptor still name it (#319) and another root's
-// queued deletion still arrives. A global overflow would reopen every watch
-// and discard both, and the scan after it reports only new paths (#320
-// review). Whether the retry or the queue read comes first must not matter.
-func TestWatchReplacedRootKeepsEveryQueuedDeletion(t *testing.T) {
-	for _, retryFirst := range []bool{true, false} {
-		t.Run(fmt.Sprintf("retry first %v", retryFirst), func(t *testing.T) {
-			dir := t.TempDir()
-			a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
-			for _, root := range []string{a, b} {
-				if err := os.MkdirAll(filepath.Join(root, "child"), 0700); err != nil {
+// A root whose watch changes identity (replaced in place, moved aside, or
+// moved away and straight back) is that root's change alone. The watcher
+// unbinds it, drops the names its descriptor queued around the change (they
+// may come from either directory), and returns a rescan naming it; another
+// root's queued deletion still arrives, and nothing overflows every watch.
+// Whether the retry or the queue read comes first must not matter (#319,
+// #320 reviews).
+func TestWatchRootChangeRebindsOnlyThatRoot(t *testing.T) {
+	for _, change := range []string{"replaced", "moved aside", "moved and restored"} {
+		for _, retryFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, retry first %v", change, retryFirst), func(t *testing.T) {
+				dir := t.TempDir()
+				a, b, aside := filepath.Join(dir, "a"), filepath.Join(dir, "b"), filepath.Join(dir, "aside")
+				for _, root := range []string{a, b} {
+					if err := os.MkdirAll(filepath.Join(root, "child"), 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				w, err := openTopWatcher([]string{a, b})
+				if err != nil {
 					t.Fatal(err)
 				}
-			}
-			w, err := openTopWatcher([]string{a, b})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = w.close() }()
-			if err := os.Remove(filepath.Join(a, "child")); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Rename(a, filepath.Join(dir, "a-aside")); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Mkdir(a, 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Remove(filepath.Join(b, "child")); err != nil {
-				t.Fatal(err)
-			}
-			if retryFirst {
-				w.retryAt = time.Time{}
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			defer cancel()
-			want := map[string]bool{filepath.Join(a, "child"): true, filepath.Join(b, "child"): true}
-			rescan := false
-			for len(want) != 0 || !rescan {
-				event, err := w.next(ctx)
+				defer func() { _ = w.close() }()
+				if err := os.Rename(a, aside); err != nil {
+					t.Fatal(err)
+				}
+				switch change {
+				case "replaced":
+					err = os.Mkdir(a, 0700)
+				case "moved and restored":
+					err = os.Rename(aside, a)
+				}
 				if err != nil {
-					t.Fatalf("missing deletions %v or rescan (%v): %v", want, rescan, err)
+					t.Fatal(err)
 				}
-				if event.Overflow {
-					t.Fatal("replacing one root overflowed every watch")
+				if change != "moved and restored" {
+					if err := os.Mkdir(filepath.Join(aside, "elsewhere"), 0700); err != nil {
+						t.Fatal(err)
+					}
 				}
-				rescan = rescan || event.Rescan
-				delete(want, filepath.Join(event.Root, event.Name))
-			}
-		})
-	}
-}
-
-// A root's move is an attribution boundary. Events from the moved-aside
-// directory never name the root, and a directory that is moved away and
-// straight back still gets the rescan that re-inventories it: a scan may
-// have run while it was gone (#320 review). Whether the retry or the queue
-// read comes first must not matter.
-func TestWatchRootMoveIsAnAttributionBoundary(t *testing.T) {
-	collect := func(t *testing.T, w *topWatcher) (events []watchEvent) {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		defer cancel()
-		for {
-			event, err := w.next(ctx)
-			if err != nil {
-				return events
-			}
-			if event.Overflow {
-				t.Fatal("a root's move overflowed every watch")
-			}
-			events = append(events, event)
+				if err := os.Remove(filepath.Join(b, "child")); err != nil {
+					t.Fatal(err)
+				}
+				if retryFirst {
+					w.retryAt = time.Time{}
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				defer cancel()
+				for rebound, deleted := false, false; !rebound || !deleted; {
+					event, err := w.next(ctx)
+					switch {
+					case err != nil:
+						t.Fatalf("rescan naming %s (%v) or deletion in %s (%v) missing: %v", a, rebound, b, deleted, err)
+					case event.Overflow:
+						t.Fatal("one root's change overflowed every watch")
+					case event.Name == "elsewhere":
+						t.Fatalf("an event from the moved-aside directory named %s", event.Root)
+					}
+					rebound = rebound || event.Rescan && slices.Equal(event.Rebound, []string{a})
+					deleted = deleted || event.Root == b && event.Name == "child"
+				}
+				if change == "moved aside" {
+					return
+				}
+				if err := os.Mkdir(filepath.Join(a, "after"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				for {
+					event, err := w.next(ctx)
+					if err != nil {
+						t.Fatalf("%s is no longer watched: %v", a, err)
+					}
+					if event.Root == a && event.Name == "after" {
+						break
+					}
+				}
+			})
 		}
-	}
-	for _, retryFirst := range []bool{true, false} {
-		t.Run(fmt.Sprintf("moved aside, retry first %v", retryFirst), func(t *testing.T) {
-			dir := t.TempDir()
-			root, aside := filepath.Join(dir, "workspace"), filepath.Join(dir, "aside")
-			if err := os.Mkdir(root, 0700); err != nil {
-				t.Fatal(err)
-			}
-			w, err := openTopWatcher([]string{root})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = w.close() }()
-			if err := os.Rename(root, aside); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Mkdir(filepath.Join(aside, "elsewhere"), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if retryFirst {
-				w.retryAt = time.Time{}
-			}
-			rescan := false
-			for _, event := range collect(t, w) {
-				if event.Name == "elsewhere" {
-					t.Fatalf("an event from the moved-aside directory named %s", event.Root)
-				}
-				rescan = rescan || event.Rescan
-			}
-			if !rescan {
-				t.Fatal("no rescan after the root moved away")
-			}
-		})
-		t.Run(fmt.Sprintf("moved and restored, retry first %v", retryFirst), func(t *testing.T) {
-			dir := t.TempDir()
-			root, aside := filepath.Join(dir, "workspace"), filepath.Join(dir, "aside")
-			if err := os.Mkdir(root, 0700); err != nil {
-				t.Fatal(err)
-			}
-			w, err := openTopWatcher([]string{root})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = w.close() }()
-			if err := os.Rename(root, aside); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Rename(aside, root); err != nil {
-				t.Fatal(err)
-			}
-			if retryFirst {
-				w.retryAt = time.Time{}
-			}
-			if !slices.ContainsFunc(collect(t, w), func(event watchEvent) bool { return event.Rescan }) {
-				t.Fatal("the same directory came back without a rescan")
-			}
-			if err := os.Mkdir(filepath.Join(root, "after"), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if !slices.ContainsFunc(collect(t, w), func(event watchEvent) bool { return event.Root == root && event.Name == "after" }) {
-				t.Fatal("the restored root is no longer watched")
-			}
-		})
 	}
 }
 
@@ -697,6 +638,94 @@ func TestWatchKeepsQueuedDeletionWhenAnotherRootReturns(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A rebound root's events around the change are dropped, so its scan
+// reports what the root's prior inventory lost instead, and never a name
+// from the directory it no longer names. Probes from the #320 round-3
+// review: a child deleted just after the same directory came back, and a
+// parent renamed (no event on the root itself) with a child created only in
+// the detached directory.
+func TestWatchReboundRootReportsWhatItsPriorInventoryLost(t *testing.T) {
+	for _, change := range []string{"moved and restored", "parent renamed"} {
+		t.Run(change, func(t *testing.T) {
+			f, _, _ := watchFixture(t)
+			parent := filepath.Join(f.home, "parent")
+			root := filepath.Join(parent, "workspace")
+			known := filepath.Join(root, "known")
+			if err := os.MkdirAll(known, 0700); err != nil {
+				t.Fatal(err)
+			}
+			f.writePolicy(t, "roots:\n  - path: "+root+"\ncollectors:\n  git: false\n  processes: false\n  services: false\nprevention:\n  min_free_percent: 0\n  min_free_bytes: 0\n")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			sink := &watchSink{reports: make(chan watchReport, 16)}
+			e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
+			paths, err := e.resolvePaths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy, err := e.loadPolicy(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			open := func() (eventWatcher, error) { return openTopWatcher([]string{root}) }
+			done := make(chan error, 1)
+			go func() { done <- watchLoop(ctx, e, paths, policy, open, watchChurnInterval) }()
+			deadline := time.After(20 * time.Second)
+			next := func() watchReport {
+				select {
+				case report := <-sink.reports:
+					return report
+				case err := <-done:
+					t.Fatalf("watch loop exited: %v", err)
+				case <-deadline:
+					t.Fatalf("deletion of %s was never reported", known)
+				}
+				return watchReport{}
+			}
+			for next().Reason != "startup" {
+			}
+			// The startup scan inventoried known; change the root after it.
+			elsewhere := filepath.Join(root, "elsewhere")
+			switch change {
+			case "moved and restored":
+				aside := filepath.Join(parent, "aside")
+				for _, step := range [][2]string{{root, aside}, {aside, root}} {
+					if err := os.Rename(step[0], step[1]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Remove(known); err != nil {
+					t.Fatal(err)
+				}
+			case "parent renamed":
+				detached := filepath.Join(f.home, "parent.old")
+				if err := os.Rename(parent, detached); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(root, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(filepath.Join(detached, "workspace", "elsewhere"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for {
+				report := next()
+				if slices.ContainsFunc(report.Paths, func(g watchGuidance) bool { return g.Path == elsewhere }) {
+					t.Fatalf("reported %s, a path only the detached directory had: %+v", elsewhere, report.Paths)
+				}
+				if slices.ContainsFunc(report.Paths, func(g watchGuidance) bool { return g.Path == known && g.ObservedAbsent }) {
+					break
+				}
+			}
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

@@ -152,6 +152,10 @@ type watchEvent struct {
 	// a root came back, was rebound or became scannable, any watch it has
 	// already armed.
 	Rescan bool
+	// Rebound lists the roots whose watch ended or went stale before this
+	// rescan. Their events around the change were dropped as ambiguous;
+	// the rescan reports what their prior inventory lost instead.
+	Rebound []string
 }
 
 type eventWatcher interface {
@@ -292,6 +296,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 	gap := watchChangeGap
 	// Changes held back by the gap, and when they are due.
 	pendingChanged := map[string]bool{}
+	pendingRebound := map[string]bool{}
 	pendingOverflow := false
 	var changeAt, lastScan time.Time
 	// fullScan runs one full reconciliation. Every full scan also carries
@@ -311,7 +316,8 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		// like any other: a clone found that way may still lack its .git.
 		merged := map[string]bool{}
 		if err := reconcileWatch(ctx, e, paths, policy, watchScan{reason: reason, changed: changed, revisit: settling,
-			overflow: overflow || pendingOverflow, deferred: deferred, unwatched: watcher.unwatched(), merged: merged}); err != nil {
+			overflow: overflow || pendingOverflow, deferred: deferred, unwatched: watcher.unwatched(), merged: merged,
+			rebound: pendingRebound}); err != nil {
 			return err
 		}
 		now := time.Now()
@@ -337,7 +343,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 				settleAt = now.Add(max(watchSettleDelay, gap))
 			}
 		}
-		pendingChanged, pendingOverflow, changeAt = map[string]bool{}, false, time.Time{}
+		pendingChanged, pendingRebound, pendingOverflow, changeAt = map[string]bool{}, map[string]bool{}, false, time.Time{}
 		return nil
 	}
 	// The startup scan is a full scan like any other, so a clone it finds
@@ -406,6 +412,9 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		}
 		var changed map[string]bool
 		add := func(event watchEvent) error {
+			for _, root := range event.Rebound {
+				pendingRebound[root] = true
+			}
 			if event.Name == "" {
 				return nil
 			}
@@ -649,6 +658,9 @@ type watchScan struct {
 	// merged, when not nil, receives the paths this scan reports from the
 	// scan delta rather than from an event.
 	merged map[string]bool
+	// rebound holds the roots whose watch changed identity; each prior
+	// top-level path of theirs that is gone now is reported absent.
+	rebound map[string]bool
 }
 
 func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy config.Policy, req watchScan) error {
@@ -665,6 +677,16 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 	unlockScan, err := lockScan(ctx, paths.StateDir)
 	if err != nil {
 		return err
+	}
+	// The prior inventory of a rebound root, read under the lock so it is
+	// the inventory this scan replaces.
+	var prior []string
+	if len(req.rebound) != 0 {
+		prior, err = priorChildren(ctx, paths, req.rebound)
+		if err != nil {
+			unlockScan()
+			return err
+		}
 	}
 	err = runScan(ctx, quiet, nil, scanOptions{noDeepSize: true, recordScanID: &scanID})
 	unlockScan()
@@ -716,6 +738,16 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 	byPath := make(map[string]core.Entry, len(entries))
 	for _, entry := range entries {
 		byPath[entry.Path] = entry
+	}
+	// A rebound root's events around the change were dropped; what its
+	// prior inventory held and this scan does not find went away then.
+	for _, path := range prior {
+		if _, ok := byPath[path]; !ok {
+			if changed == nil {
+				changed = make(map[string]bool)
+			}
+			changed[path] = true
+		}
 	}
 	if overflow || len(req.unwatched) != 0 {
 		// Merge the complete-scan delta with delivered events. The lost
@@ -795,4 +827,25 @@ func withinUnwatched(path string, unwatched []skippedRoot) bool {
 		}
 	}
 	return false
+}
+
+// priorChildren lists the top-level paths the latest completed scan
+// inventoried under roots.
+func priorChildren(ctx context.Context, paths config.Paths, roots map[string]bool) ([]string, error) {
+	db, err := store.OpenReadOnly(ctx, paths.DatabaseFile)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	entries, _, err := priorInventory(ctx, db, scanOptions{})
+	if err != nil {
+		return nil, err
+	}
+	var children []string
+	for _, entry := range entries {
+		if roots[filepath.Dir(entry.Path)] {
+			children = append(children, entry.Path)
+		}
+	}
+	return children, nil
 }

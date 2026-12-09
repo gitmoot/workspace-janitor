@@ -21,10 +21,10 @@ type topWatcher struct {
 	// roots maps each watch descriptor to the one configured root armed on
 	// it and the directory it was armed on.
 	roots map[int32]armedRoot
-	// retired maps a descriptor unbindStale removed to its root until the
-	// kernel ends it (IN_IGNORED) or reports its directory moved: events
-	// queued on it before then still name that root (#319).
-	retired map[int32]string
+	// rebound lists the roots whose watch ended or went stale since the
+	// last rescan. Events around such a change cannot be attributed safely,
+	// so the rescan re-verifies each one's prior inventory instead.
+	rebound []string
 	pending []watchEvent
 	buffer  []byte
 	// skipped lists the configured roots this watcher could not arm, each
@@ -37,6 +37,13 @@ type topWatcher struct {
 type armedRoot struct {
 	path string
 	info os.FileInfo
+}
+
+// current reports whether the root's path still names the directory its
+// watch observes.
+func (r armedRoot) current() bool {
+	info, err := os.Lstat(r.path)
+	return err == nil && os.SameFile(info, r.info)
 }
 
 // watchRearmInterval is how often the watcher retries a root it could not
@@ -61,7 +68,7 @@ func openTopWatcher(paths []string) (*topWatcher, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &topWatcher{fd: fd, roots: make(map[int32]armedRoot, len(paths)), retired: make(map[int32]string),
+	w := &topWatcher{fd: fd, roots: make(map[int32]armedRoot, len(paths)),
 		buffer: make([]byte, 32*1024), retryAt: time.Now().Add(watchRearmInterval)}
 	for _, path := range paths {
 		skip, _, err := w.tryArm(path)
@@ -141,34 +148,40 @@ func physicalPath(path string) bool {
 }
 
 // unbindStale drops every armed root whose path no longer names the
-// directory its watch observes, such as one below a retargeted symlink or a
-// root replaced in place: the descriptor would keep reporting the old
-// directory under that path. Its kernel watch goes too, so the old
-// directory stops filling the queue, but the descriptor stays retired to
-// its root until the kernel confirms the removal or reports the directory
-// moved, so the deletions queued on it are still reported (#319). It
-// reports whether any root was dropped.
+// directory its watch observes, such as one below a retargeted symlink, a
+// renamed ancestor or a root replaced in place: the descriptor would keep
+// reporting another directory under that path. It reports whether any root
+// was dropped.
 func (w *topWatcher) unbindStale() bool {
 	dropped := false
 	for wd, root := range w.roots {
-		if info, err := os.Lstat(root.path); err == nil && os.SameFile(info, root.info) {
-			continue
+		if !root.current() {
+			w.unbind(wd)
+			dropped = true
 		}
-		w.end(wd)
-		w.retired[wd] = root.path
-		dropped = true
 	}
 	return dropped
 }
 
-// end unbinds wd: its kernel watch goes and its root joins the skipped list
-// with no cause, for the rearm that follows to arm afresh or explain.
+// unbind ends wd and removes its kernel watch, which still exists.
+func (w *topWatcher) unbind(wd int32) {
+	w.end(wd)
+	// EINVAL: the kernel removed it meanwhile, its IN_IGNORED queued.
+	_, _ = unix.InotifyRmWatch(w.fd, uint32(wd))
+	w.retryAt = time.Time{}
+}
+
+// end unbinds wd. Whatever its descriptor still has queued is dropped: a
+// name queued around the change may come from the directory the root named
+// or from the one it names now, and no event says which (#320 reviews). The
+// root joins the skipped list with no cause, for the rearm that follows to
+// arm afresh or explain, and joins rebound, so the rescan compares its prior
+// inventory with the directory it names now and reports what went away.
 func (w *topWatcher) end(wd int32) {
 	root := w.roots[wd]
 	delete(w.roots, wd)
-	// EINVAL: the kernel already removed it, its IN_IGNORED queued.
-	_, _ = unix.InotifyRmWatch(w.fd, uint32(wd))
 	w.skipped = append(w.skipped, skippedRoot{Path: root.path})
+	w.rebound = append(w.rebound, root.path)
 }
 
 // rearm retries every skipped root. It reports whether any root changed
@@ -235,12 +248,14 @@ func (w *topWatcher) next(ctx context.Context) (watchEvent, error) {
 					return watchEvent{}, err
 				}
 			}
-			if dropped || changed {
+			if dropped || changed || len(w.rebound) != 0 {
 				// A root came back or was rebound, its watch already in
 				// place. A rescan requests the full scan that sees what
 				// changed there meanwhile, without reopening every other
 				// watch or discarding what is queued.
-				return watchEvent{Rescan: true}, nil
+				event := watchEvent{Rescan: true, Rebound: w.rebound}
+				w.rebound = nil
+				return event, nil
 			}
 		}
 		fds := []unix.PollFd{{Fd: int32(w.fd), Events: unix.POLLIN}}
@@ -270,13 +285,16 @@ func (w *topWatcher) next(ctx context.Context) (watchEvent, error) {
 
 // parse queues one kernel batch in order. Only a kernel queue overflow is a
 // global gap. A root's own end (IN_DELETE_SELF, IN_MOVE_SELF, IN_IGNORED)
-// is that root's alone and a boundary: what its descriptor queued before
-// still names the root, nothing after it does, since a moved directory now
-// lives elsewhere. The root is unbound and retried at once, and the retry's
-// rescan re-inventories it, even when the same directory came straight back,
-// without reopening any other watch or discarding what is queued behind it.
+// is that root's alone: the root is unbound and retried at once, and the
+// retry's rescan re-verifies it, even when the same directory came straight
+// back, without reopening any other watch or discarding what is queued for
+// the other roots.
 func (w *topWatcher) parse(data []byte) error {
 	const header = 16 // struct inotify_event, before its variable-length name
+	// The roots this batch confirmed still name their directory. A renamed
+	// ancestor or retargeted parent link gives the root no event of its
+	// own, so a name is only credited to a root its path still names.
+	var current map[int32]bool
 	for len(data) > 0 {
 		if len(data) < header {
 			return errors.New("truncated inotify header")
@@ -290,21 +308,26 @@ func (w *topWatcher) parse(data []byte) error {
 		name := strings.TrimRight(string(data[header:header+int(nameLen)]), "\x00")
 		data = data[header+int(nameLen):]
 		root, bound := w.roots[wd]
-		retired, wasBound := w.retired[wd]
 		switch {
 		case mask&unix.IN_Q_OVERFLOW != 0:
 			w.pending = append(w.pending, watchEvent{Overflow: true})
-		case mask&(unix.IN_IGNORED|unix.IN_DELETE_SELF|unix.IN_MOVE_SELF) != 0:
-			if bound {
-				w.end(wd)
-				w.retryAt = time.Time{}
-			}
-			delete(w.retired, wd)
+		case !bound:
+			// A descriptor ended or unbound: its names are ambiguous.
+		case mask&unix.IN_IGNORED != 0:
+			// The kernel already removed the watch.
+			w.end(wd)
+			w.retryAt = time.Time{}
+		case mask&(unix.IN_DELETE_SELF|unix.IN_MOVE_SELF) != 0:
+			w.unbind(wd)
 		case name == "":
-		case bound:
+		case !current[wd] && !root.current():
+			w.unbind(wd)
+		default:
+			if current == nil {
+				current = make(map[int32]bool)
+			}
+			current[wd] = true
 			w.pending = append(w.pending, watchEvent{Root: root.path, Name: name})
-		case wasBound:
-			w.pending = append(w.pending, watchEvent{Root: retired, Name: name})
 		}
 	}
 	return nil
