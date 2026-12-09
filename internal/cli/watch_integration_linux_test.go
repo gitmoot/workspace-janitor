@@ -8,7 +8,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -370,19 +369,21 @@ func TestWatchSettlesCloneFoundAtStartup(t *testing.T) {
 // the alias stays listed unwatched with why, and events never go to the
 // alias, which a retargeted link could make name another directory.
 func TestWatchAliasOfAWatchedDirectoryStaysUnwatched(t *testing.T) {
-	for _, aliasFirst := range []bool{false, true} {
-		t.Run(fmt.Sprintf("alias first %v", aliasFirst), func(t *testing.T) {
+	for _, order := range []string{"alias returns", "alias first", "both return, alias first"} {
+		t.Run(order, func(t *testing.T) {
 			dir := t.TempDir()
 			root := filepath.Join(dir, "workspace")
-			if err := os.Mkdir(root, 0700); err != nil {
-				t.Fatal(err)
-			}
 			link := filepath.Join(dir, "link")
 			alias := filepath.Join(link, "workspace")
 			roots := []string{root, alias}
-			if aliasFirst {
+			if order != "alias returns" {
 				roots = []string{alias, root}
 				if err := os.Symlink(dir, link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if order != "both return, alias first" {
+				if err := os.Mkdir(root, 0700); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -391,13 +392,22 @@ func TestWatchAliasOfAWatchedDirectoryStaysUnwatched(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = w.close() }()
-			if !aliasFirst {
-				// The alias comes back after startup.
+			switch order {
+			case "alias returns":
 				if err := os.Symlink(dir, link); err != nil {
 					t.Fatal(err)
 				}
-				if armed, err := w.rearm(); err != nil || armed {
-					t.Fatalf("rearm = %v, %v; the alias of a watched directory must stay unwatched", armed, err)
+				if changed, err := w.rearm(); err != nil || changed {
+					t.Fatalf("rearm = %v, %v; the alias of a watched directory must stay unwatched", changed, err)
+				}
+			case "both return, alias first":
+				// Both roots were skipped at startup and are retried in
+				// configuration order, the alias first.
+				if err := os.Mkdir(root, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if changed, err := w.rearm(); err != nil || !changed {
+					t.Fatalf("rearm = %v, %v; want the returned directory armed", changed, err)
 				}
 			}
 			if got := w.unwatched(); len(got) != 1 || got[0].Path != alias || got[0].Reason != "same directory as "+root {

@@ -121,7 +121,7 @@ func runWatch(ctx context.Context, e *env, args []string) error {
 			return nil, err
 		}
 		for _, root := range watcher.unwatched() {
-			fmt.Fprintf(e.stderr, "janitor: watch root %s skipped (%s); not watched until it comes back\n", root.Path, root.Reason)
+			fmt.Fprintf(e.stderr, "janitor: watch root %s not watched (%s); scans still cover it\n", root.Path, root.Reason)
 		}
 		return watcher, nil
 	}, watchChurnInterval)
