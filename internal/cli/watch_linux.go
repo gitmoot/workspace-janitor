@@ -153,9 +153,13 @@ func (w *topWatcher) unbindStale() bool {
 	return dropped
 }
 
-// rearm retries every skipped root. It reports whether the armed set
-// changed; a root still in a root state keeps its fresh reason, and a host
-// fault fails as it does when the watcher opens.
+// rearm retries every skipped root. It reports whether any root changed
+// state: armed, took its directory's descriptor from an alias, or stayed
+// unwatched for a new reason, such as an alias whose missing parent came
+// back and now names a watched directory: scannable again, it needs the
+// rescan as much as a root that armed (#318). A root still in a root state
+// keeps its fresh reason, and a host fault fails as it does when the
+// watcher opens.
 func (w *topWatcher) rearm() (bool, error) {
 	changed := false
 	// A fresh slice: reports already written hold the previous one.
@@ -167,11 +171,10 @@ func (w *topWatcher) rearm() (bool, error) {
 			return false, err
 		case skip == nil:
 			changed = true
-		case skip.Path != root.Path:
-			// root took its directory's descriptor from an alias.
-			changed = true
-			still = append(still, *skip)
 		default:
+			// A different path: root took its directory's descriptor
+			// from an alias.
+			changed = changed || skip.Path != root.Path || skip.Reason != root.Reason
 			still = append(still, *skip)
 		}
 	}
@@ -206,6 +209,12 @@ func (w *topWatcher) next(ctx context.Context) (watchEvent, error) {
 		}
 		if !time.Now().Before(w.retryAt) {
 			w.retryAt = time.Now().Add(watchRearmInterval)
+			// Read what is queued while every descriptor still names
+			// its root: unbinding first would discard a stale root's
+			// queued deletions, which no rescan recovers (#319).
+			if err := w.drain(); err != nil {
+				return watchEvent{}, err
+			}
 			dropped := w.unbindStale()
 			changed := false
 			if len(w.skipped) != 0 {
@@ -216,11 +225,12 @@ func (w *topWatcher) next(ctx context.Context) (watchEvent, error) {
 			}
 			if dropped || changed {
 				// A root came back or was rebound, its watch already in
-				// place. A rescan requests the full scan that sees what
-				// changed there meanwhile, without reopening every other
-				// watch.
-				return watchEvent{Rescan: true}, nil
+				// place. A rescan, after the events queued before it,
+				// requests the full scan that sees what changed there
+				// meanwhile, without reopening every other watch.
+				w.pending = append(w.pending, watchEvent{Rescan: true})
 			}
+			continue
 		}
 		fds := []unix.PollFd{{Fd: int32(w.fd), Events: unix.POLLIN}}
 		_, err := unix.Poll(fds, int((200 * time.Millisecond).Milliseconds()))
@@ -233,18 +243,32 @@ func (w *topWatcher) next(ctx context.Context) (watchEvent, error) {
 		if fds[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
 			return watchEvent{Overflow: true}, nil
 		}
-		n, err := unix.Read(w.fd, w.buffer)
-		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
-			continue
-		}
-		if err != nil {
+		if err := w.drain(); err != nil {
 			return watchEvent{}, err
 		}
-		w.pending, err = parseWatchEvents(w.buffer[:n], w.roots)
+	}
+}
+
+// drain reads every queued kernel event into pending, attributed to the
+// roots bound now.
+func (w *topWatcher) drain() error {
+	for {
+		n, err := unix.Read(w.fd, w.buffer)
+		switch {
+		case errors.Is(err, unix.EINTR):
+			continue
+		case errors.Is(err, unix.EAGAIN):
+			return nil
+		case err != nil:
+			return err
+		}
+		events, err := parseWatchEvents(w.buffer[:n], w.roots)
 		if err != nil {
 			// A truncated or malformed kernel batch cannot establish absence.
-			return watchEvent{Overflow: true}, nil
+			w.pending = append(w.pending, watchEvent{Overflow: true})
+			return nil
 		}
+		w.pending = append(w.pending, events...)
 	}
 }
 

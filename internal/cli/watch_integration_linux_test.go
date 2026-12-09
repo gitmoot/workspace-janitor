@@ -397,8 +397,10 @@ func TestWatchAliasOfAWatchedDirectoryStaysUnwatched(t *testing.T) {
 				if err := os.Symlink(dir, link); err != nil {
 					t.Fatal(err)
 				}
-				if changed, err := w.rearm(); err != nil || changed {
-					t.Fatalf("rearm = %v, %v; the alias of a watched directory must stay unwatched", changed, err)
+				// Unwatched still, but scannable again: the scan that
+				// lists its paths needs the rescan (#318).
+				if changed, err := w.rearm(); err != nil || !changed {
+					t.Fatalf("rearm = %v, %v; want a change for the alias that became scannable", changed, err)
 				}
 			case "both return, alias first":
 				// Both roots were skipped at startup and are retried in
@@ -486,6 +488,46 @@ func TestWatchRebindsARootBelowARetargetedLink(t *testing.T) {
 		}
 		if event.Name == "new" && event.Root == root {
 			break
+		}
+	}
+}
+
+// A root replaced before the retry tick reads its queue keeps the deletions
+// queued on its old descriptor: rebinding first would discard them, and the
+// rescan after it reports only new paths (#319).
+func TestWatchRebindKeepsTheReplacedRootsQueuedDeletion(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "workspace")
+	if err := os.MkdirAll(filepath.Join(root, "child"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	w, err := openTopWatcher([]string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.close() }()
+	if err := os.Remove(filepath.Join(root, "child")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(root, filepath.Join(dir, "aside")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	w.retryAt = time.Time{}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		event, err := w.next(ctx)
+		if err != nil {
+			t.Fatalf("no rescan for the replaced root: %v", err)
+		}
+		if event.Name == "child" && event.Root == root {
+			return
+		}
+		if event.Rescan {
+			t.Fatal("rescan came without the deletion queued on the replaced root's old descriptor")
 		}
 	}
 }

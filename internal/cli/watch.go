@@ -133,7 +133,8 @@ type watchEvent struct {
 	Name     string
 	Overflow bool
 	// Rescan requests a full reconciliation without reopening the watcher:
-	// a skipped root came back and its watch is already armed.
+	// a root came back, was rebound or became scannable, any watch it has
+	// already armed.
 	Rescan bool
 }
 
