@@ -206,7 +206,7 @@ func runScan(ctx context.Context, e *env, args []string, opts scanOptions) error
 			report.Protected++
 		}
 		for _, evidence := range entry.Evidence {
-			if strings.HasPrefix(evidence.Signal, "unknown:") {
+			if evidence.Unknown() {
 				report.Unknowns++
 			}
 		}

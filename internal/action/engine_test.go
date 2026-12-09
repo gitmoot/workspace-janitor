@@ -206,6 +206,96 @@ func TestQuarantineRefusesOccupiedDestinationWithoutMovingSource(t *testing.T) {
 	}
 }
 
+// Revalidation observes the source's directory one level deep. A sibling the
+// walk cannot read, such as a dangling symlink, says nothing about the source
+// and must not refuse it (live 2026-12-09: /root/.codex-shared-sessions
+// refused every quarantine of a /root child). The source's own unknown state
+// still refuses.
+func TestQuarantineIgnoresAnUnreadableSiblingButNotAnUnreadableSource(t *testing.T) {
+	t.Run("dangling sibling", func(t *testing.T) {
+		e, root, _ := fixtureEngine(t)
+		source := filepath.Join(root, "cache")
+		if err := os.Mkdir(source, 0700); err != nil {
+			t.Fatal(err)
+		}
+		item := prepareFixture(t, e, source, core.Retention30Days)
+		if err := os.Symlink(filepath.Join(root, "gone"), filepath.Join(root, "dangling")); err != nil {
+			t.Fatal(err)
+		}
+		item, err := e.Quarantine(context.Background(), item)
+		if err != nil || item.State != core.CleanupQuarantined {
+			t.Fatalf("an unreadable sibling refused the source: state %s, %v", item.State, err)
+		}
+	})
+	t.Run("dangling source", func(t *testing.T) {
+		e, root, _ := fixtureEngine(t)
+		target := filepath.Join(root, "target")
+		if err := os.WriteFile(target, []byte("target"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		source := filepath.Join(root, "link")
+		if err := os.Symlink(target, source); err != nil {
+			t.Fatal(err)
+		}
+		item := prepareFixture(t, e, source, core.Retention30Days)
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+		_, err := e.Quarantine(context.Background(), item)
+		if err == nil || !strings.Contains(err.Error(), source+" is not fully observed") {
+			t.Fatalf("quarantine of a source whose own state is unknown: want the filesystem evidence gate to refuse it, got %v", err)
+		}
+		if _, err := os.Lstat(source); err != nil {
+			t.Fatalf("refused source moved: %v", err)
+		}
+	})
+}
+
+// Expiry re-checks the original pathname, where the source is absent after
+// quarantine. A complete listing of its directory observes that absence even
+// when a sibling cannot be read; a truncated listing does not.
+func TestExpiryObservesTheOriginalPathDespiteAnUnreadableSibling(t *testing.T) {
+	quarantined := func(t *testing.T) (*Engine, string, *time.Time, core.CleanupItem) {
+		e, root, clock := fixtureEngine(t)
+		source := filepath.Join(root, "cache")
+		if err := os.Mkdir(source, 0700); err != nil {
+			t.Fatal(err)
+		}
+		item, err := e.Quarantine(context.Background(), prepareFixture(t, e, source, core.Retention30Days))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(root, "gone"), filepath.Join(root, "dangling")); err != nil {
+			t.Fatal(err)
+		}
+		*clock = clock.Add(31 * 24 * time.Hour)
+		return e, root, clock, item
+	}
+	t.Run("complete listing", func(t *testing.T) {
+		e, _, _, item := quarantined(t)
+		item, err := e.Delete(context.Background(), item)
+		if err != nil || item.State != core.CleanupDeleted {
+			t.Fatalf("an unreadable sibling blocked expiry: state %s, %v", item.State, err)
+		}
+	})
+	t.Run("truncated listing", func(t *testing.T) {
+		e, root, _, item := quarantined(t)
+		for _, name := range []string{"one", "two", "three"} {
+			if err := os.WriteFile(filepath.Join(root, name), []byte(name), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.Collect.Limits.MaxDirEntries = 2
+		item, err := e.Delete(context.Background(), item)
+		if err == nil || item.State == core.CleanupDeleted || !strings.Contains(err.Error(), "was truncated") {
+			t.Fatalf("expired on a truncated listing of the original directory: state %s, %v", item.State, err)
+		}
+		if _, err := os.Lstat(item.Destination); err != nil {
+			t.Fatalf("refused receipt removed: %v", err)
+		}
+	})
+}
+
 func TestPreparedManifestRecoversAfterInterruptedWrite(t *testing.T) {
 	e, root, _ := fixtureEngine(t)
 	ctx := context.Background()
