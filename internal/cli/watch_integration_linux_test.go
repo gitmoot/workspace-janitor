@@ -319,6 +319,50 @@ func TestWatchSettlesCloneFoundInReturnedRoot(t *testing.T) {
 	}
 }
 
+// A clone made while the watcher was stopped is found by the startup scan
+// against the stored inventory, and may still lack its .git at that moment.
+// It gets the same settle revisit as a clone seen live (#310).
+func TestWatchSettlesCloneFoundAtStartup(t *testing.T) {
+	f, root, canonical := watchFixture(t)
+	if _, stderr, code := f.run(t, "scan"); code != ExitOK {
+		t.Fatalf("prior scan exited %d: %s", code, stderr)
+	}
+	clone := filepath.Join(root, "offline-clone")
+	if err := os.Mkdir(clone, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := &watchSink{reports: make(chan watchReport, 16)}
+	done := make(chan ExitCode, 1)
+	go func() {
+		done <- Run(ctx, Options{Args: []string{"watch"}, Stdout: sink, Stderr: io.Discard,
+			Lookup: config.MapLookup(f.env)})
+	}()
+	if report := nextWatchReport(t, sink.reports, clone); report.Reason != "startup" || !guidanceFor(t, report, clone).New {
+		t.Fatalf("startup did not report the offline clone as new: %+v", report)
+	}
+	// Finishing the clone writes below it only; no top-level event follows.
+	if output, err := exec.Command("git", "init", "-q", clone).CombinedOutput(); err != nil {
+		t.Fatalf("finish clone: %v %s", err, output)
+	}
+	for {
+		report := nextWatchReport(t, sink.reports, clone)
+		if report.Reason != "settled" {
+			continue
+		}
+		guidance := guidanceFor(t, report, clone)
+		if guidance.Class != "primary_project" || guidance.CanonicalLocation != filepath.Join(canonical, "offline-clone") {
+			t.Fatalf("settled clone lacked guidance: %+v", guidance)
+		}
+		break
+	}
+	cancel()
+	if code := <-done; code != ExitOK {
+		t.Fatalf("watch stopped with exit %d", code)
+	}
+}
+
 func TestWatchGuidesCloneBuiltInsideRootAfterSettlement(t *testing.T) {
 	f, root, canonical := watchFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())

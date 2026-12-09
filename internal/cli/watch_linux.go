@@ -20,6 +20,9 @@ type watchEvent struct {
 	Root     string
 	Name     string
 	Overflow bool
+	// Rescan requests a full reconciliation without reopening the watcher:
+	// a skipped root came back and its watch is already armed.
+	Rescan bool
 }
 
 type topWatcher struct {
@@ -57,12 +60,13 @@ func openTopWatcher(paths []string) (*topWatcher, error) {
 	w := &topWatcher{fd: fd, roots: make(map[int32]string, len(paths)), buffer: make([]byte, 32*1024),
 		retryAt: time.Now().Add(watchRearmInterval)}
 	for _, path := range paths {
-		if err := w.arm(path); err != nil {
-			if !rootStateError(err) {
-				_ = unix.Close(fd)
-				return nil, fmt.Errorf("watch root %s: %w", path, err)
-			}
-			w.skipped = append(w.skipped, skippedRoot{Path: path, Reason: rootCause(err)})
+		skip, err := w.tryArm(path)
+		if err != nil {
+			_ = unix.Close(fd)
+			return nil, err
+		}
+		if skip != nil {
+			w.skipped = append(w.skipped, *skip)
 		}
 	}
 	return w, nil
@@ -91,6 +95,19 @@ func (w *topWatcher) arm(path string) error {
 	return nil
 }
 
+// tryArm arms one root. A root in a root state comes back as the skippedRoot
+// to keep, its reason without the path; a host fault is an error.
+func (w *topWatcher) tryArm(path string) (*skippedRoot, error) {
+	err := w.arm(path)
+	switch {
+	case err == nil:
+		return nil, nil
+	case rootStateError(err):
+		return &skippedRoot{Path: path, Reason: rootCause(err)}, nil
+	}
+	return nil, fmt.Errorf("watch root %s: %w", path, err)
+}
+
 // rearm retries every skipped root. It reports whether any root came back;
 // a root still in a root state keeps its fresh reason, and a host fault
 // fails as it does when the watcher opens.
@@ -99,14 +116,14 @@ func (w *topWatcher) rearm() (bool, error) {
 	// A fresh slice: reports already written hold the previous one.
 	var still []skippedRoot
 	for _, root := range w.skipped {
-		err := w.arm(root.Path)
+		skip, err := w.tryArm(root.Path)
 		switch {
-		case err == nil:
-			armed = true
-		case rootStateError(err):
-			still = append(still, skippedRoot{Path: root.Path, Reason: rootCause(err)})
+		case err != nil:
+			return false, err
+		case skip != nil:
+			still = append(still, *skip)
 		default:
-			return false, fmt.Errorf("watch root %s: %w", root.Path, err)
+			armed = true
 		}
 	}
 	w.skipped = still
@@ -145,9 +162,10 @@ func (w *topWatcher) next(ctx context.Context) (watchEvent, error) {
 				return watchEvent{}, err
 			}
 			if armed {
-				// A root came back. An overflow requests the full scan that
-				// sees what appeared there while it was unwatched.
-				return watchEvent{Overflow: true}, nil
+				// A root came back, already armed. A rescan requests the
+				// full scan that sees what appeared there while it was
+				// unwatched, without reopening every other watch.
+				return watchEvent{Rescan: true}, nil
 			}
 		}
 		fds := []unix.PollFd{{Fd: int32(w.fd), Events: unix.POLLIN}}

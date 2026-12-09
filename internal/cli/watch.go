@@ -257,12 +257,6 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 	// Snapshot protected directory identities before the startup scan. Events
 	// queued during reconciliation still expose new, removed or replaced paths.
 	protected := newProtectedWatchDirs(policy)
-	if err := reconcileWatch(ctx, e, paths, policy, watchScan{reason: "startup", overflow: true, unwatched: watcher.unwatched()}); err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return err
-	}
 	// Directories awaiting their settle revisit.
 	pendingSettle := map[string]bool{}
 	var settleAt, churnAt time.Time
@@ -273,7 +267,6 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 	pendingChanged := map[string]bool{}
 	pendingOverflow := false
 	var changeAt, lastScan time.Time
-	lastScan = time.Now()
 	// fullScan runs one full reconciliation. Every full scan also carries
 	// the change work held back by watchChangeGap, including a pending
 	// overflow, so an intervening settle or churn scan cannot persist new
@@ -308,16 +301,25 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 		// every few seconds costs one scan per gap (live 2026-11-05: 165
 		// settle scans in 2 h when revisits ran 2 s after each scan). The
 		// watcher itself never acts on them.
-		for _, set := range []map[string]bool{pendingChanged, merged} {
-			for path := range set {
-				if info, err := os.Lstat(path); err == nil && info.IsDir() {
-					pendingSettle[path] = true
-					settleAt = now.Add(max(watchSettleDelay, gap))
-				}
+		for path := range merged {
+			pendingChanged[path] = true
+		}
+		for path := range pendingChanged {
+			if info, err := os.Lstat(path); err == nil && info.IsDir() {
+				pendingSettle[path] = true
+				settleAt = now.Add(max(watchSettleDelay, gap))
 			}
 		}
 		pendingChanged, pendingOverflow, changeAt = map[string]bool{}, false, time.Time{}
 		return nil
+	}
+	// The startup scan is a full scan like any other, so a clone it finds
+	// before its .git exists gets its settle revisit too (#310).
+	if err := fullScan("startup", nil, true); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
 	}
 	scanChanges := func() error { return fullScan("change", nil, false) }
 	// Settling is a full scan too; it satisfies any deferred churn and any
@@ -399,7 +401,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 			changed[path] = true
 			return nil
 		}
-		overflow := first.Overflow
+		overflow, rescan := first.Overflow, first.Rescan
 		if err := add(first); err != nil {
 			return err
 		}
@@ -415,7 +417,7 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 				cancel()
 				return err
 			}
-			overflow = event.Overflow
+			overflow, rescan = event.Overflow, rescan || event.Rescan
 			if err := add(event); err != nil {
 				cancel()
 				return err
@@ -437,13 +439,13 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 			watcher = rearmed
 			protected = newProtectedWatchDirs(policy)
 		}
-		if !overflow && len(changed) == 0 {
+		if !overflow && !rescan && len(changed) == 0 {
 			continue
 		}
 		for path := range changed {
 			pendingChanged[path] = true
 		}
-		pendingOverflow = pendingOverflow || overflow
+		pendingOverflow = pendingOverflow || overflow || rescan
 		// Held-back changes wait out the gap from the last scan.
 		if changeAt.IsZero() {
 			changeAt = lastScan.Add(gap)

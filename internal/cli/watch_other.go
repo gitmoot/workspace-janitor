@@ -11,6 +11,7 @@ type watchEvent struct {
 	Root     string
 	Name     string
 	Overflow bool
+	Rescan   bool
 }
 
 type topWatcher struct{}
