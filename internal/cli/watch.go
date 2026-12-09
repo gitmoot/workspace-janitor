@@ -153,8 +153,8 @@ type watchEvent struct {
 	// already armed.
 	Rescan bool
 	// Rebound lists the roots whose watch ended or went stale before this
-	// rescan. Their events around the change were dropped as ambiguous;
-	// the rescan reports what their prior inventory lost instead.
+	// rescan. Events around the change may be lost with the old watch, so
+	// the rescan also reports what their baseline lost.
 	Rebound []string
 }
 
@@ -296,9 +296,8 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 	gap := watchChangeGap
 	// Changes held back by the gap, and when they are due.
 	pendingChanged := map[string]bool{}
-	// Roots whose events around a change were dropped or lost, kept until
-	// a complete scan compares them with baseline (reconcileWatch clears
-	// them then).
+	// Roots whose events around a change may be lost, kept until a complete
+	// scan compares them with baseline (reconcileWatch clears them then).
 	pendingRebound := map[string]bool{}
 	baseline := watchBaseline{}
 	pendingOverflow := false
@@ -478,8 +477,10 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 			_ = watcher.close()
 			rearmed, openErr := open()
 			if openErr != nil {
+				// The final scan still reports what the gap lost (#325).
 				return errors.Join(openErr, reconcileWatch(ctx, e, paths, policy,
-					watchScan{reason: "change", changed: changed, overflow: true, deferred: deferred}))
+					watchScan{reason: "change", changed: changed, overflow: true, deferred: deferred,
+						rebound: pendingRebound, baseline: baseline}))
 			}
 			watcher = rearmed
 			protected = newProtectedWatchDirs(policy)
@@ -667,9 +668,9 @@ type watchScan struct {
 	// merged, when not nil, receives the paths this scan reports from the
 	// scan delta rather than from an event.
 	merged map[string]bool
-	// rebound holds the roots whose events around a change were dropped or
-	// lost; each baseline path of theirs that a complete scan no longer
-	// finds is reported absent, and the root is then removed from rebound.
+	// rebound holds the roots whose events around a change may be lost;
+	// each baseline path of theirs that a complete scan no longer finds is
+	// reported absent, and the root is then removed from rebound.
 	rebound map[string]bool
 	// baseline, when not nil, holds each root's top-level paths as the
 	// watcher's last complete scan found them; a complete scan replaces it.
@@ -749,7 +750,7 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 		byPath[entry.Path] = entry
 	}
 	if req.baseline != nil {
-		// A rebound root's events around the change were dropped; what its
+		// A rebound root's events around the change may be lost; what its
 		// baseline held and this scan does not find went away then, or is
 		// unknown while the filesystem walk is incomplete.
 		for root := range req.rebound {

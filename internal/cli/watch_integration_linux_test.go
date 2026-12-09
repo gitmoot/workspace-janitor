@@ -495,11 +495,9 @@ func TestWatchRebindsARootBelowARetargetedLink(t *testing.T) {
 
 // A root whose watch changes identity (replaced in place, moved aside, or
 // moved away and straight back) is that root's change alone. The watcher
-// unbinds it, drops the names its descriptor queued around the change (they
-// may come from either directory), and returns a rescan naming it; another
-// root's queued deletion still arrives, and nothing overflows every watch.
-// Whether the retry or the queue read comes first must not matter (#319,
-// #320 reviews).
+// unbinds it and returns a rescan naming it; another root's queued deletion
+// still arrives, and nothing overflows every watch. Whether the retry or the
+// queue read comes first must not matter (#319, #320 reviews).
 func TestWatchRootChangeRebindsOnlyThatRoot(t *testing.T) {
 	for _, change := range []string{"replaced", "moved aside", "moved and restored"} {
 		for _, retryFirst := range []bool{true, false} {
@@ -548,8 +546,6 @@ func TestWatchRootChangeRebindsOnlyThatRoot(t *testing.T) {
 						t.Fatalf("rescan naming %s (%v) or deletion in %s (%v) missing: %v", a, rebound, b, deleted, err)
 					case event.Overflow:
 						t.Fatal("one root's change overflowed every watch")
-					case event.Name == "elsewhere":
-						t.Fatalf("an event from the moved-aside directory named %s", event.Root)
 					}
 					rebound = rebound || event.Rescan && slices.Equal(event.Rebound, []string{a})
 					deleted = deleted || event.Root == b && event.Name == "child"
@@ -641,22 +637,30 @@ func TestWatchKeepsQueuedDeletionWhenAnotherRootReturns(t *testing.T) {
 	}
 }
 
-// A rebound root's events around the change are dropped, so its scan
-// reports what the root's baseline (the watcher's own last complete scan)
-// lost instead, and never a name from the directory it no longer names.
-// Probes from the #320 reviews: a child deleted just after the same
-// directory came back; a parent renamed (no event on the root itself) with a
-// child created only in the detached directory; and a root replaced after a
-// scan of another root became the latest scan in the store.
+// A root's watch may change identity with events still queued, or lose them.
+// Its queued names stay credited to it, and its scan also reports what the
+// root's baseline (the watcher's own last complete scan) lost. The queue is
+// read only once every change is made, so no case passes on an event read
+// before it. Probes from the #320 reviews: a child deleted just after the
+// same directory came back; a parent renamed (no event on the root itself)
+// with a child created only in the detached directory; a root replaced
+// after a scan of another root became the latest scan in the store; and a
+// root replaced while another configured root was missing at startup.
 func TestWatchReboundRootReportsWhatItsPriorInventoryLost(t *testing.T) {
-	for _, change := range []string{"moved and restored", "parent renamed", "replaced after another root's scan"} {
+	const missing = " while another root was missing"
+	for _, change := range []string{"moved and restored", "moved and restored" + missing, "parent renamed", "replaced after another root's scan", "replaced" + missing} {
 		t.Run(change, func(t *testing.T) {
 			f, _, _ := watchFixture(t)
 			parent := filepath.Join(f.home, "parent")
 			root := filepath.Join(parent, "workspace")
 			other := filepath.Join(f.home, "other")
 			known := filepath.Join(root, "known")
-			for _, dir := range []string{known, other} {
+			dirs := []string{known, other}
+			base, otherMissing := strings.CutSuffix(change, missing)
+			if otherMissing {
+				dirs = dirs[:1]
+			}
+			for _, dir := range dirs {
 				if err := os.MkdirAll(dir, 0700); err != nil {
 					t.Fatal(err)
 				}
@@ -674,7 +678,11 @@ func TestWatchReboundRootReportsWhatItsPriorInventoryLost(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			open := func() (eventWatcher, error) { return openTopWatcher([]string{root, other}) }
+			gate := make(chan struct{})
+			open := func() (eventWatcher, error) {
+				w, err := openTopWatcher([]string{root, other})
+				return &gatedWatcher{eventWatcher: w, gate: gate}, err
+			}
 			done := make(chan error, 1)
 			go func() { done <- watchLoop(ctx, e, paths, policy, open, watchChurnInterval) }()
 			deadline := time.After(20 * time.Second)
@@ -693,7 +701,7 @@ func TestWatchReboundRootReportsWhatItsPriorInventoryLost(t *testing.T) {
 			}
 			// The startup scan inventoried known; change the root after it.
 			elsewhere := filepath.Join(root, "elsewhere")
-			switch change {
+			switch base {
 			case "moved and restored":
 				aside := filepath.Join(parent, "aside")
 				for _, step := range [][2]string{{root, aside}, {aside, root}} {
@@ -704,9 +712,11 @@ func TestWatchReboundRootReportsWhatItsPriorInventoryLost(t *testing.T) {
 				if err := os.Remove(known); err != nil {
 					t.Fatal(err)
 				}
-			case "replaced after another root's scan":
-				if _, stderr, code := f.run(t, "scan", other); code != ExitOK {
-					t.Fatalf("scan of %s exited %d: %s", other, code, stderr)
+			case "replaced after another root's scan", "replaced":
+				if base == "replaced after another root's scan" {
+					if _, stderr, code := f.run(t, "scan", other); code != ExitOK {
+						t.Fatalf("scan of %s exited %d: %s", other, code, stderr)
+					}
 				}
 				if err := os.Remove(known); err != nil {
 					t.Fatal(err)
@@ -729,10 +739,22 @@ func TestWatchReboundRootReportsWhatItsPriorInventoryLost(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			// The other root's return makes the next scan complete; the
+			// startup scan was not, so no baseline names known.
+			if otherMissing {
+				if err := os.Mkdir(other, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			close(gate)
 			for {
 				report := next()
-				if slices.ContainsFunc(report.Paths, func(g watchGuidance) bool { return g.Path == elsewhere }) {
-					t.Fatalf("reported %s, a path only the detached directory had: %+v", elsewhere, report.Paths)
+				// A name from the detached directory may be checked under the
+				// root, never reported present there.
+				if slices.ContainsFunc(report.Paths, func(g watchGuidance) bool {
+					return g.Path == elsewhere && !g.ObservedAbsent && !g.Unknown
+				}) {
+					t.Fatalf("reported %s present, a path only the detached directory had: %+v", elsewhere, report.Paths)
 				}
 				if slices.ContainsFunc(report.Paths, func(g watchGuidance) bool { return g.Path == known && g.ObservedAbsent }) {
 					break
@@ -746,64 +768,103 @@ func TestWatchReboundRootReportsWhatItsPriorInventoryLost(t *testing.T) {
 	}
 }
 
+// gatedWatcher holds back every read of its watcher until gate closes, so a
+// test can finish a sequence of changes before any event is consumed.
+type gatedWatcher struct {
+	eventWatcher
+	gate <-chan struct{}
+}
+
+func (g *gatedWatcher) next(ctx context.Context) (watchEvent, error) {
+	select {
+	case <-g.gate:
+	case <-ctx.Done():
+		return watchEvent{}, ctx.Err()
+	}
+	return g.eventWatcher.next(ctx)
+}
+
 // A queue overflow loses events for every root, deletions included, and the
 // scan after it finds only new paths in its delta. Every root is therefore
 // compared with its baseline, so a known path deleted in the lost window is
-// still reported absent (#320 round-4 review).
+// still reported absent (#320 round-4 review), also by the final scan when
+// the watcher cannot be reopened (#325).
 func TestWatchOverflowReportsWhatABaselineLost(t *testing.T) {
-	f, root, _ := watchFixture(t)
-	known := filepath.Join(root, "known")
-	if err := os.Mkdir(known, 0700); err != nil {
-		t.Fatal(err)
-	}
-	sink := &watchSink{reports: make(chan watchReport, 64)}
-	e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
-	paths, err := e.resolvePaths()
-	if err != nil {
-		t.Fatal(err)
-	}
-	policy, err := e.loadPolicy(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	watcher := &chanWatcher{events: make(chan watchEvent)}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- watchLoop(ctx, e, paths, policy, func() (eventWatcher, error) { return watcher, nil }, watchChurnInterval)
-	}()
-	deadline := time.After(30 * time.Second)
-	for started := false; !started; {
-		select {
-		case report := <-sink.reports:
-			started = report.Reason == "startup"
-		case err := <-done:
-			t.Fatalf("watch loop exited: %v", err)
-		case <-deadline:
-			t.Fatal("no startup report")
-		}
-	}
-	if err := os.Remove(known); err != nil {
-		t.Fatal(err)
-	}
-	// The deletion's event is lost in the overflow.
-	watcher.events <- watchEvent{Overflow: true}
-	for {
-		select {
-		case report := <-sink.reports:
-			if slices.ContainsFunc(report.Paths, func(g watchGuidance) bool { return g.Path == known && g.ObservedAbsent }) {
-				cancel()
-				if err := <-done; err != nil {
-					t.Fatal(err)
-				}
-				return
+	for _, reopenFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reopen fails %v", reopenFails), func(t *testing.T) {
+			f, root, _ := watchFixture(t)
+			known := filepath.Join(root, "known")
+			if err := os.Mkdir(known, 0700); err != nil {
+				t.Fatal(err)
 			}
-		case err := <-done:
-			t.Fatalf("watch loop exited: %v", err)
-		case <-deadline:
-			t.Fatalf("deletion of %s, lost in an overflow, was never reported", known)
-		}
+			sink := &watchSink{reports: make(chan watchReport, 64)}
+			e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
+			paths, err := e.resolvePaths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy, err := e.loadPolicy(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			watcher := &chanWatcher{events: make(chan watchEvent)}
+			opens := 0
+			open := func() (eventWatcher, error) {
+				opens++
+				if reopenFails && opens > 1 {
+					return nil, errors.New("reopen failed")
+				}
+				return watcher, nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- watchLoop(ctx, e, paths, policy, open, watchChurnInterval) }()
+			deadline := time.After(30 * time.Second)
+			for started := false; !started; {
+				select {
+				case report := <-sink.reports:
+					started = report.Reason == "startup"
+				case err := <-done:
+					t.Fatalf("watch loop exited: %v", err)
+				case <-deadline:
+					t.Fatal("no startup report")
+				}
+			}
+			if err := os.Remove(known); err != nil {
+				t.Fatal(err)
+			}
+			// The deletion's event is lost in the overflow.
+			watcher.events <- watchEvent{Overflow: true}
+			reported := func(report watchReport) bool {
+				return slices.ContainsFunc(report.Paths, func(g watchGuidance) bool { return g.Path == known && g.ObservedAbsent })
+			}
+			for {
+				select {
+				case report := <-sink.reports:
+					if reported(report) {
+						cancel()
+						if err := <-done; (err != nil) != reopenFails {
+							t.Fatalf("watch loop returned %v", err)
+						}
+						return
+					}
+				case err := <-done:
+					// The final scan's report was written before the return.
+					for len(sink.reports) != 0 {
+						if reported(<-sink.reports) {
+							if !reopenFails {
+								t.Fatalf("watch loop exited: %v", err)
+							}
+							return
+						}
+					}
+					t.Fatalf("watch loop exited (%v) without reporting %s", err, known)
+				case <-deadline:
+					t.Fatalf("deletion of %s, lost in an overflow, was never reported", known)
+				}
+			}
+		})
 	}
 }
 
