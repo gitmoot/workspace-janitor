@@ -30,11 +30,17 @@ func volumeDocker(t *testing.T, failing *atomic.Bool) string {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	body, err := json.Marshal(map[string]any{"Volumes": []map[string]any{
-		{"Name": "fresh", "CreatedAt": now.Format(time.RFC3339), "Labels": map[string]string{"com.docker.volume.anonymous": ""},
-			"UsageData": map[string]int64{"Size": 4096, "RefCount": 0}},
-		{"Name": "older", "CreatedAt": now.Add(-48 * time.Hour).Format(time.RFC3339), "Labels": map[string]string{"com.docker.volume.anonymous": ""},
-			"UsageData": map[string]int64{"Size": 1 << 20, "RefCount": 0}},
+	anon := map[string]string{"com.docker.volume.anonymous": ""}
+	listing, err := json.Marshal(map[string]any{"Volumes": []map[string]any{
+		{"Name": "fresh", "CreatedAt": now.Format(time.RFC3339), "Labels": anon},
+		{"Name": "older", "CreatedAt": now.Add(-48 * time.Hour).Format(time.RFC3339), "Labels": anon},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage, err := json.Marshal(map[string]any{"Volumes": []map[string]any{
+		{"Name": "fresh", "UsageData": map[string]int64{"Size": 4096, "RefCount": 0}},
+		{"Name": "older", "UsageData": map[string]int64{"Size": 1 << 20, "RefCount": 0}},
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -43,8 +49,10 @@ func volumeDocker(t *testing.T, failing *atomic.Bool) string {
 		switch {
 		case r.URL.Path == "/containers/json":
 			_, _ = w.Write([]byte("[]"))
-		case r.URL.Path == "/system/df" && !failing.Load():
-			_, _ = w.Write(body)
+		case r.URL.Path == "/volumes" && !failing.Load():
+			_, _ = w.Write(listing)
+		case r.URL.Path == "/system/df":
+			_, _ = w.Write(usage)
 		default:
 			http.Error(w, "fake docker failure", http.StatusInternalServerError)
 		}
