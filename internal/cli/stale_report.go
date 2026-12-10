@@ -949,7 +949,7 @@ func reportCommand() *command {
 	return &command{
 		name:    "report",
 		usage:   "janitor report <subcommand>",
-		summary: "Weekly stale-workspace report routed to owning roles, and their release/keep replies",
+		summary: "Weekly stale-workspace report routed to owning roles, their release/keep replies, and dangling Docker volumes",
 		subcommands: []*command{
 			{
 				name:    "stale",
@@ -971,6 +971,7 @@ func reportCommand() *command {
 			},
 			reportReplyCommand(store.ReportReplyRelease, "Release a stale report entry: recorded, and archived by the next cycle only with report.release_action archive"),
 			reportReplyCommand(store.ReportReplyKeep, "Keep a stale report entry out of later reports until --until or until it changes"),
+			reportVolumesCommand(),
 		},
 	}
 }

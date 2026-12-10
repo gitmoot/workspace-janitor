@@ -32,6 +32,10 @@ type cycleReport struct {
 	CategoryArchives   *categoryArchiveReport `json:"category_archives,omitempty"`
 	ScratchCleanup     []scratchRunReport     `json:"scratch_cleanup,omitempty"`
 	CacheTrims         []cacheTrimReport      `json:"cache_trims,omitempty"`
+	// DockerVolumes reports the dangling anonymous Docker volumes and those
+	// new within the last day, when collectors.docker_socket is set. It
+	// never fails the cycle.
+	DockerVolumes *dockerVolumesReport `json:"docker_volumes,omitempty"`
 	// Refusals lists the quarantine and expiry items a safety guard
 	// declined. They stay where they were (or are recorded for
 	// investigation) and do not fail the cycle; failures still do.
@@ -91,6 +95,13 @@ func runCycle(ctx context.Context, e *env, args []string) error {
 			categoryErr = errors.Join(categoryErr, fmt.Errorf("scheduled scratch cleanup: %w", scratchErr))
 		}
 	}
+	// Docker measures every volume to answer, so ask before taking the scan
+	// lock that watcher scans wait on.
+	var volumes *dockerVolumesReport
+	if policy.Collectors.DockerSocket != "" {
+		report := dockerVolumes(ctx, policy, time.Now().UTC(), 24*time.Hour)
+		volumes = &report
+	}
 	// Hold the scan lock from this scan through the quarantine apply, so no
 	// watcher scan lands between the plan and the apply's binding check.
 	unlockScan, err := lockScan(ctx, paths.StateDir)
@@ -128,6 +139,7 @@ func runCycle(ctx context.Context, e *env, args []string) error {
 	report.Capacity = capacity
 	report.CategoryArchives = categories
 	report.ScratchCleanup = scratch
+	report.DockerVolumes = volumes
 	reportDB, err := store.OpenExisting(ctx, paths.DatabaseFile)
 	if err != nil {
 		return err

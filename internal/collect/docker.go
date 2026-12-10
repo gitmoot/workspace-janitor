@@ -260,13 +260,28 @@ func (a rootAlias) respell(path string, subtree bool) (string, bool) {
 }
 
 // listDockerContainers asks the Docker Engine at socket for every container,
-// running or not, within ctx and maxDockerResponseBytes. Only the first
-// answer counts: a redirect is not followed, and anything but 200 with a
-// JSON array fails. A missing socket returns an error matching
-// fs.ErrNotExist.
+// running or not, within ctx and maxDockerResponseBytes. A missing socket
+// returns an error matching fs.ErrNotExist.
 func listDockerContainers(ctx context.Context, socket string) ([]dockerContainer, error) {
-	if _, err := os.Stat(socket); err != nil {
+	var containers []dockerContainer
+	if err := dockerGet(ctx, socket, "/containers/json?all=1", "container listing", &containers); err != nil {
 		return nil, err
+	}
+	// JSON null decodes into a nil slice without error; [] decodes into an
+	// empty, non-nil one.
+	if containers == nil {
+		return nil, errors.New("the container listing is not a JSON array")
+	}
+	return containers, nil
+}
+
+// dockerGet decodes the Docker Engine's answer to GET path at socket into
+// out, within ctx and maxDockerResponseBytes. Only the first answer counts:
+// a redirect is not followed, and anything but 200 with valid JSON fails.
+// A missing socket returns an error matching fs.ErrNotExist.
+func dockerGet(ctx context.Context, socket, path, what string, out any) error {
+	if _, err := os.Stat(socket); err != nil {
+		return err
 	}
 	client := &http.Client{
 		Transport: &http.Transport{
@@ -278,33 +293,27 @@ func listDockerContainers(ctx context.Context, socket string) ([]dockerContainer
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/containers/json?all=1", nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker"+path, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("docker answered %s", response.Status)
+		return fmt.Errorf("docker answered %s", response.Status)
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxDockerResponseBytes+1))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if len(body) > maxDockerResponseBytes {
-		return nil, fmt.Errorf("the container listing exceeds the %d byte bound", maxDockerResponseBytes)
+		return fmt.Errorf("the %s exceeds the %d byte bound", what, maxDockerResponseBytes)
 	}
-	var containers []dockerContainer
-	if err := json.Unmarshal(body, &containers); err != nil {
-		return nil, fmt.Errorf("could not parse the container listing: %w", err)
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("could not parse the %s: %w", what, err)
 	}
-	// JSON null decodes into a nil slice without error; [] decodes into an
-	// empty, non-nil one.
-	if containers == nil {
-		return nil, errors.New("the container listing is not a JSON array")
-	}
-	return containers, nil
+	return nil
 }
