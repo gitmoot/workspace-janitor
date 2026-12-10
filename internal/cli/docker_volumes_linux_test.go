@@ -66,6 +66,8 @@ func volumeDocker(t *testing.T, failing *atomic.Bool) string {
 
 // fleetup 648398: the daily cycle reports dangling anonymous Docker volumes,
 // and a Docker that cannot answer is reported without failing the cycle.
+// With service collection off the cycle leaves Docker alone, while report
+// volumes still asks on demand (fleetup#492 post-merge review).
 func TestCycleReportsDanglingDockerVolumes(t *testing.T) {
 	f := newFixture(t)
 	var failing atomic.Bool
@@ -77,7 +79,10 @@ func TestCycleReportsDanglingDockerVolumes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	f.writePolicy(t, "roots:\n  - path: "+root+"\n    max_depth: 1\ncollectors:\n  git: false\n  processes: false\n  services: true\n  proc_root: "+proc+"\n  systemd_dirs:\n    - "+units+"\n  cron_paths: []\n  pm2_dumps: []\nprevention:\n  min_free_percent: 0\n")
+	policy := func(services string) {
+		f.writePolicy(t, "roots:\n  - path: "+root+"\n    max_depth: 1\ncollectors:\n  git: false\n  processes: false\n  services: "+services+"\n  proc_root: "+proc+"\n  systemd_dirs:\n    - "+units+"\n  cron_paths: []\n  pm2_dumps: []\nprevention:\n  min_free_percent: 0\n")
+	}
+	policy("true")
 	cycle := func() dockerVolumesReport {
 		t.Helper()
 		out, stderr, code := f.run(t, "cycle")
@@ -97,6 +102,10 @@ func TestCycleReportsDanglingDockerVolumes(t *testing.T) {
 	}
 
 	failing.Store(false)
+	policy("false")
+	if out, stderr, code := f.run(t, "cycle"); code != ExitOK || strings.Contains(out, "docker_volumes") {
+		t.Fatalf("cycle with services off: %d %s %s", code, out, stderr)
+	}
 	out, stderr, code := f.run(t, "report", "volumes", "--since", "72h")
 	if code != ExitOK || !strings.Contains(out, "dangling anonymous:") || !strings.Contains(out, "2 (1.0 MiB)") {
 		t.Fatalf("text report: %d %s %s", code, out, stderr)

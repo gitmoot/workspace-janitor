@@ -33,8 +33,8 @@ type cycleReport struct {
 	ScratchCleanup     []scratchRunReport     `json:"scratch_cleanup,omitempty"`
 	CacheTrims         []cacheTrimReport      `json:"cache_trims,omitempty"`
 	// DockerVolumes reports the dangling Docker volumes and the anonymous
-	// ones new within dockerVolumesWindow, when collectors.docker_socket is
-	// set. It never fails the cycle.
+	// ones new within dockerVolumesWindow, when collectors.services is on
+	// and collectors.docker_socket is set. It never fails the cycle.
 	DockerVolumes *dockerVolumesReport `json:"docker_volumes,omitempty"`
 	// Refusals lists the quarantine and expiry items a safety guard
 	// declined. They stay where they were (or are recorded for
@@ -98,7 +98,7 @@ func runCycle(ctx context.Context, e *env, args []string) error {
 	// Docker measures every volume to answer, so ask before taking the scan
 	// lock that watcher scans wait on.
 	var volumes *dockerVolumesReport
-	if policy.Collectors.DockerSocket != "" {
+	if policy.Collectors.Services && policy.Collectors.DockerSocket != "" {
 		report := dockerVolumes(ctx, policy.Collectors.DockerSocket, time.Now().UTC(), dockerVolumesWindow)
 		volumes = &report
 	}
