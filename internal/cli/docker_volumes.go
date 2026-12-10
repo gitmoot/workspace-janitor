@@ -106,22 +106,25 @@ func writeDockerVolumes(e *env, report dockerVolumesReport) error {
 		}
 		return t.Format(time.RFC3339)
 	}
-	sized := func(t collect.VolumeTally, unsized int) string {
+	sized := func(t collect.VolumeTally) string {
 		s := fmt.Sprintf("%d (%s)", t.Count, output.HumanBytes(t.Bytes))
-		if unsized != 0 {
-			s += ", " + strconv.Itoa(unsized) + " unsized"
+		if t.Unsized != 0 {
+			s += ", " + strconv.Itoa(t.Unsized) + " unsized"
 		}
 		return s
 	}
 	fields = append(fields,
-		output.Field{Key: "dangling anonymous:", Value: sized(v.VolumeTally, v.Unsized)},
-		output.Field{Key: "new since " + v.Since.Format(time.RFC3339) + ":", Value: sized(v.New, 0)},
+		output.Field{Key: "dangling anonymous:", Value: sized(v.VolumeTally)},
+		output.Field{Key: "new since " + v.Since.Format(time.RFC3339) + ":", Value: sized(v.New)},
 		output.Field{Key: "oldest:", Value: when(v.Oldest)},
 		output.Field{Key: "newest:", Value: when(v.Newest)},
 	)
 	if v.Undated != 0 {
 		fields = append(fields, output.Field{Key: "undated:", Value: strconv.Itoa(v.Undated)})
 	}
-	fields = append(fields, output.Field{Key: "other dangling:", Value: sized(v.Other, v.OtherUnsized)})
+	fields = append(fields, output.Field{Key: "other dangling:", Value: sized(v.Other)})
+	for _, reason := range v.Partial {
+		fields = append(fields, output.Field{Key: "partial:", Value: reason})
+	}
 	return output.WriteFields(e.stdout, fields)
 }
