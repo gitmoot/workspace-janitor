@@ -115,7 +115,14 @@ func gatherSystemd(ctx context.Context, opts *Options, report *core.CollectorRep
 		if names.bounded {
 			noteUnreadable(report, fmt.Sprintf("listing of %s was truncated at %d entries", dir, opts.Limits.MaxDirEntries))
 		}
-		sources = append(sources, systemdDirectory{path: filepath.Clean(dir), root: root, names: names.names})
+		// The kernel resolves a relative link target from the directory the
+		// link really lives in, so relative targets are matched on real paths.
+		// An unresolvable directory only loses relative multi-component targets.
+		real, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			real = ""
+		}
+		sources = append(sources, systemdDirectory{path: filepath.Clean(dir), real: real, root: root, names: names.names})
 	}
 
 	var refs []Reference
@@ -166,7 +173,9 @@ func gatherSystemd(ctx context.Context, opts *Options, report *core.CollectorRep
 }
 
 type systemdDirectory struct {
-	path  string
+	path string
+	// real is path with every symlink resolved, or "" when it could not be.
+	real  string
 	root  *os.Root
 	names []string
 }
@@ -287,13 +296,26 @@ func systemdAliasTarget(from unitLocation, target string, sources []systemdDirec
 	if target == "" || target != filepath.Clean(target) {
 		return unitLocation{}, false
 	}
+	if !strings.HasSuffix(target, ".service") {
+		return unitLocation{}, false
+	}
 	if !filepath.IsAbs(target) {
-		if filepath.Base(target) != target || !strings.HasSuffix(target, ".service") {
+		if filepath.Base(target) == target {
+			return unitLocation{directory: from.directory, name: target}, true
+		}
+		// A relative target with directories (dracut installs
+		// ../../dracut/modules.d/<module>/<unit>.service) names a unit in
+		// another configured directory, compared by real path.
+		base := sources[from.directory].real
+		if base == "" {
 			return unitLocation{}, false
 		}
-		return unitLocation{directory: from.directory, name: target}, true
-	}
-	if !strings.HasSuffix(target, ".service") {
+		resolved := filepath.Join(base, target)
+		for i, source := range sources {
+			if source.real != "" && filepath.Dir(resolved) == source.real {
+				return unitLocation{directory: i, name: filepath.Base(resolved)}, true
+			}
+		}
 		return unitLocation{}, false
 	}
 	for i, source := range sources {

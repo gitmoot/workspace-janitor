@@ -240,6 +240,40 @@ func TestSystemdAliasesReuseProvenUnitWithoutPartial(t *testing.T) {
 	}
 }
 
+// hetzner2 2026-12-14: dracut links its units into the system directory as
+// ../../dracut/modules.d/<module>/<unit>.service. With the module directory
+// configured, the alias is proven like any other; the link's directory is
+// resolved for real, as the kernel resolves it, even when configured
+// through a symlink.
+func TestSystemdRelativeAliasIntoAnotherConfiguredDirectory(t *testing.T) {
+	workspace := t.TempDir()
+	service := mustMkdir(t, filepath.Join(workspace, "service"))
+	usr := t.TempDir()
+	system := mustMkdir(t, filepath.Join(usr, "lib", "systemd", "system"))
+	module := mustMkdir(t, filepath.Join(usr, "lib", "dracut", "modules.d", "77dracut-systemd"))
+	mustWrite(t, filepath.Join(module, "dracut-mount.service"), "WorkingDirectory="+service+"\n")
+	if err := os.Symlink("../../dracut/modules.d/77dracut-systemd/dracut-mount.service", filepath.Join(system, "dracut-mount.service")); err != nil {
+		t.Fatal(err)
+	}
+	// /lib -> usr/lib, as on merged-/usr systems.
+	lib := filepath.Join(t.TempDir(), "lib")
+	if err := os.Symlink(filepath.Join(usr, "lib"), lib); err != nil {
+		t.Fatal(err)
+	}
+	for name, dirs := range map[string][]string{
+		"real":      {system, module},
+		"symlinked": {filepath.Join(lib, "systemd", "system"), module},
+	} {
+		opts := fixtureOptions(workspace)
+		opts.Services = true
+		opts.ServiceSources = ServiceSources{SystemdDirs: dirs}
+		refs, report := gatherServiceReferences(context.Background(), &opts)
+		if report.Status != core.CollectorRan || report.Unknowns != 0 || len(refs) != 1 || refs[0].Path != service {
+			t.Fatalf("%s: relative alias into a configured directory not proven: report=%+v refs=%+v", name, report, refs)
+		}
+	}
+}
+
 func TestSystemdAliasesFailClosedWhenTargetUnproven(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -260,6 +294,14 @@ func TestSystemdAliasesFailClosedWhenTargetUnproven(t *testing.T) {
 		{"relative escape", func(t *testing.T, units, _ string) {
 			t.Helper()
 			if err := os.Symlink("../outside.service", filepath.Join(units, "alias.service")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"relative into an unconfigured directory", func(t *testing.T, units, _ string) {
+			t.Helper()
+			module := mustMkdir(t, filepath.Join(units, "module"))
+			mustWrite(t, filepath.Join(module, "unit.service"), "[Service]\n")
+			if err := os.Symlink("module/unit.service", filepath.Join(units, "alias.service")); err != nil {
 				t.Fatal(err)
 			}
 		}},
