@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -225,12 +226,24 @@ func TestSystemdExecArgumentsAreReferences(t *testing.T) {
 	shellDir := mustMkdir(t, filepath.Join(workspace, "shell"))
 	program := filepath.Join(mustMkdir(t, filepath.Join(workspace, "bin")), "tool")
 	stop := filepath.Join(mustMkdir(t, filepath.Join(workspace, "stop")), "stop.sh")
+	// #352 post-merge review: continuation lines, NAME=/path and -f/path.
+	contScript := filepath.Join(mustMkdir(t, filepath.Join(workspace, "cont")), "main.py")
+	contConfig := filepath.Join(mustMkdir(t, filepath.Join(workspace, "cont-config")), "c.toml")
+	envLib := mustMkdir(t, filepath.Join(workspace, "lib"))
+	shortOpt := filepath.Join(mustMkdir(t, filepath.Join(workspace, "short")), "stop.cfg")
 	units := t.TempDir()
 	mustWrite(t, filepath.Join(units, "app.service"), "[Service]\n"+
 		"ExecStart=/usr/bin/python3 "+script+" --config="+config+"\n"+
 		"ExecStartPre=/bin/bash -c 'cd "+shellDir+" && ./prepare'\n"+
 		"ExecStartPost=-"+program+" --check\n"+
 		"ExecStop=/bin/sh \""+stop+"\"\n")
+	mustWrite(t, filepath.Join(units, "cont.service"), "[Service]\n"+
+		"ExecStart=/usr/bin/python3 \\\n"+
+		"    "+contScript+" \\\n"+
+		"# a comment inside the continuation\n"+
+		"    --config="+contConfig+"\n"+
+		"ExecStartPost=/usr/bin/env PYTHONPATH="+envLib+" /usr/bin/python3 -m app\n"+
+		"ExecStop=/usr/bin/java -jar /opt/app.jar -f"+shortOpt+"\n")
 	opts := fixtureOptions(workspace)
 	opts.Services = true
 	opts.ServiceSources = ServiceSources{SystemdDirs: []string{units}}
@@ -242,7 +255,7 @@ func TestSystemdExecArgumentsAreReferences(t *testing.T) {
 	for _, ref := range refs {
 		got[ref.Path] = true
 	}
-	for _, want := range []string{script, config, shellDir, program, stop} {
+	for _, want := range []string{script, config, shellDir, program, stop, contScript, contConfig, envLib, shortOpt} {
 		if !got[want] {
 			t.Errorf("Exec argument %s is not a reference: %+v", want, refs)
 		}
@@ -252,7 +265,7 @@ func TestSystemdExecArgumentsAreReferences(t *testing.T) {
 // Property, seeded: for 300 generated Exec* lines that mix plain, quoted,
 // --flag= and shell-command-wrapped absolute paths with relative words,
 // specifiers and systemd prefixes, execPaths returns every absolute path
-// placed in the line and nothing that is not absolute.
+// placed in the line and nothing else.
 func TestExecPathsFindsEveryPlacedPath(t *testing.T) {
 	rng := rand.New(rand.NewSource(348))
 	segment := func() string {
@@ -305,15 +318,19 @@ func TestExecPathsFindsEveryPlacedPath(t *testing.T) {
 		}
 		line := strings.Join(words, " ")
 		got := execPaths(line)
+		want := make(map[string]bool, len(placed))
+		for _, p := range placed {
+			want[filepath.Clean(p)] = true
+		}
 		found := make(map[string]bool, len(got))
 		for _, p := range got {
-			if !filepath.IsAbs(p) {
-				t.Fatalf("case %d %q: non-absolute result %q", i, line, p)
+			if !want[p] {
+				t.Fatalf("case %d %q: result %q was not placed in the line (got %q)", i, line, p, got)
 			}
 			found[p] = true
 		}
-		for _, p := range placed {
-			if !found[filepath.Clean(p)] {
+		for p := range want {
+			if !found[p] {
 				t.Fatalf("case %d %q: placed path %q missing from %q", i, line, p, got)
 			}
 		}
@@ -586,16 +603,16 @@ func TestIsEnvName(t *testing.T) {
 	}
 }
 
-func TestFirstAbsolutePathSkipsExecPrefixes(t *testing.T) {
-	cases := map[string]string{
-		"-/usr/bin/env node app.js": "/usr/bin/env",
-		"@/usr/bin/true arg":        "/usr/bin/true",
-		"relative/cmd":              "",
-		"+!/opt/tool/run":           "/opt/tool/run",
+func TestExecPathsSkipExecPrefixes(t *testing.T) {
+	cases := map[string][]string{
+		"-/usr/bin/env node app.js": {"/usr/bin/env"},
+		"@/usr/bin/true arg":        {"/usr/bin/true"},
+		"relative/cmd":              nil,
+		"+!/opt/tool/run":           {"/opt/tool/run"},
 	}
 	for value, want := range cases {
-		if got := firstAbsolutePath(value); got != want {
-			t.Errorf("firstAbsolutePath(%q) = %q, want %q", value, got, want)
+		if got := execPaths(value); !slices.Equal(got, want) {
+			t.Errorf("execPaths(%q) = %q, want %q", value, got, want)
 		}
 	}
 }
