@@ -383,11 +383,7 @@ func systemdAliasTarget(from unitLocation, target string, sources []systemdDirec
 // systemdUnitReferences extracts path-valued directives from a unit file.
 func systemdUnitReferences(unit, content string) []Reference {
 	var refs []Reference
-	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-			continue
-		}
+	for _, line := range systemdLogicalLines(content) {
 		key, value, found := strings.Cut(line, "=")
 		if !found {
 			continue
@@ -396,7 +392,7 @@ func systemdUnitReferences(unit, content string) []Reference {
 		value = strings.TrimSpace(value)
 		switch key {
 		case "WorkingDirectory":
-			if path := firstAbsolutePath(value); path != "" {
+			if path := workingDirectoryPath(value); path != "" {
 				refs = append(refs, Reference{
 					Path:       path,
 					Source:     core.SourceService,
@@ -1941,25 +1937,68 @@ func walkConfigStrings(node any, visit func(string)) {
 	}
 }
 
+// systemdLogicalLines returns the directive lines of a unit file as systemd
+// reads them: trimmed, without comments or blank lines, and with
+// backslash-newline continuations joined by a space. Comment lines inside a
+// continuation are skipped, as systemd skips them. Splitting on newlines
+// alone left 'ExecStart=/usr/bin/python3 \' as the whole command (#352
+// review), so the arguments on the following lines protected nothing.
+func systemdLogicalLines(content string) []string {
+	var lines []string
+	var pending strings.Builder
+	continuing := false
+	for _, raw := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(raw)
+		if continuing && (strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";")) {
+			continue
+		}
+		if !continuing && (line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";")) {
+			continue
+		}
+		body, more := cutContinuation(line)
+		if continuing {
+			pending.WriteByte(' ')
+		}
+		pending.WriteString(body)
+		continuing = more
+		if !more {
+			lines = append(lines, pending.String())
+			pending.Reset()
+		}
+	}
+	if continuing {
+		lines = append(lines, pending.String())
+	}
+	return lines
+}
+
+// cutContinuation reports whether line ends in a backslash that is not
+// itself escaped, and returns line without it.
+func cutContinuation(line string) (string, bool) {
+	n := 0
+	for i := len(line) - 1; i >= 0 && line[i] == '\\'; i-- {
+		n++
+	}
+	if n%2 == 1 {
+		return strings.TrimSpace(line[:len(line)-1]), true
+	}
+	return line, false
+}
+
+// systemdExecPrefixes are the special-executable prefixes systemd accepts
+// before an Exec* program (systemd.service(5), "Table 1").
+const systemdExecPrefixes = "-@+!:|"
+
 // execPaths returns every absolute path an Exec* command line names: the
-// program (after systemd's -@+!: prefixes) and every argument, including
-// --flag=/path values and words of quoted shell commands such as
-// bash -c 'cd /x && ./run'. Recording only the program (#348) left
-// 'python3 /root/app/run.py' protecting the interpreter, not the script.
+// program (after systemd's special prefixes) and every argument, including
+// --flag=/path, NAME=/path (env assignments) and -f/path values, and words
+// of quoted shell commands such as bash -c 'cd /x && ./run'. Recording only
+// the program (#348) left 'python3 /root/app/run.py' protecting the
+// interpreter, not the script. Extra references only add protection.
 func execPaths(value string) []string {
 	var paths []string
 	seen := make(map[string]bool)
-	first := true
-	forEachWord(value, 0, func(word string) {
-		if first {
-			word = strings.TrimLeft(word, "-@+!:")
-			first = false
-		}
-		if strings.HasPrefix(word, "-") {
-			if _, after, found := strings.Cut(word, "="); found {
-				word = after
-			}
-		}
+	add := func(word string) {
 		if !strings.HasPrefix(word, "/") {
 			return
 		}
@@ -1968,18 +2007,34 @@ func execPaths(value string) []string {
 			seen[path] = true
 			paths = append(paths, path)
 		}
+	}
+	first := true
+	forEachWord(value, 0, func(word string) {
+		if first {
+			word = strings.TrimLeft(word, systemdExecPrefixes)
+			first = false
+		}
+		add(word)
+		if strings.HasPrefix(word, "/") {
+			return
+		}
+		if _, after, found := strings.Cut(word, "="); found {
+			add(after)
+		} else if strings.HasPrefix(word, "-") {
+			if i := strings.IndexByte(word, '/'); i > 0 {
+				add(word[i:])
+			}
+		}
 	})
 	return paths
 }
 
-// firstAbsolutePath returns the first absolute path in a directive value,
-// skipping systemd's "-", "@", "+", "!" execution prefixes.
-func firstAbsolutePath(value string) string {
-	for _, field := range strings.Fields(value) {
-		trimmed := strings.TrimLeft(field, "-@+!:")
-		if strings.HasPrefix(trimmed, "/") {
-			return filepath.Clean(trimmed)
-		}
+// workingDirectoryPath returns the absolute path of a WorkingDirectory
+// value, without its optional "-" (missing directory is not fatal) prefix.
+func workingDirectoryPath(value string) string {
+	value = strings.TrimPrefix(strings.TrimSpace(value), "-")
+	if strings.HasPrefix(value, "/") {
+		return filepath.Clean(value)
 	}
 	return ""
 }
