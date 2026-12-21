@@ -274,6 +274,32 @@ func TestSystemdRelativeAliasIntoAnotherConfiguredDirectory(t *testing.T) {
 	}
 }
 
+// dev2306 2026-12-21: units installed with `systemctl link` are symlinks in
+// a configured directory to a unit file elsewhere (ordstudio-pixel's state
+// folders). systemd runs that file, so it is read as the unit: its
+// references protect their paths, and the collector runs clean instead of
+// making every release on the host unproven.
+func TestSystemdLinkedUnitIsReadAsTheUnit(t *testing.T) {
+	workspace := t.TempDir()
+	service := mustMkdir(t, filepath.Join(workspace, "service"))
+	units := t.TempDir()
+	outside := t.TempDir()
+	mustWrite(t, filepath.Join(outside, "linked.service"), "[Service]\nWorkingDirectory="+service+"\n")
+	if err := os.Symlink(filepath.Join(outside, "linked.service"), filepath.Join(units, "linked.service")); err != nil {
+		t.Fatal(err)
+	}
+	opts := fixtureOptions(workspace)
+	opts.Services = true
+	opts.ServiceSources = ServiceSources{SystemdDirs: []string{units}}
+	refs, report := gatherServiceReferences(context.Background(), &opts)
+	if report.Status != core.CollectorRan || report.Unknowns != 0 {
+		t.Fatalf("linked unit left the collector unproven: %+v", report)
+	}
+	if len(refs) != 1 || refs[0].Path != service {
+		t.Fatalf("linked unit's WorkingDirectory was not its one reference: %+v", refs)
+	}
+}
+
 func TestSystemdAliasesFailClosedWhenTargetUnproven(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -285,9 +311,25 @@ func TestSystemdAliasesFailClosedWhenTargetUnproven(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{"escaping", func(t *testing.T, units, outside string) {
+		{"linked to a missing file", func(t *testing.T, units, outside string) {
 			t.Helper()
-			if err := os.Symlink(filepath.Join(outside, "unscanned.service"), filepath.Join(units, "alias.service")); err != nil {
+			if err := os.Symlink(filepath.Join(outside, "missing.service"), filepath.Join(units, "alias.service")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"linked to a symlink", func(t *testing.T, units, outside string) {
+			t.Helper()
+			if err := os.Symlink("unscanned.service", filepath.Join(outside, "hop.service")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(outside, "hop.service"), filepath.Join(units, "alias.service")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"linked to an oversized file", func(t *testing.T, units, outside string) {
+			t.Helper()
+			mustWrite(t, filepath.Join(outside, "large.service"), strings.Repeat("x", maxUnitFileBytes+1))
+			if err := os.Symlink(filepath.Join(outside, "large.service"), filepath.Join(units, "alias.service")); err != nil {
 				t.Fatal(err)
 			}
 		}},
