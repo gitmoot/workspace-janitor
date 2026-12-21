@@ -380,12 +380,24 @@ func (e *Engine) receiptPolicy() safety.Policy {
 	policy.StateDir, policy.QuarantineDir = "", ""
 	policy.ProtectedPaths = make([]string, 0, len(e.Policy.ProtectedPaths))
 	for _, protected := range e.Policy.ProtectedPaths {
-		if filepath.Clean(protected) != filepath.Clean(e.Policy.StateDir) &&
-			filepath.Clean(protected) != filepath.Clean(e.Policy.QuarantineDir) {
+		// The janitor's own directories, and any protected location that
+		// holds them (hetzner2 protects /root/.local, 2026-12-21), say
+		// nothing about a receipt: every receipt lies inside them. The
+		// original pathname is still judged against the full policy.
+		if !holdsOrIs(protected, e.Policy.StateDir) && !holdsOrIs(protected, e.Policy.QuarantineDir) {
 			policy.ProtectedPaths = append(policy.ProtectedPaths, protected)
 		}
 	}
 	return policy
+}
+
+// holdsOrIs reports whether dir is path or one of its ancestors.
+func holdsOrIs(dir, path string) bool {
+	if dir == "" || path == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 // liveSessionFootprint holds a receipt to herdr by its original footprint,
