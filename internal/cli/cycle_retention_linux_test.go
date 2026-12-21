@@ -87,6 +87,62 @@ func quarantinedCache(t *testing.T, f *fixture) (cache, units string, receipt co
 	return cache, units, receipt
 }
 
+// hetzner2 2026-12-21: the policy protects /root/.local, which holds the
+// janitor's own state and quarantine directories. The quarantined copy was
+// judged against that ancestor, so every expiry was refused as
+// policy_protected and no receipt could ever be deleted. A protected
+// ancestor of the janitor's own directories does not protect its receipts;
+// the original path is still judged against the full policy.
+func TestExpiryIgnoresAProtectedAncestorOfTheQuarantine(t *testing.T) {
+	f := newFixture(t)
+	_, _, receipt := quarantinedCache(t, f)
+	paths, err := config.ResolvePaths(config.MapLookup(f.env), config.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ancestor := filepath.Dir(paths.StateDir)
+	if !strings.HasPrefix(receipt.Destination, ancestor+string(filepath.Separator)) ||
+		strings.HasPrefix(receipt.Source, ancestor+string(filepath.Separator)) {
+		t.Fatalf("fixture: %s must hold the receipt %s and not the original %s", ancestor, receipt.Destination, receipt.Source)
+	}
+	policyFile := filepath.Join(f.home, ".config", config.AppName, "policy.yaml")
+	document, err := os.ReadFile(policyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyFile, append(document, []byte("protect:\n  paths:\n    - "+ancestor+"\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := f.run(t, "apply", "--expire", "--cleanup", receipt.CleanupID, "--confirm", "--dry-run=false"); code != ExitOK {
+		t.Fatalf("expiry refused under a protected ancestor of the quarantine: %s", stderr)
+	}
+	if _, err := os.Lstat(receipt.Destination); !os.IsNotExist(err) {
+		t.Fatalf("expired receipt remains: %v", err)
+	}
+}
+
+// The same ancestor rule must not unprotect the original path: a receipt
+// whose original location is protected is still refused.
+func TestExpiryStillRefusesAProtectedOriginal(t *testing.T) {
+	f := newFixture(t)
+	cache, _, receipt := quarantinedCache(t, f)
+	policyFile := filepath.Join(f.home, ".config", config.AppName, "policy.yaml")
+	document, err := os.ReadFile(policyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyFile, append(document, []byte("protect:\n  paths:\n    - "+filepath.Dir(cache)+"\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := f.run(t, "apply", "--expire", "--cleanup", receipt.CleanupID, "--confirm", "--dry-run=false")
+	if code == ExitOK || !strings.Contains(stderr, "protected") {
+		t.Fatalf("expiry of a receipt whose original is protected: code %d %s", code, stderr)
+	}
+	if _, err := os.Lstat(receipt.Destination); err != nil {
+		t.Fatalf("receipt of a protected original was deleted: %v", err)
+	}
+}
+
 func TestScheduledExpiryRechecksOriginalReferences(t *testing.T) {
 	f := newFixture(t)
 	cache, units, receipt := quarantinedCache(t, f)
