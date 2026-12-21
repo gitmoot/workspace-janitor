@@ -27,11 +27,10 @@ func TestDailyAdvisoryServiceAliasesPreserveGlobalSafetyGate(t *testing.T) {
 			}
 			target := "canonical.service"
 			if unsafe {
-				outside := t.TempDir()
-				if err := os.WriteFile(filepath.Join(outside, "outside.service"), []byte("[Service]\n"), 0600); err != nil {
-					t.Fatal(err)
-				}
-				target = filepath.Join(outside, "outside.service")
+				// A link to a unit file outside the configured directories is
+				// read as a systemctl-linked unit; one whose file is missing
+				// stays unproven.
+				target = filepath.Join(t.TempDir(), "missing.service")
 			}
 			if err := os.Symlink(target, filepath.Join(units, "alias.service")); err != nil {
 				t.Fatal(err)

@@ -162,6 +162,17 @@ func gatherSystemd(ctx context.Context, opts *Options, report *core.CollectorRep
 		if ctx.Err() != nil {
 			return refs
 		}
+		content, linked, err := readLinkedUnit(link, sources, aliasInfos[link])
+		if linked {
+			if err != nil {
+				noteUnreadable(report, fmt.Sprintf("unproven linked unit %s: %v",
+					filepath.Join(sources[link.directory].path, link.name), err))
+				continue
+			}
+			report.Visited++
+			refs = append(refs, systemdUnitReferences(link.name, content)...)
+			continue
+		}
 		if err := proveSystemdAlias(link, sources, scanned, aliasInfos); err != nil {
 			noteUnreadable(report, fmt.Sprintf("unproven unit alias %s: %v",
 				filepath.Join(sources[link.directory].path, link.name), err))
@@ -214,6 +225,49 @@ func readSystemdUnit(root *os.Root, name string, before os.FileInfo) (string, er
 		return "", fmt.Errorf("unit changed after read")
 	}
 	return string(data), nil
+}
+
+// readLinkedUnit reads a unit installed with `systemctl link`: a symlink in a
+// configured directory whose absolute target is a unit file in a directory
+// that is not configured (dev2306 2026-12-21: two ordstudio-pixel units in
+// its state folders made every release on the host unproven). systemd loads
+// that file as the unit, so its references count like any configured
+// unit's. linked is false when the alias does not have that shape; the
+// target must then be proven as an ordinary alias. A linked target must be a
+// bounded regular file, and the alias must name it before and after the read.
+func readLinkedUnit(link unitLocation, sources []systemdDirectory, listed os.FileInfo) (content string, linked bool, err error) {
+	source := sources[link.directory]
+	target, err := source.root.Readlink(link.name)
+	if err != nil || !filepath.IsAbs(target) || target != filepath.Clean(target) || !strings.HasSuffix(target, ".service") {
+		return "", false, nil
+	}
+	dir := filepath.Dir(target)
+	for _, configured := range sources {
+		if dir == configured.path || dir == configured.real {
+			return "", false, nil
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", true, fmt.Errorf("linked unit directory unavailable: %w", err)
+	}
+	defer root.Close()
+	name := filepath.Base(target)
+	info, err := root.Lstat(name)
+	if err != nil {
+		return "", true, fmt.Errorf("linked unit unavailable: %w", err)
+	}
+	if content, err = readSystemdUnit(root, name, info); err != nil {
+		return "", true, fmt.Errorf("linked unit %s: %w", target, err)
+	}
+	now, err := source.root.Lstat(link.name)
+	if err != nil || listed == nil || !sameUnitFile(listed, now) {
+		return "", true, errors.New("alias changed during read")
+	}
+	if again, err := source.root.Readlink(link.name); err != nil || again != target {
+		return "", true, errors.New("alias changed during read")
+	}
+	return content, true, nil
 }
 
 const maxSystemdAliasHops = 8
