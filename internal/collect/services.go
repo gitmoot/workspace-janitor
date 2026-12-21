@@ -406,7 +406,7 @@ func systemdUnitReferences(unit, content string) []Reference {
 				})
 			}
 		case "ExecStart", "ExecStartPre", "ExecStartPost", "ExecStop", "ExecReload":
-			if path := firstAbsolutePath(value); path != "" {
+			for _, path := range execPaths(value) {
 				refs = append(refs, Reference{
 					Path:       path,
 					Source:     core.SourceService,
@@ -1939,6 +1939,37 @@ func walkConfigStrings(node any, visit func(string)) {
 			walkConfigStrings(child, visit)
 		}
 	}
+}
+
+// execPaths returns every absolute path an Exec* command line names: the
+// program (after systemd's -@+!: prefixes) and every argument, including
+// --flag=/path values and words of quoted shell commands such as
+// bash -c 'cd /x && ./run'. Recording only the program (#348) left
+// 'python3 /root/app/run.py' protecting the interpreter, not the script.
+func execPaths(value string) []string {
+	var paths []string
+	seen := make(map[string]bool)
+	first := true
+	forEachWord(value, 0, func(word string) {
+		if first {
+			word = strings.TrimLeft(word, "-@+!:")
+			first = false
+		}
+		if strings.HasPrefix(word, "-") {
+			if _, after, found := strings.Cut(word, "="); found {
+				word = after
+			}
+		}
+		if !strings.HasPrefix(word, "/") {
+			return
+		}
+		path := filepath.Clean(word)
+		if !seen[path] {
+			seen[path] = true
+			paths = append(paths, path)
+		}
+	})
+	return paths
 }
 
 // firstAbsolutePath returns the first absolute path in a directive value,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -209,6 +210,113 @@ func TestServiceReferencesProtectEntries(t *testing.T) {
 	}
 	if report.Visited != 3 {
 		t.Errorf("visited = %d, want the unit, cron file, and pm2 dump", report.Visited)
+	}
+}
+
+// #348 (dev2306 2026-12-21): Exec* lines recorded only the program, so
+// "python3 /root/app/run.py" protected the interpreter and not the script.
+// Every absolute path argument is a reference: plain arguments,
+// --flag=/path values, words of a quoted shell command, and the program
+// after systemd's prefixes.
+func TestSystemdExecArgumentsAreReferences(t *testing.T) {
+	workspace := t.TempDir()
+	script := filepath.Join(mustMkdir(t, filepath.Join(workspace, "script")), "run.py")
+	config := filepath.Join(mustMkdir(t, filepath.Join(workspace, "config")), "app.toml")
+	shellDir := mustMkdir(t, filepath.Join(workspace, "shell"))
+	program := filepath.Join(mustMkdir(t, filepath.Join(workspace, "bin")), "tool")
+	stop := filepath.Join(mustMkdir(t, filepath.Join(workspace, "stop")), "stop.sh")
+	units := t.TempDir()
+	mustWrite(t, filepath.Join(units, "app.service"), "[Service]\n"+
+		"ExecStart=/usr/bin/python3 "+script+" --config="+config+"\n"+
+		"ExecStartPre=/bin/bash -c 'cd "+shellDir+" && ./prepare'\n"+
+		"ExecStartPost=-"+program+" --check\n"+
+		"ExecStop=/bin/sh \""+stop+"\"\n")
+	opts := fixtureOptions(workspace)
+	opts.Services = true
+	opts.ServiceSources = ServiceSources{SystemdDirs: []string{units}}
+	refs, report := gatherServiceReferences(context.Background(), &opts)
+	if report.Status != core.CollectorRan {
+		t.Fatalf("services report = %+v", report)
+	}
+	got := make(map[string]bool)
+	for _, ref := range refs {
+		got[ref.Path] = true
+	}
+	for _, want := range []string{script, config, shellDir, program, stop} {
+		if !got[want] {
+			t.Errorf("Exec argument %s is not a reference: %+v", want, refs)
+		}
+	}
+}
+
+// Property, seeded: for 300 generated Exec* lines that mix plain, quoted,
+// --flag= and shell-command-wrapped absolute paths with relative words,
+// specifiers and systemd prefixes, execPaths returns every absolute path
+// placed in the line and nothing that is not absolute.
+func TestExecPathsFindsEveryPlacedPath(t *testing.T) {
+	rng := rand.New(rand.NewSource(348))
+	segment := func() string {
+		const letters = "abcdefghij-_.0123"
+		b := make([]byte, 1+rng.Intn(8))
+		for i := range b {
+			b[i] = letters[rng.Intn(len(letters))]
+		}
+		return strings.Trim(string(b), ".")
+	}
+	absolute := func() string {
+		parts := []string{""}
+		for range 1 + rng.Intn(4) {
+			s := segment()
+			if s == "" {
+				s = "x"
+			}
+			parts = append(parts, s)
+		}
+		return strings.Join(parts, "/")
+	}
+	for i := range 300 {
+		var words, placed []string
+		program := absolute()
+		placed = append(placed, program)
+		words = append(words, []string{"", "-", "@", "+", "!", ":", "-!"}[rng.Intn(7)]+program)
+		for range rng.Intn(6) {
+			switch rng.Intn(6) {
+			case 0:
+				p := absolute()
+				placed = append(placed, p)
+				words = append(words, p)
+			case 1:
+				p := absolute()
+				placed = append(placed, p)
+				words = append(words, "--"+segment()+"x="+p)
+			case 2:
+				p := absolute()
+				placed = append(placed, p)
+				words = append(words, "'"+p+"'")
+			case 3:
+				p := absolute()
+				placed = append(placed, p)
+				words = append(words, "-c", "'cd "+p+" && ./run'")
+			case 4:
+				words = append(words, "rel/"+segment(), "%h/"+segment(), "$HOME/"+segment())
+			default:
+				words = append(words, "--"+segment()+"x")
+			}
+		}
+		line := strings.Join(words, " ")
+		got := execPaths(line)
+		found := make(map[string]bool, len(got))
+		for _, p := range got {
+			if !filepath.IsAbs(p) {
+				t.Fatalf("case %d %q: non-absolute result %q", i, line, p)
+			}
+			found[p] = true
+		}
+		for _, p := range placed {
+			if !found[filepath.Clean(p)] {
+				t.Fatalf("case %d %q: placed path %q missing from %q", i, line, p, got)
+			}
+		}
 	}
 }
 
