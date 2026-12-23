@@ -10,39 +10,51 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-// TrimHistoryBatch bounds the scans one maintenance transaction discards, so
-// a large backlog never holds the write lock for one long transaction.
-const TrimHistoryBatch = 16
+// trimPause is how long TrimHistory leaves the write lock free before each
+// transaction. A waiting writer polls for the lock at least every 100 ms
+// (SQLite's busy handler), so it gets its turn.
+const trimPause = 250 * time.Millisecond
 
 // VacuumMinFreeRatio is the free-page share of the database file above which
 // the cycle rewrites it. Deleted rows leave free pages that later inserts
 // reuse; below this share the rewrite costs more than it returns.
 const VacuumMinFreeRatio = 0.25
 
-// TrimHistory discards eligible scan history in transactions of at most
-// TrimHistoryBatch scans, until nothing is eligible. Each transaction
-// recalculates the pins, so a scan persisted meanwhile is never trimmed.
-func (s *Store) TrimHistory(ctx context.Context, retention HistoryRetention, now time.Time) (ScanHistoryReduction, error) {
+// TrimHistory discards eligible scan history, at most trim.MaxScans scans
+// (0: all). Each scan goes in its own transaction with a pause before it: a
+// scan has thousands of rows, and deleting several at once held the write
+// lock so long that the capacity sample expired and running reviews were
+// cancelled (dev2306 2026-12-23). Each transaction recalculates the pins, so
+// a scan persisted meanwhile is never trimmed.
+func (s *Store) TrimHistory(ctx context.Context, trim HistoryTrim) (ScanHistoryReduction, error) {
 	var total ScanHistoryReduction
-	for {
-		var batch ScanHistoryReduction
+	limit := int64(trim.MaxScans)
+	trim.MaxScans = 1
+	for limit <= 0 || total.Scans+total.Released < limit {
+		select {
+		case <-ctx.Done():
+			return total, ctx.Err()
+		case <-time.After(trimPause):
+		}
+		var one ScanHistoryReduction
 		err := s.Write(ctx, func(tx *Tx) error {
 			var err error
-			batch, err = tx.TrimScanHistory(ctx, HistoryTrim{Retention: retention, Now: now, MaxScans: TrimHistoryBatch})
+			one, err = tx.TrimScanHistory(ctx, trim)
 			return err
 		})
 		if err != nil {
 			return total, err
 		}
-		total.Scans += batch.Scans
-		total.Released += batch.Released
-		total.Plans += batch.Plans
-		total.Entries += batch.Entries
-		total.Documents += batch.Documents
-		if batch.Scans+batch.Released < TrimHistoryBatch {
-			return total, nil
+		if one.Scans+one.Released == 0 {
+			break
 		}
+		total.Scans += one.Scans
+		total.Released += one.Released
+		total.Plans += one.Plans
+		total.Entries += one.Entries
+		total.Documents += one.Documents
 	}
+	return total, nil
 }
 
 // SpaceUsage is the database file's page accounting.

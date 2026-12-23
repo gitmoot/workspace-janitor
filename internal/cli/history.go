@@ -58,7 +58,7 @@ func runHistory(ctx context.Context, e *env, args []string, confirm bool) error 
 		Note: "freed SQLite pages are reclaimed by the next cycle's guarded VACUUM"}
 	now := time.Now().UTC()
 	if confirm {
-		report.Eligible, err = db.TrimHistory(ctx, retention, now)
+		report.Eligible, err = db.TrimHistory(ctx, store.HistoryTrim{Retention: retention, Now: now})
 	} else {
 		err = db.Read(ctx, func(tx *store.Tx) error {
 			report.Eligible, err = tx.ScanHistoryPreview(ctx, retention, now)
@@ -114,7 +114,7 @@ func maintainHistory(ctx context.Context, db *store.Store, paths config.Paths, p
 	}
 	defer unlock()
 	out := &historyMaintenance{}
-	if out.Trimmed, err = db.TrimHistory(ctx, historyRetention(policy), time.Now().UTC()); err != nil {
+	if out.Trimmed, err = db.TrimHistory(ctx, store.HistoryTrim{Retention: historyRetention(policy), Now: time.Now().UTC()}); err != nil {
 		return out, err
 	}
 	volume, err := measureDisk(filepath.Dir(paths.DatabaseFile))
