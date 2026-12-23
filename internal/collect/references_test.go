@@ -398,12 +398,12 @@ func TestSystemdUnitSpecifiersAndPathLists(t *testing.T) {
 		got[ref.Path] = true
 	}
 	// %S before and since systemd 254.
-	for _, want := range []string{home + "/.config/app", home + "/.local/state/app"} {
+	for _, want := range []string{"/var/lib/data", home + "/.config/app", home + "/.local/state/app"} {
 		if !got[want] {
 			t.Errorf("%s is not a reference: %+v", want, refs)
 		}
 	}
-	for _, unit := range []string{"ExecStart=%f/run\n", "WorkingDirectory=-%f/run\n", "ExecStart=/bin/x -v %f/a:/b\n"} {
+	for _, unit := range []string{"ExecStart=%f/run\n", "WorkingDirectory=-%f/run\n", "ExecStart=/bin/x -v %f/a:/b\n", "ExecStart=/bin/x -v %f:/data\n"} {
 		if _, report := gather(t.TempDir(), unit); report.Status != core.CollectorPartial || report.Unknowns != 1 {
 			t.Errorf("%q: a path of unknown start was dropped: %+v", unit, report)
 		}
@@ -524,6 +524,43 @@ func TestSystemdLinkedUnitIsReadAsTheUnit(t *testing.T) {
 	}
 	if len(refs) != 1 || refs[0].Path != service {
 		t.Fatalf("linked unit's WorkingDirectory was not its one reference: %+v", refs)
+	}
+}
+
+// %Y and %y of a linked unit name the folder and path of the real file, as
+// systemd resolves them (#362 review), not the folder that holds the link.
+// The home of a directory shared by all users is unknown, never janitor's.
+func TestSystemdFragmentAndSharedHomeSpecifiers(t *testing.T) {
+	workspace := t.TempDir()
+	checkout := mustMkdir(t, filepath.Join(workspace, "checkout"))
+	mustWrite(t, filepath.Join(checkout, "app.service"), "[Service]\nWorkingDirectory=%Y\nExecStart=%Y/run.sh %y\n")
+	via := filepath.Join(t.TempDir(), "via")
+	if err := os.Symlink(checkout, via); err != nil {
+		t.Fatal(err)
+	}
+	units := t.TempDir()
+	if err := os.Symlink(filepath.Join(via, "app.service"), filepath.Join(units, "renamed.service")); err != nil {
+		t.Fatal(err)
+	}
+	gather := func(dir string) ([]string, core.CollectorReport) {
+		opts := fixtureOptions(workspace)
+		opts.Services = true
+		opts.ServiceSources = ServiceSources{SystemdDirs: []string{dir}}
+		refs, report := gatherServiceReferences(context.Background(), &opts)
+		var paths []string
+		for _, ref := range refs {
+			paths = append(paths, ref.Path)
+		}
+		return paths, report
+	}
+	want := []string{checkout, checkout + "/run.sh", checkout + "/app.service"}
+	if got, report := gather(units); report.Unknowns != 0 || !slices.Equal(got, want) {
+		t.Errorf("linked unit: got %q, want %q (%+v)", got, want, report)
+	}
+	shared := mustMkdir(t, filepath.Join(t.TempDir(), "systemd", "user"))
+	mustWrite(t, filepath.Join(shared, "app.service"), "[Service]\nExecStart=%h/ws/run --pid=%t/x\n")
+	if got, report := gather(shared); report.Unknowns != 1 || len(got) != 1 {
+		t.Errorf("shared user unit: %%h must stay unknown: %q %+v", got, report)
 	}
 }
 

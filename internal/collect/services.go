@@ -156,7 +156,7 @@ func gatherSystemd(ctx context.Context, opts *Options, report *core.CollectorRep
 			}
 			scanned[unit] = info
 			report.Visited++
-			refs = append(refs, readUnitReferences(source.path, name, content, report)...)
+			refs = append(refs, readUnitReferences(source.path, name, unitFile(source.real, name), content, report)...)
 		}
 	}
 	for _, link := range aliases {
@@ -173,7 +173,8 @@ func gatherSystemd(ctx context.Context, opts *Options, report *core.CollectorRep
 				continue
 			}
 			report.Visited++
-			refs = append(refs, readUnitReferences(source.path, link.name, content, report)...)
+			real, _ := filepath.EvalSymlinks(filepath.Dir(target))
+			refs = append(refs, readUnitReferences(source.path, link.name, unitFile(real, filepath.Base(target)), content, report)...)
 			continue
 		}
 		if err := proveSystemdAlias(link, sources, scanned, aliasInfos); err != nil {
@@ -380,10 +381,18 @@ func systemdAliasTarget(from unitLocation, target string, sources []systemdDirec
 	return unitLocation{}, outside
 }
 
-// readUnitReferences is systemdUnitReferences for a unit loaded from dir. A
-// path that cannot be established is unknown state, never dropped.
-func readUnitReferences(dir, unit, content string, report *core.CollectorReport) []Reference {
-	refs, unresolved := systemdUnitReferences(unit, content, unitSpecifiers(dir))
+// readUnitReferences is systemdUnitReferences for a unit loaded from dir,
+// whose real path is file (elsewhere for a linked unit). A path that cannot
+// be established is unknown state, never dropped.
+func readUnitReferences(dir, unit, file, content string, report *core.CollectorReport) []Reference {
+	specifiers := unitSpecifiers(dir)
+	if file != "" {
+		for _, values := range specifiers {
+			values['y'] = file
+			values['Y'] = filepath.Dir(file)
+		}
+	}
+	refs, unresolved := systemdUnitReferences(unit, content, specifiers)
 	if len(unresolved) > 0 {
 		noteUnreadable(report, fmt.Sprintf("unit %s names %d path(s) through specifiers that cannot be resolved: %s",
 			filepath.Join(dir, unit), len(unresolved), unresolved[0]))
@@ -391,28 +400,34 @@ func readUnitReferences(dir, unit, content string, report *core.CollectorReport)
 	return refs
 }
 
+// unitFile is the real path of a unit file in realDir, or "" when realDir
+// could not be resolved: %y and %Y then stay unknown.
+func unitFile(realDir, name string) string {
+	if realDir == "" {
+		return ""
+	}
+	return filepath.Join(realDir, name)
+}
+
 // unitSpecifiers returns the values of the directory specifiers for units
 // loaded from dir (systemd.unit(5), "Specifiers"). There are two sets for a
 // user manager: %S and %L moved from ~/.config to ~/.local/state in systemd
-// 254, and recording both only adds protection.
+// 254, and recording both only adds protection. A value is given only where
+// it is certain; the rest of pathSpecifiers stays unknown.
 func unitSpecifiers(dir string) []map[byte]string {
 	dir = filepath.Clean(dir)
 	home, user := strings.CutSuffix(dir, "/.config/systemd/user")
-	if !user && filepath.Base(dir) == "user" {
-		// Shared by every user's manager; janitor inventories its own user.
-		user = true
-		home, _ = os.UserHomeDir()
-	}
-	if !user {
+	if !user && filepath.Base(dir) != "user" {
 		return []map[byte]string{{
 			'h': "/root", 'E': "/etc", 'C': "/var/cache", 'S': "/var/lib", 'L': "/var/log", 'D': "/usr/share",
-			't': "/run", 'd': "/run/credentials", 'T': "/tmp", 'V': "/var/tmp", 'Y': dir,
+			't': "/run", 'd': "/run/credentials", 'T': "/tmp", 'V': "/var/tmp",
 		}}
 	}
+	// Runtime directories are never inventoried, so any user's will do.
 	runtime := fmt.Sprintf("/run/user/%d", os.Getuid())
-	current := map[byte]string{'t': runtime, 'd': runtime + "/credentials", 'T': "/tmp", 'V': "/var/tmp", 'Y': dir}
-	if home == "" {
-		return []map[byte]string{current}
+	current := map[byte]string{'t': runtime, 'd': runtime + "/credentials", 'T': "/tmp", 'V': "/var/tmp"}
+	if !user || home == "" {
+		return []map[byte]string{current} // shared by every user's manager: no one home
 	}
 	current['h'] = home
 	current['E'] = home + "/.config"
@@ -2094,19 +2109,29 @@ const systemdExecPrefixes = "-@+!:|"
 // with a specifier of unknown value; one later in a path stays as written,
 // where the directories before it are still protected.
 func execPaths(value string) (paths, unresolved []string) {
-	add := func(word string) {
+	addPath := func(word string) {
 		path, unknown := absoluteOrUnresolved(word)
+		if path != "" {
+			paths = appendNew(paths, path)
+		}
+		if unknown != "" {
+			unresolved = appendNew(unresolved, unknown)
+		}
+	}
+	add := func(word string) {
 		if !strings.Contains(word, ":") {
-			paths, unresolved = appendNew(paths, path...), appendNew(unresolved, unknown...)
+			addPath(word)
 			return
 		}
-		// Either one path that holds a colon or a list; only the parts of a
-		// list can be unresolved.
-		paths = appendNew(paths, path...)
+		if strings.HasPrefix(word, "/") {
+			addPath(word) // one path that holds a colon, or a list
+		}
 		for _, part := range strings.Split(word, ":") {
+			if strings.HasPrefix(part, unresolvedSpecifier) && len(part) == len(unresolvedSpecifier)+1 {
+				part += "/" // -v %f:/data: the entry is the whole path
+			}
 			if !strings.HasPrefix(part, "//") { // the rest of a URL
-				path, unknown := absoluteOrUnresolved(part)
-				paths, unresolved = appendNew(paths, path...), appendNew(unresolved, unknown...)
+				addPath(part)
 			}
 		}
 	}
@@ -2118,6 +2143,10 @@ func execPaths(value string) (paths, unresolved []string) {
 		}
 		if strings.HasPrefix(word, "/") || strings.HasPrefix(word, unresolvedSpecifier) {
 			add(word)
+			return
+		}
+		if !strings.HasPrefix(word, "-") && !strings.Contains(word, "=") && strings.Contains(word, ":") {
+			add(word) // lib.jar:/srv/x.jar, volume:/data
 			return
 		}
 		if _, after, found := strings.Cut(word, "="); found {
@@ -2133,22 +2162,29 @@ func execPaths(value string) (paths, unresolved []string) {
 
 // absoluteOrUnresolved returns word as a clean absolute path, or as an
 // unresolved path when a path specifier of unknown value starts it, or
-// neither. Each result holds at most one value.
-func absoluteOrUnresolved(word string) (path, unresolved []string) {
+// neither.
+func absoluteOrUnresolved(word string) (path, unresolved string) {
 	display := strings.ReplaceAll(word, unresolvedSpecifier, "%")
 	switch {
 	case strings.HasPrefix(word, "/"):
-		return []string{filepath.Clean(display)}, nil
+		return filepath.Clean(display), ""
 	case strings.HasPrefix(word, unresolvedSpecifier) && strings.Contains(word, "/"):
-		return nil, []string{display}
+		return "", display
 	}
-	return nil, nil
+	return "", ""
 }
 
 // workingDirectoryPaths returns the absolute path of a WorkingDirectory
 // value, without its optional "-" (missing directory is not fatal) prefix.
-func workingDirectoryPaths(value string) (path, unresolved []string) {
-	return absoluteOrUnresolved(strings.TrimPrefix(strings.TrimSpace(value), "-"))
+func workingDirectoryPaths(value string) (paths, unresolved []string) {
+	path, unknown := absoluteOrUnresolved(strings.TrimPrefix(strings.TrimSpace(value), "-"))
+	if path != "" {
+		paths = []string{path}
+	}
+	if unknown != "" {
+		unresolved = []string{unknown}
+	}
+	return paths, unresolved
 }
 
 // readFileBounded reads at most limit bytes and fails when the file exceeds
