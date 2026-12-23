@@ -155,27 +155,29 @@ func gatherSystemd(ctx context.Context, opts *Options, report *core.CollectorRep
 			}
 			scanned[unit] = info
 			report.Visited++
-			refs = append(refs, systemdUnitReferences(name, content)...)
+			refs = append(refs, readUnitReferences(source.path, name, content, report)...)
 		}
 	}
 	for _, link := range aliases {
 		if ctx.Err() != nil {
 			return refs
 		}
-		content, linked, err := readLinkedUnit(link, sources, aliasInfos[link])
-		if linked {
+		source := sources[link.directory]
+		target, err := source.root.Readlink(link.name)
+		if _, kind := systemdAliasTarget(link, target, sources); err == nil && kind == aliasLinksOutside {
+			content, err := readLinkedUnit(source.root, link.name, target, aliasInfos[link])
 			if err != nil {
 				noteUnreadable(report, fmt.Sprintf("unproven linked unit %s: %v",
-					filepath.Join(sources[link.directory].path, link.name), err))
+					filepath.Join(source.path, link.name), err))
 				continue
 			}
 			report.Visited++
-			refs = append(refs, systemdUnitReferences(link.name, content)...)
+			refs = append(refs, readUnitReferences(source.path, link.name, content, report)...)
 			continue
 		}
 		if err := proveSystemdAlias(link, sources, scanned, aliasInfos); err != nil {
 			noteUnreadable(report, fmt.Sprintf("unproven unit alias %s: %v",
-				filepath.Join(sources[link.directory].path, link.name), err))
+				filepath.Join(source.path, link.name), err))
 			continue
 		}
 		report.Visited++ // known alias/mask, never a second copy of its target's refs
@@ -232,42 +234,31 @@ func readSystemdUnit(root *os.Root, name string, before os.FileInfo) (string, er
 // that is not configured (dev2306 2026-12-21: two ordstudio-pixel units in
 // its state folders made every release on the host unproven). systemd loads
 // that file as the unit, so its references count like any configured
-// unit's. linked is false when the alias does not have that shape; the
-// target must then be proven as an ordinary alias. A linked target must be a
-// bounded regular file, and the alias must name it before and after the read.
-func readLinkedUnit(link unitLocation, sources []systemdDirectory, listed os.FileInfo) (content string, linked bool, err error) {
-	source := sources[link.directory]
-	target, err := source.root.Readlink(link.name)
-	if err != nil || !filepath.IsAbs(target) || target != filepath.Clean(target) || !strings.HasSuffix(target, ".service") {
-		return "", false, nil
-	}
-	dir := filepath.Dir(target)
-	for _, configured := range sources {
-		if dir == configured.path || dir == configured.real {
-			return "", false, nil
-		}
-	}
-	root, err := os.OpenRoot(dir)
+// unit's. The target must be a bounded regular file, and the alias must name
+// it before and after the read.
+func readLinkedUnit(aliasRoot *os.Root, alias, target string, listed os.FileInfo) (string, error) {
+	root, err := os.OpenRoot(filepath.Dir(target))
 	if err != nil {
-		return "", true, fmt.Errorf("linked unit directory unavailable: %w", err)
+		return "", fmt.Errorf("linked unit directory unavailable: %w", err)
 	}
 	defer root.Close()
 	name := filepath.Base(target)
 	info, err := root.Lstat(name)
 	if err != nil {
-		return "", true, fmt.Errorf("linked unit unavailable: %w", err)
+		return "", fmt.Errorf("linked unit unavailable: %w", err)
 	}
-	if content, err = readSystemdUnit(root, name, info); err != nil {
-		return "", true, fmt.Errorf("linked unit %s: %w", target, err)
+	content, err := readSystemdUnit(root, name, info)
+	if err != nil {
+		return "", fmt.Errorf("linked unit %s: %w", target, err)
 	}
-	now, err := source.root.Lstat(link.name)
-	if err != nil || listed == nil || !sameUnitFile(listed, now) {
-		return "", true, errors.New("alias changed during read")
+	now, err := aliasRoot.Lstat(alias)
+	if err != nil || !sameUnitFile(listed, now) {
+		return "", errors.New("alias changed during read")
 	}
-	if again, err := source.root.Readlink(link.name); err != nil || again != target {
-		return "", true, errors.New("alias changed during read")
+	if again, err := aliasRoot.Readlink(alias); err != nil || again != target {
+		return "", errors.New("alias changed during read")
 	}
-	return content, true, nil
+	return content, nil
 }
 
 const maxSystemdAliasHops = 8
@@ -317,8 +308,8 @@ func proveSystemdAlias(start unitLocation, sources []systemdDirectory,
 			proven = true
 			break
 		}
-		next, ok := systemdAliasTarget(current, target, sources)
-		if !ok {
+		next, kind := systemdAliasTarget(current, target, sources)
+		if kind != aliasNamesConfigured {
 			return fmt.Errorf("target escapes or is not a configured service definition")
 		}
 		current = next
@@ -346,43 +337,114 @@ func proveSystemdAlias(start unitLocation, sources []systemdDirectory,
 	return nil
 }
 
-func systemdAliasTarget(from unitLocation, target string, sources []systemdDirectory) (unitLocation, bool) {
-	if target == "" || target != filepath.Clean(target) {
-		return unitLocation{}, false
+type aliasKind int
+
+const (
+	aliasUnproven        aliasKind = iota // not a target the collector accepts
+	aliasNamesConfigured                  // a unit in a configured directory
+	aliasLinksOutside                     // `systemctl link`: a unit file elsewhere
+)
+
+// systemdAliasTarget classifies what an alias names. The target's directory
+// is resolved as the kernel resolves it, from the directory the link really
+// lives in and through any symlink on the way (dracut installs
+// ../../dracut/modules.d/<module>/<unit>.service; a merged-/usr host spells
+// /usr/lib as /lib), and compared to each configured directory's real path.
+// Only directories are looked up; nothing in them is read. Only an absolute
+// target may lead outside the configured directories.
+func systemdAliasTarget(from unitLocation, target string, sources []systemdDirectory) (unitLocation, aliasKind) {
+	if target == "" || target != filepath.Clean(target) || !strings.HasSuffix(target, ".service") {
+		return unitLocation{}, aliasUnproven
 	}
-	if !strings.HasSuffix(target, ".service") {
-		return unitLocation{}, false
+	name := filepath.Base(target)
+	if name == target {
+		return unitLocation{directory: from.directory, name: name}, aliasNamesConfigured
 	}
+	dir, outside := filepath.Dir(target), aliasLinksOutside
 	if !filepath.IsAbs(target) {
-		if filepath.Base(target) == target {
-			return unitLocation{directory: from.directory, name: target}, true
-		}
-		// A relative target with directories (dracut installs
-		// ../../dracut/modules.d/<module>/<unit>.service) names a unit in
-		// another configured directory, compared by real path.
 		base := sources[from.directory].real
 		if base == "" {
-			return unitLocation{}, false
+			return unitLocation{}, aliasUnproven
 		}
-		resolved := filepath.Join(base, target)
-		for i, source := range sources {
-			if source.real != "" && filepath.Dir(resolved) == source.real {
-				return unitLocation{directory: i, name: filepath.Base(resolved)}, true
-			}
-		}
-		return unitLocation{}, false
+		// base holds no symlink and target is clean, so its leading ".."
+		// elements can be applied to the text.
+		dir, outside = filepath.Join(base, dir), aliasUnproven
 	}
+	real, err := filepath.EvalSymlinks(dir)
 	for i, source := range sources {
-		if filepath.Dir(target) == source.path {
-			return unitLocation{directory: i, name: filepath.Base(target)}, true
+		if dir == source.path || err == nil && real == source.real {
+			return unitLocation{directory: i, name: name}, aliasNamesConfigured
 		}
 	}
-	return unitLocation{}, false
+	return unitLocation{}, outside
 }
 
-// systemdUnitReferences extracts path-valued directives from a unit file.
-func systemdUnitReferences(unit, content string) []Reference {
-	var refs []Reference
+// readUnitReferences is systemdUnitReferences for a unit loaded from dir. A
+// path that cannot be established is unknown state, never dropped.
+func readUnitReferences(dir, unit, content string, report *core.CollectorReport) []Reference {
+	refs, unresolved := systemdUnitReferences(unit, content, unitSpecifiers(dir))
+	if len(unresolved) > 0 {
+		noteUnreadable(report, fmt.Sprintf("unit %s names %d path(s) through specifiers that cannot be resolved: %s",
+			filepath.Join(dir, unit), len(unresolved), unresolved[0]))
+	}
+	return refs
+}
+
+// unitSpecifiers returns the directory specifiers of the manager that loads
+// units from dir (systemd.unit(5), "Specifiers"). A per-user unit directory
+// belongs to a user manager, whose home is the one that holds the directory.
+func unitSpecifiers(dir string) map[byte]string {
+	specifiers := map[byte]string{'T': "/tmp", 'V': "/var/tmp"}
+	if home, ok := strings.CutSuffix(filepath.Clean(dir), "/.config/systemd/user"); ok && home != "" {
+		specifiers['h'] = home
+		specifiers['E'] = home + "/.config"
+		specifiers['C'] = home + "/.cache"
+		specifiers['S'] = home + "/.local/state"
+		specifiers['L'] = home + "/.local/state/log"
+		return specifiers
+	}
+	if filepath.Base(dir) == "user" {
+		return specifiers // shared by every user's manager: no one home
+	}
+	specifiers['h'] = "/root"
+	specifiers['E'] = "/etc"
+	specifiers['C'] = "/var/cache"
+	specifiers['S'] = "/var/lib"
+	specifiers['L'] = "/var/log"
+	specifiers['t'] = "/run"
+	return specifiers
+}
+
+// unresolvedSpecifier stands for the "%" of a specifier without a known
+// value, to tell it from the literal "%" an escaped "%%" leaves behind.
+const unresolvedSpecifier = "\x00"
+
+func expandSpecifiers(value string, specifiers map[byte]string) string {
+	if !strings.Contains(value, "%") {
+		return value
+	}
+	var out strings.Builder
+	for i := 0; i < len(value); i++ {
+		if value[i] != '%' || i+1 == len(value) {
+			out.WriteByte(value[i])
+			continue
+		}
+		i++
+		if value[i] == '%' {
+			out.WriteByte('%')
+		} else if known, ok := specifiers[value[i]]; ok {
+			out.WriteString(known)
+		} else {
+			out.WriteString(unresolvedSpecifier)
+			out.WriteByte(value[i])
+		}
+	}
+	return out.String()
+}
+
+// systemdUnitReferences extracts path-valued directives from a unit file,
+// and the paths whose start no known specifier resolves.
+func systemdUnitReferences(unit, content string, specifiers map[byte]string) (refs []Reference, unresolved []string) {
 	for _, line := range systemdLogicalLines(content) {
 		key, value, found := strings.Cut(line, "=")
 		if !found {
@@ -392,7 +454,11 @@ func systemdUnitReferences(unit, content string) []Reference {
 		value = strings.TrimSpace(value)
 		switch key {
 		case "WorkingDirectory":
-			if path := workingDirectoryPath(value); path != "" {
+			path, unknown := workingDirectoryPath(expandSpecifiers(value, specifiers))
+			if unknown != "" {
+				unresolved = append(unresolved, unknown)
+			}
+			if path != "" {
 				refs = append(refs, Reference{
 					Path:       path,
 					Source:     core.SourceService,
@@ -402,7 +468,9 @@ func systemdUnitReferences(unit, content string) []Reference {
 				})
 			}
 		case "ExecStart", "ExecStartPre", "ExecStartPost", "ExecStop", "ExecReload":
-			for _, path := range execPaths(value) {
+			paths, unknown := execPaths(expandSpecifiers(value, specifiers))
+			unresolved = append(unresolved, unknown...)
+			for _, path := range paths {
 				refs = append(refs, Reference{
 					Path:       path,
 					Source:     core.SourceService,
@@ -416,7 +484,7 @@ func systemdUnitReferences(unit, content string) []Reference {
 			// values are never read.
 		}
 	}
-	return refs
+	return refs, unresolved
 }
 
 func gatherCron(ctx context.Context, opts *Options, report *core.CollectorReport) []Reference {
@@ -1991,21 +2059,36 @@ const systemdExecPrefixes = "-@+!:|"
 
 // execPaths returns every absolute path an Exec* command line names: the
 // program (after systemd's special prefixes) and every argument, including
-// --flag=/path, NAME=/path (env assignments) and -f/path values, and words
-// of quoted shell commands such as bash -c 'cd /x && ./run'. Recording only
-// the program (#348) left 'python3 /root/app/run.py' protecting the
+// --flag=/path, NAME=/path (env assignments) and -f/path values, each entry
+// of a colon-separated list (PYTHONPATH=/a:/b, -v /host:/container), and
+// words of quoted shell commands such as bash -c 'cd /x && ./run'. Recording
+// only the program (#348) left 'python3 /root/app/run.py' protecting the
 // interpreter, not the script. Extra references only add protection.
-func execPaths(value string) []string {
-	var paths []string
+//
+// value has its specifiers expanded. unresolved holds the paths that start
+// with a specifier of unknown value; one later in a path stays as written,
+// where the directories before it are still protected.
+func execPaths(value string) (paths, unresolved []string) {
 	seen := make(map[string]bool)
-	add := func(word string) {
-		if !strings.HasPrefix(word, "/") {
-			return
+	addPath := func(word string) {
+		path, unknown := absoluteOrUnresolved(word)
+		if unknown != "" {
+			unresolved = append(unresolved, unknown)
 		}
-		path := filepath.Clean(word)
-		if !seen[path] {
+		if path != "" && !seen[path] {
 			seen[path] = true
 			paths = append(paths, path)
+		}
+	}
+	add := func(word string) {
+		addPath(word)
+		if !strings.Contains(word, ":") {
+			return
+		}
+		for _, part := range strings.Split(word, ":") {
+			if !strings.HasPrefix(part, "//") { // the rest of a URL
+				addPath(part)
+			}
 		}
 	}
 	first := true
@@ -2014,29 +2097,38 @@ func execPaths(value string) []string {
 			word = strings.TrimLeft(word, systemdExecPrefixes)
 			first = false
 		}
-		add(word)
-		if strings.HasPrefix(word, "/") {
+		if strings.HasPrefix(word, "/") || strings.HasPrefix(word, unresolvedSpecifier) {
+			add(word)
 			return
 		}
 		if _, after, found := strings.Cut(word, "="); found {
 			add(after)
 		} else if strings.HasPrefix(word, "-") {
-			if i := strings.IndexByte(word, '/'); i > 0 {
+			if i := strings.IndexAny(word, "/"+unresolvedSpecifier); i > 0 {
 				add(word[i:])
 			}
 		}
 	})
-	return paths
+	return paths, unresolved
+}
+
+// absoluteOrUnresolved returns word as a clean absolute path, or as an
+// unresolved path when a specifier of unknown value starts it.
+func absoluteOrUnresolved(word string) (path, unresolved string) {
+	display := strings.ReplaceAll(word, unresolvedSpecifier, "%")
+	switch {
+	case strings.HasPrefix(word, "/"):
+		return filepath.Clean(display), ""
+	case strings.HasPrefix(word, unresolvedSpecifier) && strings.Contains(word, "/"):
+		return "", display
+	}
+	return "", ""
 }
 
 // workingDirectoryPath returns the absolute path of a WorkingDirectory
 // value, without its optional "-" (missing directory is not fatal) prefix.
-func workingDirectoryPath(value string) string {
-	value = strings.TrimPrefix(strings.TrimSpace(value), "-")
-	if strings.HasPrefix(value, "/") {
-		return filepath.Clean(value)
-	}
-	return ""
+func workingDirectoryPath(value string) (path, unresolved string) {
+	return absoluteOrUnresolved(strings.TrimPrefix(strings.TrimSpace(value), "-"))
 }
 
 // readFileBounded reads at most limit bytes and fails when the file exceeds

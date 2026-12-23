@@ -263,9 +263,10 @@ func TestSystemdExecArgumentsAreReferences(t *testing.T) {
 }
 
 // Property, seeded: for 300 generated Exec* lines that mix plain, quoted,
-// --flag= and shell-command-wrapped absolute paths with relative words,
-// specifiers and systemd prefixes, execPaths returns every absolute path
-// placed in the line and nothing else.
+// --flag=, colon-listed, %h and shell-command-wrapped absolute paths with
+// relative words, escaped "%%", unknown specifiers and systemd prefixes,
+// execPaths returns every absolute path placed in the line and nothing else,
+// and reports exactly the paths an unknown specifier starts.
 func TestExecPathsFindsEveryPlacedPath(t *testing.T) {
 	rng := rand.New(rand.NewSource(348))
 	segment := func() string {
@@ -288,12 +289,12 @@ func TestExecPathsFindsEveryPlacedPath(t *testing.T) {
 		return strings.Join(parts, "/")
 	}
 	for i := range 300 {
-		var words, placed []string
+		var words, placed, unknown []string
 		program := absolute()
 		placed = append(placed, program)
 		words = append(words, []string{"", "-", "@", "+", "!", ":", "-!"}[rng.Intn(7)]+program)
 		for range rng.Intn(6) {
-			switch rng.Intn(6) {
+			switch rng.Intn(9) {
 			case 0:
 				p := absolute()
 				placed = append(placed, p)
@@ -311,13 +312,28 @@ func TestExecPathsFindsEveryPlacedPath(t *testing.T) {
 				placed = append(placed, p)
 				words = append(words, "-c", "'cd "+p+" && ./run'")
 			case 4:
-				words = append(words, "rel/"+segment(), "%h/"+segment(), "$HOME/"+segment())
+				words = append(words, "rel/"+segment(), "$HOME/"+segment(), "+%%F/%%T", "--f=%%Y/%%m", "%n")
+			case 5:
+				p, q := absolute(), absolute()
+				placed = append(placed, p+":"+q, p, q)
+				words = append(words, []string{"-v ", "A=", "-X", ""}[rng.Intn(4)]+p+":"+q)
+			case 6:
+				p := absolute()
+				placed = append(placed, "/home/u"+p)
+				words = append(words, []string{"", "--x=", "-f"}[rng.Intn(3)]+"%h"+p)
+			case 7:
+				p := "%i" + absolute()
+				unknown = append(unknown, p)
+				words = append(words, []string{"", "--x=", "-f"}[rng.Intn(3)]+p)
 			default:
 				words = append(words, "--"+segment()+"x")
 			}
 		}
 		line := strings.Join(words, " ")
-		got := execPaths(line)
+		got, unresolved := execPaths(expandSpecifiers(line, unitSpecifiers("/home/u/.config/systemd/user")))
+		if !slices.Equal(unresolved, unknown) {
+			t.Fatalf("case %d %q: unresolved %q, want %q", i, line, unresolved, unknown)
+		}
 		want := make(map[string]bool, len(placed))
 		for _, p := range placed {
 			want[filepath.Clean(p)] = true
@@ -333,6 +349,45 @@ func TestExecPathsFindsEveryPlacedPath(t *testing.T) {
 			if !found[p] {
 				t.Fatalf("case %d %q: placed path %q missing from %q", i, line, p, got)
 			}
+		}
+	}
+}
+
+// Specifiers and path lists in a unit protect what they name (#353, #356):
+// fleet-tick.service on dev2306 runs in %h/deimos/adspower-fleet. A path
+// that starts with a specifier of unknown value leaves the collector partial.
+func TestSystemdUnitSpecifiersAndPathLists(t *testing.T) {
+	gather := func(home, unit string) ([]Reference, core.CollectorReport) {
+		units := mustMkdir(t, filepath.Join(home, ".config", "systemd", "user"))
+		mustWrite(t, filepath.Join(units, "app.service"), "[Service]\n"+unit)
+		opts := fixtureOptions(home)
+		opts.Services = true
+		opts.ServiceSources = ServiceSources{SystemdDirs: []string{units}}
+		return gatherServiceReferences(context.Background(), &opts)
+	}
+	home := t.TempDir()
+	refs, report := gather(home, "WorkingDirectory=%h/work\n"+
+		"ExecStart=%h/venv/bin/python %C/app/run.py\n"+
+		"ExecStartPre=/usr/bin/env PYTHONPATH=/opt/a:"+home+"/lib /bin/date +%%F/%%T\n"+
+		"ExecStop=/usr/bin/tool "+home+"/releases/%i/stop --url=http://host/x\n")
+	if report.Status != core.CollectorRan || report.Unknowns != 0 {
+		t.Fatalf("resolvable specifiers left the collector unproven: %+v", report)
+	}
+	got := make(map[string]bool)
+	for _, ref := range refs {
+		got[ref.Path] = true
+	}
+	for _, want := range []string{"/work", "/venv/bin/python", "/.cache/app/run.py", "/lib", "/releases/%i/stop"} {
+		if !got[home+want] {
+			t.Errorf("%s is not a reference: %+v", home+want, refs)
+		}
+	}
+	if got["/host/x"] {
+		t.Errorf("a URL's host became a path: %+v", refs)
+	}
+	for _, unit := range []string{"ExecStart=%i/run\n", "WorkingDirectory=-%i/run\n"} {
+		if _, report := gather(t.TempDir(), unit); report.Status != core.CollectorPartial || report.Unknowns != 1 {
+			t.Errorf("%q: a path of unknown start was dropped: %+v", unit, report)
 		}
 	}
 }
@@ -395,6 +450,35 @@ func TestSystemdRelativeAliasIntoAnotherConfiguredDirectory(t *testing.T) {
 		refs, report := gatherServiceReferences(context.Background(), &opts)
 		if report.Status != core.CollectorRan || report.Unknowns != 0 || len(refs) != 1 || refs[0].Path != service {
 			t.Fatalf("%s: relative alias into a configured directory not proven: report=%+v refs=%+v", name, report, refs)
+		}
+	}
+}
+
+// A target that reaches a configured directory through a symlinked
+// component names the unit scanned there (#342 relative, #351 absolute): it
+// is proven, and its references are not recorded a second time.
+func TestSystemdAliasThroughSymlinkedDirectoryIsTheScannedUnit(t *testing.T) {
+	workspace := t.TempDir()
+	service := mustMkdir(t, filepath.Join(workspace, "service"))
+	base := t.TempDir()
+	system := mustMkdir(t, filepath.Join(base, "system"))
+	module := mustMkdir(t, filepath.Join(base, "module"))
+	mustWrite(t, filepath.Join(module, "real.service"), "[Service]\nWorkingDirectory="+service+"\n")
+	if err := os.Symlink(module, filepath.Join(base, "via")); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"../via/real.service", filepath.Join(base, "via", "real.service")} {
+		link := filepath.Join(system, "alias.service")
+		_ = os.Remove(link)
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		opts := fixtureOptions(workspace)
+		opts.Services = true
+		opts.ServiceSources = ServiceSources{SystemdDirs: []string{system, module}}
+		refs, report := gatherServiceReferences(context.Background(), &opts)
+		if report.Status != core.CollectorRan || report.Unknowns != 0 || len(refs) != 1 {
+			t.Errorf("%s: report=%+v refs=%+v", target, report, refs)
 		}
 	}
 }
@@ -611,7 +695,7 @@ func TestExecPathsSkipExecPrefixes(t *testing.T) {
 		"+!/opt/tool/run":           {"/opt/tool/run"},
 	}
 	for value, want := range cases {
-		if got := execPaths(value); !slices.Equal(got, want) {
+		if got, _ := execPaths(value); !slices.Equal(got, want) {
 			t.Errorf("execPaths(%q) = %q, want %q", value, got, want)
 		}
 	}
