@@ -388,7 +388,7 @@ func TestSystemdUnitSpecifiersAndPathLists(t *testing.T) {
 	// Valid units that must not leave the collector partial (#357 review):
 	// the runtime directory, and names that never start an absolute path.
 	home = t.TempDir()
-	refs, report = gather(home, "ExecStart=/usr/bin/podman run --cidfile=%t/%n.ctr-id -v %p:/var/lib/data -t %i/topic %S/app\n"+
+	refs, report = gather(home, "ExecStart=/usr/bin/podman run --cidfile=%t/%n.ctr-id -v %p:/var/lib/data -t %i/topic %S/app -listen %I:443 :%I %I/x\n"+
 		"ExecStop=/bin/rm -f %t/%n.ctr-id\n")
 	if report.Status != core.CollectorRan || report.Unknowns != 0 {
 		t.Errorf("ordinary user unit left the collector unproven: %+v", report)
@@ -403,7 +403,7 @@ func TestSystemdUnitSpecifiersAndPathLists(t *testing.T) {
 			t.Errorf("%s is not a reference: %+v", want, refs)
 		}
 	}
-	for _, unit := range []string{"ExecStart=%f/run\n", "WorkingDirectory=-%f/run\n", "ExecStart=/bin/x -v %f/a:/b\n", "ExecStart=/bin/x -v %f:/data\n"} {
+	for _, unit := range []string{"ExecStart=%f/run\n", "WorkingDirectory=-%f/run\n", "ExecStart=/bin/x -v %f/a:/b\n", "ExecStart=/bin/x -v %f:/data\n", "WorkingDirectory=%f\n"} {
 		if _, report := gather(t.TempDir(), unit); report.Status != core.CollectorPartial || report.Unknowns != 1 {
 			t.Errorf("%q: a path of unknown start was dropped: %+v", unit, report)
 		}
