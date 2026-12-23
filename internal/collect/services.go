@@ -441,9 +441,11 @@ func unitSpecifiers(dir string) []map[byte]string {
 	return []map[byte]string{current, before254}
 }
 
-// pathSpecifiers are the specifiers that may expand to an absolute path. Any
+// pathSpecifiers are the specifiers that expand to an absolute path. Any
 // other one is a name (%i, %n, %u, %H, ...), so a word it starts is relative.
-const pathSpecifiers = "hECSLDtdTVYyfI"
+// %I is one of those: unescaping leaves out the leading slash, which %f adds,
+// and units use it for addresses, ports and displays (-listen %I:443).
+const pathSpecifiers = "hECSLDtdTVYyf"
 
 // unresolvedSpecifier stands for the "%" of a path specifier without a known
 // value, to tell it from a "%" that cannot start an absolute path.
@@ -2127,10 +2129,12 @@ func execPaths(value string) (paths, unresolved []string) {
 			addPath(word) // one path that holds a colon, or a list
 		}
 		for _, part := range strings.Split(word, ":") {
-			if strings.HasPrefix(part, unresolvedSpecifier) && len(part) == len(unresolvedSpecifier)+1 {
-				part += "/" // -v %f:/data: the entry is the whole path
-			}
-			if !strings.HasPrefix(part, "//") { // the rest of a URL
+			switch {
+			case strings.HasPrefix(part, "//"): // the rest of a URL
+			case len(part) == len(unresolvedSpecifier)+1 && strings.HasPrefix(part, unresolvedSpecifier):
+				// -v %f:/data: the specifier is the whole path.
+				unresolved = appendNew(unresolved, "%"+part[len(unresolvedSpecifier):])
+			default:
 				addPath(part)
 			}
 		}
@@ -2176,15 +2180,16 @@ func absoluteOrUnresolved(word string) (path, unresolved string) {
 
 // workingDirectoryPaths returns the absolute path of a WorkingDirectory
 // value, without its optional "-" (missing directory is not fatal) prefix.
+// The value is always a path, so an unknown specifier alone is unresolved.
 func workingDirectoryPaths(value string) (paths, unresolved []string) {
-	path, unknown := absoluteOrUnresolved(strings.TrimPrefix(strings.TrimSpace(value), "-"))
-	if path != "" {
-		paths = []string{path}
+	value = strings.TrimPrefix(strings.TrimSpace(value), "-")
+	if strings.HasPrefix(value, unresolvedSpecifier) {
+		return nil, []string{strings.ReplaceAll(value, unresolvedSpecifier, "%")}
 	}
-	if unknown != "" {
-		unresolved = []string{unknown}
+	if path, _ := absoluteOrUnresolved(value); path != "" {
+		return []string{path}, nil
 	}
-	return paths, unresolved
+	return nil, nil
 }
 
 // readFileBounded reads at most limit bytes and fails when the file exceeds
