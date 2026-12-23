@@ -373,14 +373,15 @@ func priorInventory(ctx context.Context, db *store.Store, opts scanOptions) ([]c
 	return entries, scanID, nil
 }
 
-// persistTrimBatch bounds the history one persisted scan trims inside its own
-// write transaction: one more than the scan it adds, so a backlog shrinks
-// without the watcher holding the write lock much longer than for its own
-// inventory. The cycle drains any remainder in separate transactions.
+// persistTrimBatch bounds the history trimmed after one persisted scan: one
+// more than the scan it adds, so a backlog shrinks. The cycle drains any
+// remainder.
 const persistTrimBatch = 2
 
+// persistScan commits the scan before it trims history, so the write lock is
+// free in between for other writers such as the capacity sampler.
 func persistScan(ctx context.Context, db *store.Store, scan core.Scan, entries []core.Entry, scope string, deep bool, retention store.HistoryRetention) error {
-	return db.Write(ctx, func(tx *store.Tx) error {
+	if err := db.Write(ctx, func(tx *store.Tx) error {
 		if err := tx.CreateScan(ctx, scan); err != nil {
 			return err
 		}
@@ -392,10 +393,13 @@ func persistScan(ctx context.Context, db *store.Store, scan core.Scan, entries [
 				return err
 			}
 		}
-		_, err := tx.TrimScanHistory(ctx, store.HistoryTrim{Retention: retention, Now: time.Now().UTC(),
-			PreserveID: scan.ID, MaxScans: persistTrimBatch})
+		return nil
+	}); err != nil {
 		return err
-	})
+	}
+	_, err := db.TrimHistory(ctx, store.HistoryTrim{Retention: retention, Now: time.Now().UTC(),
+		PreserveID: scan.ID, MaxScans: persistTrimBatch})
+	return err
 }
 
 // newScanID builds a sortable, collision-resistant scan identifier.
