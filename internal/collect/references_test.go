@@ -312,7 +312,7 @@ func TestExecPathsFindsEveryPlacedPath(t *testing.T) {
 				placed = append(placed, p)
 				words = append(words, "-c", "'cd "+p+" && ./run'")
 			case 4:
-				words = append(words, "rel/"+segment(), "$HOME/"+segment(), "+%%F/%%T", "--f=%%Y/%%m", "%n")
+				words = append(words, "rel/"+segment(), "$HOME/"+segment(), "+%%F/%%T", "--f=%%Y/%%m", "%n", "%i/"+segment())
 			case 5:
 				p, q := absolute(), absolute()
 				placed = append(placed, p+":"+q, p, q)
@@ -322,7 +322,7 @@ func TestExecPathsFindsEveryPlacedPath(t *testing.T) {
 				placed = append(placed, "/home/u"+p)
 				words = append(words, []string{"", "--x=", "-f"}[rng.Intn(3)]+"%h"+p)
 			case 7:
-				p := "%i" + absolute()
+				p := "%f" + absolute()
 				unknown = append(unknown, p)
 				words = append(words, []string{"", "--x=", "-f"}[rng.Intn(3)]+p)
 			default:
@@ -330,7 +330,7 @@ func TestExecPathsFindsEveryPlacedPath(t *testing.T) {
 			}
 		}
 		line := strings.Join(words, " ")
-		got, unresolved := execPaths(expandSpecifiers(line, unitSpecifiers("/home/u/.config/systemd/user")))
+		got, unresolved := execPaths(expandSpecifiers(line, unitSpecifiers("/home/u/.config/systemd/user")[0]))
 		if !slices.Equal(unresolved, unknown) {
 			t.Fatalf("case %d %q: unresolved %q, want %q", i, line, unresolved, unknown)
 		}
@@ -385,7 +385,25 @@ func TestSystemdUnitSpecifiersAndPathLists(t *testing.T) {
 	if got["/host/x"] {
 		t.Errorf("a URL's host became a path: %+v", refs)
 	}
-	for _, unit := range []string{"ExecStart=%i/run\n", "WorkingDirectory=-%i/run\n"} {
+	// Valid units that must not leave the collector partial (#357 review):
+	// the runtime directory, and names that never start an absolute path.
+	home = t.TempDir()
+	refs, report = gather(home, "ExecStart=/usr/bin/podman run --cidfile=%t/%n.ctr-id -v %p:/var/lib/data -t %i/topic %S/app\n"+
+		"ExecStop=/bin/rm -f %t/%n.ctr-id\n")
+	if report.Status != core.CollectorRan || report.Unknowns != 0 {
+		t.Errorf("ordinary user unit left the collector unproven: %+v", report)
+	}
+	got = make(map[string]bool)
+	for _, ref := range refs {
+		got[ref.Path] = true
+	}
+	// %S before and since systemd 254.
+	for _, want := range []string{home + "/.config/app", home + "/.local/state/app"} {
+		if !got[want] {
+			t.Errorf("%s is not a reference: %+v", want, refs)
+		}
+	}
+	for _, unit := range []string{"ExecStart=%f/run\n", "WorkingDirectory=-%f/run\n", "ExecStart=/bin/x -v %f/a:/b\n"} {
 		if _, report := gather(t.TempDir(), unit); report.Status != core.CollectorPartial || report.Unknowns != 1 {
 			t.Errorf("%q: a path of unknown start was dropped: %+v", unit, report)
 		}
