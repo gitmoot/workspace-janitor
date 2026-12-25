@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"github.com/gitmoot/workspace-janitor/internal/core"
-	"math/rand"
 	"math/rand/v2"
 	"net/url"
 	"os"
@@ -963,7 +962,7 @@ func TestSpecPathReferencesScriptHidesNoUnresolvedLine(t *testing.T) {
 	// Property: joining several command lines into one bash -c script never
 	// hides an unresolved path that one of the lines has alone.
 	words := []string{"rm", "-r", "$OUT/old", "\"$A/b c\"", "`date`/x", "/work/a", "~/x", "${B}/y", "x=$C/z", "it", "\"a b\"", "#", "&&", "echo", "$(pwd)/k", "$D", "/w/$E/f"}
-	r := rand.New(rand.NewSource(373))
+	r := rand.New(rand.NewPCG(373, 1))
 	un := func(script string) []string {
 		_, u, err := specPathReferences("stages:\n  - cmd: "+fmt.Sprintf("%q", script)+"\n", "s", "d", nil, stagehandFields)
 		if err != nil {
@@ -975,10 +974,10 @@ func TestSpecPathReferencesScriptHidesNoUnresolvedLine(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		var lines []string
 		want := false
-		for l := 0; l < 2+r.Intn(3); l++ {
+		for l := 0; l < 2+r.IntN(3); l++ {
 			var ws []string
-			for w := 0; w < 1+r.Intn(5); w++ {
-				ws = append(ws, words[r.Intn(len(words))])
+			for w := 0; w < 1+r.IntN(5); w++ {
+				ws = append(ws, words[r.IntN(len(words))])
 			}
 			line := strings.Join(ws, " ")
 			want = want || len(un(line)) > 0
