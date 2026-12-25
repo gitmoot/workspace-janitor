@@ -132,7 +132,7 @@ func runArchive(ctx context.Context, e *env, args []string, opts archiveOptions)
 		if opts.restoreTo != "" {
 			report.Mode, report.RestoredTo, report.Status = "archive_restore", opts.restoreTo, "preview"
 			if !opts.dryRun {
-				unlock, err := lockApply(paths.StateDir)
+				unlock, err := lockApply(ctx, paths.StateDir)
 				if err != nil {
 					return err
 				}
@@ -161,7 +161,7 @@ func runArchive(ctx context.Context, e *env, args []string, opts archiveOptions)
 		return emit()
 	}
 	if !opts.dryRun {
-		unlock, err := lockApply(paths.StateDir)
+		unlock, err := lockApply(ctx, paths.StateDir)
 		if err != nil {
 			return err
 		}

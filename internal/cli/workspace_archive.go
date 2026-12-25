@@ -98,7 +98,7 @@ func runWorkspaceArchiveRule(ctx context.Context, e *env, opts archiveOptions, f
 		if err := config.EnsureDir(paths.StateDir); err != nil {
 			return err
 		}
-		unlock, err := lockApply(paths.StateDir)
+		unlock, err := lockApply(ctx, paths.StateDir)
 		if err != nil {
 			return err
 		}

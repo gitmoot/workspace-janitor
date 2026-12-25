@@ -224,7 +224,7 @@ func scratchCleanup(ctx context.Context, paths config.Paths, policy config.Polic
 			return fail(err)
 		}
 		var err error
-		if unlock, err = lockApply(paths.StateDir); err != nil {
+		if unlock, err = lockApply(ctx, paths.StateDir); err != nil {
 			return fail(err)
 		}
 		defer unlock()
@@ -901,7 +901,7 @@ func runScratchRestore(ctx context.Context, e *env, runID, entry string, opts sc
 		}
 	} else {
 		// Restores serialize with apply, quarantine restore and scratch runs.
-		unlock, err := lockRestore(paths.StateDir)
+		unlock, err := lockRestore(ctx, paths.StateDir)
 		if err != nil {
 			return err
 		}

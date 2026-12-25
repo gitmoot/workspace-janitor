@@ -51,6 +51,9 @@ func runCycle(ctx context.Context, e *env, args []string) error {
 	if len(args) != 0 {
 		return &usageError{msg: "cycle takes no arguments"}
 	}
+	// The watcher's cleanups take the apply lock for minutes at a time. The
+	// cycle runs once a day, so it waits for them instead of losing its turn.
+	ctx = withApplyLockWait(ctx, cycleApplyLockWait)
 	paths, err := e.resolvePaths()
 	if err != nil {
 		return err
