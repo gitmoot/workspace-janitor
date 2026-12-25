@@ -212,7 +212,9 @@ func runCapacityRecovery(ctx context.Context, e *env, paths config.Paths, policy
 		if err == nil {
 			applyEnv := *e
 			applyEnv.stdout = io.Discard
-			err = runApply(bounded, &applyEnv, nil, applyOptions{planID: built.Data.Plan.ID, actionID: selected.ID, prune: true, confirm: true, pruneLimitBytes: uint64(estimate.Bytes), pruneResult: &result.Prune})
+			// Waiting for the apply lock here would spend the prune's time budget
+			// and erase the cache after a stale free-space check.
+			err = runApply(withApplyLockWait(bounded, 0), &applyEnv, nil, applyOptions{planID: built.Data.Plan.ID, actionID: selected.ID, prune: true, confirm: true, pruneLimitBytes: uint64(estimate.Bytes), pruneResult: &result.Prune})
 		}
 		outcome := "refused"
 		if result.Prune.Status == "completed" {

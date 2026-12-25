@@ -1474,14 +1474,17 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			inValue = true
 		}
 	}
-	consider := func(word string) {
+	considerWord := func(word string, split bool) {
 		expansions, dotted := expandWord(word, vars)
 		dotted = dotted || hasDotComponent(word)
 		for _, expanded := range expansions {
 			// An expansion still present may hold any value, including "..",
 			// so no part of the word bounds where it points: unresolved.
 			if unresolvedExpansion.MatchString(expanded) {
-				if strings.Contains(expanded, "/") {
+				// A word of several lines is program text (python3 -c '...'),
+				// not a path: a backtick in a comment there says nothing. Each
+				// word inside it is visited on its own and counts as usual.
+				if strings.Contains(expanded, "/") && !(split && strings.Contains(word, "\n")) {
 					unresolved = append(unresolved, word)
 				}
 				continue
@@ -1489,6 +1492,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			considerExpanded(expanded, dotted)
 		}
 	}
+	consider := func(word string) { considerWord(word, false) }
 	// considerURLValue reads an env value spelled as a URL both ways it
 	// reaches a program. Quoted ("$V") it is one value, so & ( ) ' inside
 	// a file URL do not split it. Expanded unquoted it splits on the
@@ -1539,13 +1543,13 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			consider(value)
 			return
 		case specCommand:
-			forEachWord(value, 0, consider)
+			forEachSplitWord(value, 0, considerWord)
 			return
 		}
 		if whole := strings.TrimSpace(value); strings.HasPrefix(whole, "/") && !strings.Contains(whole, "\n") {
 			consider(whole)
 		}
-		forEachWord(value, 0, consider)
+		forEachSplitWord(value, 0, considerWord)
 	})
 	return refs, unresolved, nil
 }
@@ -1717,10 +1721,21 @@ func realSpelledPath(path string) (real string, ok bool) {
 // forEachWord calls visit with every shell word of text, splitting quoted
 // words that are themselves commands again, a few levels deep.
 func forEachWord(text string, depth int, visit func(string)) {
+	forEachSplitWord(text, depth, func(word string, _ bool) { visit(word) })
+}
+
+// forEachSplitWord is forEachWord that also reports whether the words inside
+// word are visited on their own.
+func forEachSplitWord(text string, depth int, visit func(word string, split bool)) {
 	for _, word := range shellWords(text) {
-		visit(word)
+		split := false
 		if depth < 3 && strings.ContainsAny(word, " \t\n;&|<>()") {
-			forEachWord(word, depth+1, visit)
+			inner := shellWords(word)
+			split = len(inner) != 1 || inner[0] != word
+		}
+		visit(word, split)
+		if split {
+			forEachSplitWord(word, depth+1, visit)
 		}
 	}
 }

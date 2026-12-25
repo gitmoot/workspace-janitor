@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"math/rand"
 	"math/rand/v2"
 	"net/url"
 	"os"
@@ -922,5 +923,76 @@ func TestStagehandStateDirAloneActivatesServices(t *testing.T) {
 		ServiceSources: ServiceSources{StagehandStateDir: t.TempDir()}})
 	if report.Status == core.CollectorSkipped {
 		t.Fatalf("services skipped with a stagehand state directory configured: %+v %v", report, refs)
+	}
+}
+
+// A program given inline (python3 -c '...') is one shell word of many lines.
+// A backtick or $ in its comments does not make that word an unknown path,
+// which would block every removal on the host; what its own words name still
+// protects, and an unresolvable path inside still counts.
+func TestSpecPathReferencesInlineProgramText(t *testing.T) {
+	python := "stages:\n  - cmd: |-\n" +
+		"      exec /usr/bin/python3 -c '\"\"\"Stages around a call.\n\n" +
+		"      `intake` runs once; costs $5 and/or nothing.\n      \"\"\"\n" +
+		"      DATA = \"/work/inline-data/in.json\"\n      open(DATA)' intake\n"
+	refs, unresolved, err := specPathReferences(python, "s", "d", nil, stagehandFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unresolved) != 0 {
+		t.Fatalf("inline program text is unresolved: %q", unresolved)
+	}
+	if !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == "/work/inline-data/in.json" }) {
+		t.Fatalf("path in the program is not protected: %+v", refs)
+	}
+	for _, script := range []string{
+		"set -e\n      rm -r \"$OUT/old\"\n      echo done",
+		"# it is\n      bash -c \"cd /tmp\n      cat `date`/x\"",
+	} {
+		_, unresolved, err := specPathReferences("stages:\n  - cmd: |-\n      bash -c '"+script+"'\n", "s", "d", nil, stagehandFields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(unresolved) == 0 {
+			t.Fatalf("unknown path in %q was missed", script)
+		}
+	}
+}
+
+func TestSpecPathReferencesScriptHidesNoUnresolvedLine(t *testing.T) {
+	// Property: joining several command lines into one bash -c script never
+	// hides an unresolved path that one of the lines has alone.
+	words := []string{"rm", "-r", "$OUT/old", "\"$A/b c\"", "`date`/x", "/work/a", "~/x", "${B}/y", "x=$C/z", "it", "\"a b\"", "#", "&&", "echo", "$(pwd)/k", "$D", "/w/$E/f"}
+	r := rand.New(rand.NewSource(373))
+	un := func(script string) []string {
+		_, u, err := specPathReferences("stages:\n  - cmd: "+fmt.Sprintf("%q", script)+"\n", "s", "d", nil, stagehandFields)
+		if err != nil {
+			t.Fatalf("%v: %q", err, script)
+		}
+		return u
+	}
+	hits := 0
+	for i := 0; i < 500; i++ {
+		var lines []string
+		want := false
+		for l := 0; l < 2+r.Intn(3); l++ {
+			var ws []string
+			for w := 0; w < 1+r.Intn(5); w++ {
+				ws = append(ws, words[r.Intn(len(words))])
+			}
+			line := strings.Join(ws, " ")
+			want = want || len(un(line)) > 0
+			lines = append(lines, line)
+		}
+		script := "bash -c '" + strings.Join(lines, "\n") + "'"
+		if want {
+			hits++
+			if len(un(script)) == 0 {
+				t.Fatalf("hidden: %q", script)
+			}
+		}
+	}
+	if hits < 100 {
+		t.Fatalf("only %d scripts had an unresolved line", hits)
 	}
 }
