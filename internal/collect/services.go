@@ -1564,10 +1564,11 @@ var (
 // onlyQuotedNames reports whether the backticks in text of several lines are
 // markup in the comments of an inline program (python3 -c '...'), not command
 // substitutions that could build a path: there is no $ at all, and every line
-// with a backtick closes it and holds no slash. The words of the text are
-// visited on their own and still protect what they name.
+// with a backtick closes it and holds no slash. A line that ends in a
+// backslash goes on in the next one, so text with one is never exempt. The
+// words of the text are visited on their own and still protect what they name.
 func onlyQuotedNames(text string) bool {
-	if strings.Contains(text, "$") || !strings.Contains(text, "\n") {
+	if strings.Contains(text, "$") || strings.Contains(text, "\\\n") || !strings.Contains(text, "\n") {
 		return false
 	}
 	for line := range strings.SplitSeq(text, "\n") {

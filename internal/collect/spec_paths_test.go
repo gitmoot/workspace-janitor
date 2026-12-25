@@ -949,6 +949,7 @@ func TestSpecPathReferencesInlineProgramText(t *testing.T) {
 		"rm -rf \"`\n  git rev-parse --show-toplevel\n`/build\"",
 		"bash -c '\nset -e\nrm -rf $(pwd)/build\n'",
 		"bash -c '\nset -e\nrm -rf `pwd`/build\n'",
+		"bash -c '\nrm -rf `pwd`\\\n/build\n'",
 		"bash -c '\nD=`pwd`\nrm -rf $D/build\n'",
 		"python3 -c \"\nfrom pathlib import Path\nopen(Path('$OUT')/'state.json')\n\"",
 		"python3 -c \"\nopen('$OUT' +\n  '/state.json')\n\"",

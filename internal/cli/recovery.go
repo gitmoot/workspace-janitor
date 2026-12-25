@@ -48,22 +48,32 @@ func runCapacityRecovery(ctx context.Context, e *env, paths config.Paths, policy
 	}
 	limits := policy.Prevention.Recovery
 	report := &recoveryReport{Stopped: "no_safe_candidates", BudgetBytes: uint64(limits.MaxBytes), Actions: []recoveryAction{}, Skipped: []core.CapacitySkip{}}
-	// Wait for a running cleanup before free space is measured, the time
-	// budget starts and a store is claimed (#372). Only a probe: apply takes
-	// the lock itself below.
+	measure := func() (bool, error) {
+		var err error
+		capacity, err = sampleCapacity(ctx, policy, paths, time.Now().UTC(), true)
+		if err != nil {
+			return false, err
+		}
+		report.Before, report.After = capacity, capacity
+		if capacityRecovered(capacity) {
+			report.Stopped = "target_recovered"
+			return true, nil
+		}
+		return false, nil
+	}
+	if recovered, err := measure(); recovered || err != nil {
+		return report, capacity, err
+	}
+	// Wait for a running cleanup before the time budget starts and a store is
+	// claimed (#372), then measure again: it may have freed enough. Only a
+	// probe: apply takes the lock itself below.
 	unlock, err := lockApply(ctx, paths.StateDir)
 	if err != nil {
 		return report, capacity, err
 	}
 	unlock()
-	capacity, err = sampleCapacity(ctx, policy, paths, time.Now().UTC(), true)
-	if err != nil {
+	if recovered, err := measure(); recovered || err != nil {
 		return report, capacity, err
-	}
-	report.Before, report.After = capacity, capacity
-	if capacityRecovered(capacity) {
-		report.Stopped = "target_recovered"
-		return report, capacity, nil
 	}
 	bounded, cancel := context.WithTimeout(ctx, limits.TimeBudget.Duration())
 	defer cancel()
