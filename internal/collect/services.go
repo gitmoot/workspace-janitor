@@ -1481,7 +1481,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			// An expansion still present may hold any value, including "..",
 			// so no part of the word bounds where it points: unresolved.
 			if unresolvedExpansion.MatchString(expanded) {
-				if strings.Contains(expanded, "/") {
+				if strings.Contains(expanded, "/") && !onlyQuotedNames(expanded) {
 					unresolved = append(unresolved, word)
 				}
 				continue
@@ -1560,6 +1560,24 @@ var (
 	// unresolvedExpansion is anything a shell would still expand.
 	unresolvedExpansion = regexp.MustCompile("\\$|`")
 )
+
+// onlyQuotedNames reports whether the backticks in text of several lines are
+// markup in the comments of an inline program (python3 -c '...'), not command
+// substitutions that could build a path: there is no $ at all, and every line
+// with a backtick closes it and holds no slash. A line that ends in a
+// backslash goes on in the next one, so text with one is never exempt. The
+// words of the text are visited on their own and still protect what they name.
+func onlyQuotedNames(text string) bool {
+	if strings.Contains(text, "$") || strings.Contains(text, "\\\n") || !strings.Contains(text, "\n") {
+		return false
+	}
+	for line := range strings.SplitSeq(text, "\n") {
+		if n := strings.Count(line, "`"); n%2 != 0 || n > 0 && strings.Contains(line, "/") {
+			return false
+		}
+	}
+	return true
+}
 
 // isPathListName reports whether name is a variable holding a :-separated
 // directory list (PATH, LD_LIBRARY_PATH, PYTHONPATH, ...).

@@ -924,3 +924,38 @@ func TestStagehandStateDirAloneActivatesServices(t *testing.T) {
 		t.Fatalf("services skipped with a stagehand state directory configured: %+v %v", report, refs)
 	}
 }
+
+// A program given inline (python3 -c '...') is one shell word of many lines.
+// Backticks around names in its comments do not make that word an unknown
+// path, which would block every removal on the host.
+func TestSpecPathReferencesInlineProgramText(t *testing.T) {
+	command := func(cmd string) ([]Reference, []string) {
+		t.Helper()
+		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return refs, unresolved
+	}
+	refs, unresolved := command("exec /usr/bin/python3 -c '\"\"\"Stages and/or calls.\n\n`intake` runs once, `collect` twice.\n\"\"\"\nopen(\"/work/inline-data/in.json\")\n' intake")
+	if len(unresolved) != 0 {
+		t.Fatalf("inline program text is unresolved: %q", unresolved)
+	}
+	if !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == "/work/inline-data/in.json" }) {
+		t.Fatalf("path in the program is not protected: %+v", refs)
+	}
+	for _, cmd := range []string{
+		"rm -rf \"$(\n  git rev-parse --show-toplevel\n)/build\"",
+		"rm -rf \"`\n  git rev-parse --show-toplevel\n`/build\"",
+		"bash -c '\nset -e\nrm -rf $(pwd)/build\n'",
+		"bash -c '\nset -e\nrm -rf `pwd`/build\n'",
+		"bash -c '\nrm -rf `pwd`\\\n/build\n'",
+		"bash -c '\nD=`pwd`\nrm -rf $D/build\n'",
+		"python3 -c \"\nfrom pathlib import Path\nopen(Path('$OUT')/'state.json')\n\"",
+		"python3 -c \"\nopen('$OUT' +\n  '/state.json')\n\"",
+	} {
+		if _, unresolved := command(cmd); len(unresolved) == 0 {
+			t.Errorf("unknown path was missed in %q", cmd)
+		}
+	}
+}
