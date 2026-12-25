@@ -881,7 +881,7 @@ func TestScratchRestoreTakesTheLockOnlyWhenWriting(t *testing.T) {
 	x := newScratchFixture(t)
 	dir := x.entry(t, "project", map[string]string{"notes.txt": "hello\n"})
 	report := x.mustCleanup(t, true)
-	unlock, err := lockApply(x.paths(t).StateDir)
+	unlock, err := lockApply(context.Background(), x.paths(t).StateDir)
 	if err != nil {
 		t.Fatal(err)
 	}

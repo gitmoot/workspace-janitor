@@ -16,22 +16,36 @@ import (
 
 // lockApply serializes all confirmed janitor filesystem mutations across
 // processes. The lock stays held through the action journal and filesystem op.
-func lockApply(stateDir string) (func(), error) {
+// A held lock fails at once, unless ctx carries withApplyLockWait: then it
+// waits up to that long.
+func lockApply(ctx context.Context, stateDir string) (func(), error) {
 	fd, file, err := openLockFile(filepath.Join(stateDir, "apply.lock"), "apply lock")
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		file.Close()
-		return nil, fmt.Errorf("another janitor apply or restore is active: %w", err)
+	deadline := time.Now().Add(applyLockWait(ctx))
+	for {
+		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { _ = syscall.Flock(fd, syscall.LOCK_UN); _ = file.Close() }, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) || !time.Now().Before(deadline) {
+			file.Close()
+			return nil, fmt.Errorf("another janitor apply or restore is active: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			file.Close()
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-	return func() { _ = syscall.Flock(fd, syscall.LOCK_UN); _ = file.Close() }, nil
 }
 
 // tryLockApply takes the apply lock without waiting. held is false, with no
 // error, when another confirmed mutation holds it.
 func tryLockApply(stateDir string) (unlock func(), held bool, err error) {
-	unlock, err = lockApply(stateDir)
+	unlock, err = lockApply(context.Background(), stateDir)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		return nil, false, nil
 	}
@@ -134,4 +148,6 @@ func openLockFile(path, name string) (int, *os.File, error) {
 	return fd, file, nil
 }
 
-func lockRestore(stateDir string) (func(), error) { return lockApply(stateDir) }
+func lockRestore(ctx context.Context, stateDir string) (func(), error) {
+	return lockApply(ctx, stateDir)
+}

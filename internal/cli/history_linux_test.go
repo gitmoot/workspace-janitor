@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -90,7 +91,7 @@ func TestCycleKeepsDatabaseFileWithoutVacuumHeadroom(t *testing.T) {
 // moved file under a prepared receipt, so the vacuum yields to the apply lock.
 func TestCycleSkipsVacuumWhileApplyLockHeld(t *testing.T) {
 	f, dbPath, before := cycleHistoryFixture(t, 1<<20)
-	unlock, err := lockApply(filepath.Dir(dbPath))
+	unlock, err := lockApply(context.Background(), filepath.Dir(dbPath))
 	if err != nil {
 		t.Fatal(err)
 	}

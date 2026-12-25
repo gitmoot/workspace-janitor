@@ -188,7 +188,7 @@ func runApply(ctx context.Context, e *env, args []string, opts applyOptions) err
 		return err
 	}
 	if !opts.dryRun {
-		unlock, err := lockApply(paths.StateDir)
+		unlock, err := lockApply(ctx, paths.StateDir)
 		if err != nil {
 			return err
 		}
@@ -421,7 +421,7 @@ func runRestore(ctx context.Context, e *env, args []string, confirm bool) error 
 		return err
 	}
 	if confirm {
-		unlock, err := lockRestore(paths.StateDir)
+		unlock, err := lockRestore(ctx, paths.StateDir)
 		if err != nil {
 			return err
 		}

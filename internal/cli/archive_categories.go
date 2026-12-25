@@ -489,7 +489,7 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 		if err := config.EnsureDir(paths.StateDir); err != nil {
 			return report, err
 		}
-		unlock, err := lockApply(paths.StateDir)
+		unlock, err := lockApply(ctx, paths.StateDir)
 		if err != nil {
 			return report, err
 		}
