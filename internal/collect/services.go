@@ -1474,6 +1474,9 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			inValue = true
 		}
 	}
+	// inProgram is set while the words of an inline program are read whose
+	// backticks are only markup.
+	var inProgram bool
 	consider := func(word string) {
 		expansions, dotted := expandWord(word, vars)
 		dotted = dotted || hasDotComponent(word)
@@ -1481,7 +1484,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			// An expansion still present may hold any value, including "..",
 			// so no part of the word bounds where it points: unresolved.
 			if unresolvedExpansion.MatchString(expanded) {
-				if strings.Contains(expanded, "/") && !onlyQuotedNames(expanded) {
+				if strings.Contains(expanded, "/") && !inProgram {
 					unresolved = append(unresolved, word)
 				}
 				continue
@@ -1539,7 +1542,15 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			consider(value)
 			return
 		case specCommand:
-			forEachWord(value, 0, consider)
+			programs := inlinePrograms(value)
+			for _, word := range shellWords(value) {
+				inProgram = programs[word] && onlyQuotedNames(word)
+				consider(word)
+				if holdsWords(word) {
+					forEachWord(word, 1, consider)
+				}
+			}
+			inProgram = false
 			return
 		}
 		if whole := strings.TrimSpace(value); strings.HasPrefix(whole, "/") && !strings.Contains(whole, "\n") {
@@ -1561,12 +1572,51 @@ var (
 	unresolvedExpansion = regexp.MustCompile("\\$|`")
 )
 
-// onlyQuotedNames reports whether the backticks in text of several lines are
-// markup in the comments of an inline program (python3 -c '...'), not command
-// substitutions that could build a path: there is no $ at all, and every line
-// with a backtick closes it and holds no slash. A line that ends in a
+// pythonProgram matches a Python call up to the opening quote of the program
+// it takes as its -c argument.
+var pythonProgram = regexp.MustCompile(`(?:^|[\s/;&|(])python[0-9.]*(?:[ \t]+-[A-Za-z]+)*[ \t]+-[A-Za-z]*c[ \t]+'`)
+
+// inlinePrograms returns the Python programs that command passes in single
+// quotes, as the word the program receives. The shell expands nothing in
+// them, so a backtick there is never a command substitution. A program
+// quoted any other way is left out. For a single quote inside the program the
+// quoting is closed, followed by a double-quoted or escaped one, and reopened.
+func inlinePrograms(command string) map[string]bool {
+	programs := map[string]bool{}
+	for _, at := range pythonProgram.FindAllStringIndex(command, -1) {
+		var program strings.Builder
+		rest := command[at[1]-1:]
+		closed := true
+		for closed && rest != "" && !strings.ContainsRune(" \t\n;&|<>()", rune(rest[0])) {
+			switch {
+			case strings.HasPrefix(rest, `"'"`):
+				program.WriteByte('\'')
+				rest = rest[3:]
+			case strings.HasPrefix(rest, `\'`):
+				program.WriteByte('\'')
+				rest = rest[2:]
+			case rest[0] == '\'':
+				var part string
+				if part, rest, closed = strings.Cut(rest[1:], "'"); closed {
+					program.WriteString(part)
+				}
+			default:
+				closed = false
+			}
+		}
+		if closed {
+			programs[program.String()] = true
+		}
+	}
+	return programs
+}
+
+// onlyQuotedNames reports whether the backticks in an inline program of
+// several lines are markup in its comments: there is no $ at all, and every
+// line with a backtick closes it and holds no slash. A line that ends in a
 // backslash goes on in the next one, so text with one is never exempt. The
-// words of the text are visited on their own and still protect what they name.
+// words of the program are visited on their own and still protect what they
+// name.
 func onlyQuotedNames(text string) bool {
 	if strings.Contains(text, "$") || strings.Contains(text, "\\\n") || !strings.Contains(text, "\n") {
 		return false
@@ -1737,11 +1787,14 @@ func realSpelledPath(path string) (real string, ok bool) {
 func forEachWord(text string, depth int, visit func(string)) {
 	for _, word := range shellWords(text) {
 		visit(word)
-		if depth < 3 && strings.ContainsAny(word, " \t\n;&|<>()") {
+		if depth < 3 && holdsWords(word) {
 			forEachWord(word, depth+1, visit)
 		}
 	}
 }
+
+// holdsWords reports whether a quoted word may itself be a command.
+func holdsWords(word string) bool { return strings.ContainsAny(word, " \t\n;&|<>()") }
 
 // expandPathname performs, for one word, the pathname expansions a shell
 // applies after parameter expansion: brace expansion ({a,b}), tilde

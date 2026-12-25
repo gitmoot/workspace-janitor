@@ -951,11 +951,47 @@ func TestSpecPathReferencesInlineProgramText(t *testing.T) {
 		"bash -c '\nset -e\nrm -rf `pwd`/build\n'",
 		"bash -c '\nrm -rf `pwd`\\\n/build\n'",
 		"bash -c '\nD=`pwd`\nrm -rf $D/build\n'",
+		"bash -c '\ncd `git rev-parse --show-toplevel`\nrm -rf build/x\n'",
+		"cd \"`git\n rev-parse`\"\nbash -c 'cd `git rev-parse --show-toplevel`\nrm -rf build/x'",
+		"python3 -c \"\n# `git rev-parse --show-toplevel`\nopen('a/b')\n\"",
+		"bash -c \"python3 -c '\n# `pwd`\nopen(1/2)\n'\"",
+		"python3 -c '\nimport os\nos.system(\"rm -rf `pwd`/build\")\n'",
 		"python3 -c \"\nfrom pathlib import Path\nopen(Path('$OUT')/'state.json')\n\"",
 		"python3 -c \"\nopen('$OUT' +\n  '/state.json')\n\"",
 	} {
 		if _, unresolved := command(cmd); len(unresolved) == 0 {
 			t.Errorf("unknown path was missed in %q", cmd)
+		}
+	}
+}
+
+// Whatever a program holds, inlinePrograms reads it from a single-quoted
+// argument as the same word the shell passes on, and never from another
+// quoting.
+func TestInlineProgramsMatchShellWords(t *testing.T) {
+	pieces := []string{"`x`", "'", "\"", "\\", "\n", " ", "/", "$A", "#", "print(1)", ";", "é"}
+	rng := rand.New(rand.NewPCG(747223, 1))
+	for range 300 {
+		var program strings.Builder
+		for range 1 + rng.IntN(12) {
+			program.WriteString(pieces[rng.IntN(len(pieces))])
+		}
+		text := program.String()
+		quote := `'"'"'`
+		if rng.IntN(2) == 0 {
+			quote = `'\''`
+		}
+		command := "exec /usr/bin/python3 -IB -c '" + strings.ReplaceAll(text, "'", quote) + "' run"
+		if !inlinePrograms(command)[text] {
+			t.Fatalf("program not found in %q: %v", command, inlinePrograms(command))
+		}
+		if !slices.Contains(shellWords(command), text) {
+			t.Fatalf("the shell passes %q, not %q", shellWords(command), text)
+		}
+	}
+	for _, command := range []string{"python3 -c \"`x`\"", "python3 -c '`x`'\"`y`\"", "python3 -c '`x`", "bash -c '`x`'", "python3 run.py '`x`'"} {
+		if got := inlinePrograms(command); len(got) != 0 {
+			t.Errorf("inlinePrograms(%q) = %v", command, got)
 		}
 	}
 }
