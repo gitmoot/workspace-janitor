@@ -69,12 +69,13 @@ func TestCycleWaitsForApplyLock(t *testing.T) {
 	root := filepath.Join(f.home, "workspace")
 	cache := filepath.Join(root, "build-cache")
 	proc := filepath.Join(f.home, "empty-proc")
-	for _, path := range []string{cache, proc} {
+	units := filepath.Join(f.home, "systemd")
+	for _, path := range []string{cache, proc, units} {
 		if err := os.MkdirAll(path, 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	f.writePolicy(t, "roots:\n  - path: "+root+"\ncollectors:\n  git: false\n  processes: false\n  services: false\n  proc_root: "+proc+"\n"+
+	f.writePolicy(t, "roots:\n  - path: "+root+"\ncollectors:\n  git: false\n  processes: false\n  services: true\n  proc_root: "+proc+"\n  systemd_dirs:\n    - "+units+"\n  cron_paths: []\n  pm2_dumps: []\n"+
 		"caches:\n  - name: build\n    path: "+cache+"\n    action: quarantine\n    retention: none\n"+
 		"retention:\n  delete_enabled: true\nprevention:\n  auto_quarantine: true\n  auto_expire: true\n  min_free_percent: 0\n")
 	paths, err := config.ResolvePaths(config.MapLookup(f.env), config.Overrides{})
