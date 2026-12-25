@@ -48,7 +48,15 @@ func runCapacityRecovery(ctx context.Context, e *env, paths config.Paths, policy
 	}
 	limits := policy.Prevention.Recovery
 	report := &recoveryReport{Stopped: "no_safe_candidates", BudgetBytes: uint64(limits.MaxBytes), Actions: []recoveryAction{}, Skipped: []core.CapacitySkip{}}
-	capacity, err := sampleCapacity(ctx, policy, paths, time.Now().UTC(), true)
+	// Wait for a running cleanup before free space is measured, the time
+	// budget starts and a store is claimed (#372). Only a probe: apply takes
+	// the lock itself below.
+	unlock, err := lockApply(ctx, paths.StateDir)
+	if err != nil {
+		return report, capacity, err
+	}
+	unlock()
+	capacity, err = sampleCapacity(ctx, policy, paths, time.Now().UTC(), true)
 	if err != nil {
 		return report, capacity, err
 	}
@@ -212,9 +220,7 @@ func runCapacityRecovery(ctx context.Context, e *env, paths config.Paths, policy
 		if err == nil {
 			applyEnv := *e
 			applyEnv.stdout = io.Discard
-			// Waiting for the apply lock here would spend the prune's time budget
-			// and erase the cache after a stale free-space check.
-			err = runApply(withApplyLockWait(bounded, 0), &applyEnv, nil, applyOptions{planID: built.Data.Plan.ID, actionID: selected.ID, prune: true, confirm: true, pruneLimitBytes: uint64(estimate.Bytes), pruneResult: &result.Prune})
+			err = runApply(bounded, &applyEnv, nil, applyOptions{planID: built.Data.Plan.ID, actionID: selected.ID, prune: true, confirm: true, pruneLimitBytes: uint64(estimate.Bytes), pruneResult: &result.Prune})
 		}
 		outcome := "refused"
 		if result.Prune.Status == "completed" {

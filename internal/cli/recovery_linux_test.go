@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gitmoot/workspace-janitor/internal/config"
 )
 
 type recoveryFixture struct {
@@ -373,5 +376,30 @@ func TestCapacityRecoveryStopsAtSatisfiedTarget(t *testing.T) {
 	}
 	if _, err := os.Stat(r.payload); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Recovery waits for a running cleanup before it claims the store: the wait
+// must not use up the store's daily attempt (#372).
+func TestCapacityRecoveryWaitsForApplyLockBeforeClaiming(t *testing.T) {
+	r := newRecoveryFixture(t)
+	r.policy(t, 1048576)
+	paths, err := config.ResolvePaths(config.MapLookup(r.env), config.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.EnsureDir(paths.StateDir); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := lockApply(context.Background(), paths.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(2*time.Second, unlock)
+	if result := r.cycle(t, true); result.Recovery.Attempted != 1 {
+		t.Fatalf("no recovery after the lock was released: %+v", result)
+	}
+	if _, err := os.Stat(r.payload); !os.IsNotExist(err) {
+		t.Fatalf("store was not pruned: %v", err)
 	}
 }

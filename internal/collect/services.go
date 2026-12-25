@@ -1474,17 +1474,14 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			inValue = true
 		}
 	}
-	considerWord := func(word string, split bool) {
+	consider := func(word string) {
 		expansions, dotted := expandWord(word, vars)
 		dotted = dotted || hasDotComponent(word)
 		for _, expanded := range expansions {
 			// An expansion still present may hold any value, including "..",
 			// so no part of the word bounds where it points: unresolved.
 			if unresolvedExpansion.MatchString(expanded) {
-				// A word of several lines is program text (python3 -c '...'),
-				// not a path: a backtick in a comment there says nothing. Each
-				// word inside it is visited on its own and counts as usual.
-				if strings.Contains(expanded, "/") && !(split && strings.Contains(word, "\n")) {
+				if strings.Contains(expanded, "/") && !onlyQuotedNames(expanded) {
 					unresolved = append(unresolved, word)
 				}
 				continue
@@ -1492,7 +1489,6 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			considerExpanded(expanded, dotted)
 		}
 	}
-	consider := func(word string) { considerWord(word, false) }
 	// considerURLValue reads an env value spelled as a URL both ways it
 	// reaches a program. Quoted ("$V") it is one value, so & ( ) ' inside
 	// a file URL do not split it. Expanded unquoted it splits on the
@@ -1543,13 +1539,13 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			consider(value)
 			return
 		case specCommand:
-			forEachSplitWord(value, 0, considerWord)
+			forEachWord(value, 0, consider)
 			return
 		}
 		if whole := strings.TrimSpace(value); strings.HasPrefix(whole, "/") && !strings.Contains(whole, "\n") {
 			consider(whole)
 		}
-		forEachSplitWord(value, 0, considerWord)
+		forEachWord(value, 0, consider)
 	})
 	return refs, unresolved, nil
 }
@@ -1564,6 +1560,23 @@ var (
 	// unresolvedExpansion is anything a shell would still expand.
 	unresolvedExpansion = regexp.MustCompile("\\$|`")
 )
+
+// onlyQuotedNames reports whether the backticks in text of several lines are
+// markup in the comments of an inline program (python3 -c '...'), not command
+// substitutions that could build a path: there is no $ at all, and every line
+// with a backtick closes it and holds no slash. The words of the text are
+// visited on their own and still protect what they name.
+func onlyQuotedNames(text string) bool {
+	if strings.Contains(text, "$") || !strings.Contains(text, "\n") {
+		return false
+	}
+	for line := range strings.SplitSeq(text, "\n") {
+		if n := strings.Count(line, "`"); n%2 != 0 || n > 0 && strings.Contains(line, "/") {
+			return false
+		}
+	}
+	return true
+}
 
 // isPathListName reports whether name is a variable holding a :-separated
 // directory list (PATH, LD_LIBRARY_PATH, PYTHONPATH, ...).
@@ -1721,21 +1734,10 @@ func realSpelledPath(path string) (real string, ok bool) {
 // forEachWord calls visit with every shell word of text, splitting quoted
 // words that are themselves commands again, a few levels deep.
 func forEachWord(text string, depth int, visit func(string)) {
-	forEachSplitWord(text, depth, func(word string, _ bool) { visit(word) })
-}
-
-// forEachSplitWord is forEachWord that also reports whether the words inside
-// word are visited on their own.
-func forEachSplitWord(text string, depth int, visit func(word string, split bool)) {
 	for _, word := range shellWords(text) {
-		split := false
+		visit(word)
 		if depth < 3 && strings.ContainsAny(word, " \t\n;&|<>()") {
-			inner := shellWords(word)
-			split = len(inner) != 1 || inner[0] != word
-		}
-		visit(word, split)
-		if split {
-			forEachSplitWord(word, depth+1, visit)
+			forEachWord(word, depth+1, visit)
 		}
 	}
 }
