@@ -233,6 +233,26 @@ func (w *topWatcher) takeRebound() []string {
 	return rebound
 }
 
+// watchDrainReads caps the non-blocking reads made to drain an overflowing
+// descriptor before closing it, so continuous churn cannot stall recovery.
+const watchDrainReads = 64
+
+func (w *topWatcher) drain() []watchEvent {
+	for range watchDrainReads {
+		n, err := unix.Read(w.fd, w.buffer)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil || n == 0 {
+			break
+		}
+		_ = w.parse(w.buffer[:n])
+	}
+	events := w.pending
+	w.pending = nil
+	return events
+}
+
 func (w *topWatcher) close() error { return unix.Close(w.fd) }
 
 // next reports top-level changes only. The fixed poll interval bounds context

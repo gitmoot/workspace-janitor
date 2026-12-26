@@ -169,6 +169,9 @@ type eventWatcher interface {
 	// takeRebound returns, and forgets, the roots this watcher found
 	// rebound but has not yet reported in a Rescan.
 	takeRebound() []string
+	// drain returns events already buffered or queued in this watcher
+	// without waiting for new ones, bounded for overflow recovery.
+	drain() []watchEvent
 }
 
 func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Policy,
@@ -473,6 +476,13 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 			return nil
 		}
 		if overflow {
+			// Carry events already buffered or queued in the old descriptor
+			// after the overflow marker before closing it (#327).
+			for _, event := range watcher.drain() {
+				if err := add(event); err != nil {
+					return err
+				}
+			}
 			// The lost events may have deleted known paths in any root:
 			// every scan compares each completely listed root with its
 			// baseline. A rebound reports everything a root holds, which an
