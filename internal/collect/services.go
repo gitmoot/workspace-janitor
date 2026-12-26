@@ -1474,8 +1474,8 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			inValue = true
 		}
 	}
-	// inProgram is set while the words of an inline program are read whose
-	// backticks are only markup.
+	// inProgram is set while the words of an inline program are read, in
+	// which no shell expands a backtick.
 	var inProgram bool
 	consider := func(word string) {
 		expansions, dotted := expandWord(word, vars)
@@ -1484,7 +1484,14 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			// An expansion still present may hold any value, including "..",
 			// so no part of the word bounds where it points: unresolved.
 			if unresolvedExpansion.MatchString(expanded) {
-				if strings.Contains(expanded, "/") && !inProgram {
+				if inProgram {
+					// Text to Python: a path beside a backtick is still named.
+					for part := range strings.SplitSeq(expanded, "`") {
+						considerExpanded(part, dotted)
+					}
+					continue
+				}
+				if strings.Contains(expanded, "/") {
 					unresolved = append(unresolved, word)
 				}
 				continue
@@ -1542,9 +1549,10 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			consider(value)
 			return
 		case specCommand:
-			programs := inlinePrograms(value)
+			program, inline := inlineProgram(value)
 			for _, word := range shellWords(value) {
-				inProgram = programs[word] && onlyQuotedNames(word)
+				inProgram = inline && word == program
+				inline = inline && !inProgram
 				consider(word)
 				if holdsWords(word) {
 					forEachWord(word, 1, consider)
@@ -1577,79 +1585,49 @@ var (
 // another command (flock, su, docker run, eval, ssh) the word may be a lock
 // file, a user or an image, and a shell may read the program (#375). A
 // spelling it does not know leaves the word unresolved, which blocks removals.
-var pythonProgram = regexp.MustCompile(`^\s*(?:exec[ \t]+)?(?:/[A-Za-z0-9._/-]*/)?python[0-9.]*(?:[ \t]+-[A-Za-z]+)*[ \t]+-[A-Za-z]*c[ \t]+'`)
+// No option may hold an m: after -mNAME the -c belongs to that module.
+var pythonProgram = regexp.MustCompile(`^\s*(?:exec[ \t]+)?(?:/[A-Za-z0-9._/-]*/)?python[0-9.]*(?:[ \t]+-[A-Za-ln-z]+)*[ \t]+-[A-Za-ln-z]*c[ \t]+'`)
 
-// inlinePrograms returns the Python programs that command passes in single
-// quotes, as the word the program receives. The shell expands nothing in
-// them, so a backtick there is never a command substitution. A program
-// quoted any other way is left out. For a single quote inside the program the
-// quoting is closed, followed by a double-quoted or escaped one, and reopened.
-func inlinePrograms(command string) map[string]bool {
-	programs := map[string]bool{}
-	for _, at := range pythonProgram.FindAllStringIndex(command, -1) {
-		var program strings.Builder
-		rest := command[at[1]-1:]
-		closed := true
-		for closed && rest != "" && !strings.ContainsRune(" \t\n;&|<>()", rune(rest[0])) {
-			switch {
-			case strings.HasPrefix(rest, `"'"`):
-				program.WriteByte('\'')
-				rest = rest[3:]
-			case strings.HasPrefix(rest, `\'`):
-				program.WriteByte('\'')
-				rest = rest[2:]
-			case rest[0] == '\'':
-				var part string
-				if part, rest, closed = strings.Cut(rest[1:], "'"); closed {
-					program.WriteString(part)
-				}
-			default:
-				closed = false
+// shellSeparators are the bytes that end an unquoted shell word.
+const shellSeparators = " \t\r\n;&|<>()"
+
+// inlineProgram returns the Python program that command passes in single
+// quotes, as the word the program receives. The shell expands nothing in it,
+// so a backtick there is never a command substitution, whatever the text
+// around it looks like. What the program itself computes or hands to another
+// shell is as unknown as in a script file, which is not read either; the
+// absolute paths it names are still protected. A program with a $ is left
+// out, since the pipeline runner might fill that in, and so is one quoted any
+// other way. For a single quote inside the program the quoting is closed,
+// followed by a double-quoted or escaped one, and reopened.
+func inlineProgram(command string) (string, bool) {
+	at := pythonProgram.FindStringIndex(command)
+	if at == nil {
+		return "", false
+	}
+	var program strings.Builder
+	rest := command[at[1]-1:]
+	for rest != "" && strings.IndexByte(shellSeparators, rest[0]) < 0 {
+		switch {
+		case strings.HasPrefix(rest, `"'"`):
+			program.WriteByte('\'')
+			rest = rest[3:]
+		case strings.HasPrefix(rest, `\'`):
+			program.WriteByte('\'')
+			rest = rest[2:]
+		case rest[0] == '\'':
+			part, after, closed := strings.Cut(rest[1:], "'")
+			if !closed {
+				return "", false
 			}
-		}
-		if closed {
-			programs[program.String()] = true
-		}
-	}
-	return programs
-}
-
-// onlyQuotedNames reports whether the backticks in an inline program of
-// several lines are markup: there is no $ at all, and every line with a
-// backtick closes it, holds no slash, and is a comment or part of the
-// docstring that opens the program. Any other string may be handed to a shell
-// (os.system); a shell reads a # line as a comment too. A line that ends in a
-// backslash goes on in the next one, so text with one is never exempt. The
-// words of the program are visited on their own and still protect what they
-// name.
-func onlyQuotedNames(text string) bool {
-	if strings.Contains(text, "$") || strings.Contains(text, "\\\n") || !strings.Contains(text, "\n") {
-		return false
-	}
-	if doc, ok := strings.CutPrefix(strings.TrimSpace(text), `"""`); ok {
-		doc, rest, closed := strings.Cut(doc, `"""`)
-		if !closed || !quotesNames(doc) {
-			return false
-		}
-		text = rest
-	}
-	for line := range strings.SplitSeq(text, "\n") {
-		if strings.Contains(line, "`") && !strings.HasPrefix(strings.TrimSpace(line), "#") {
-			return false
+			program.WriteString(part)
+			rest = after
+		default:
+			return "", false
 		}
 	}
-	return quotesNames(text)
-}
-
-// quotesNames reports whether every line of text with a backtick closes it
-// and holds no slash.
-func quotesNames(text string) bool {
-	for line := range strings.SplitSeq(text, "\n") {
-		if n := strings.Count(line, "`"); n%2 != 0 || n > 0 && strings.Contains(line, "/") {
-			return false
-		}
-	}
-	return true
+	text := program.String()
+	return text, !strings.Contains(text, "$")
 }
 
 // isPathListName reports whether name is a variable holding a :-separated
@@ -1817,7 +1795,7 @@ func forEachWord(text string, depth int, visit func(string)) {
 }
 
 // holdsWords reports whether a quoted word may itself be a command.
-func holdsWords(word string) bool { return strings.ContainsAny(word, " \t\n;&|<>()") }
+func holdsWords(word string) bool { return strings.ContainsAny(word, shellSeparators) }
 
 // expandPathname performs, for one word, the pathname expansions a shell
 // applies after parameter expansion: brace expansion ({a,b}), tilde
@@ -2103,7 +2081,7 @@ func shellWords(s string) []string {
 				}
 				word.WriteByte(s[i])
 			}
-		case strings.IndexByte(" \t\n\r;&|<>()", c) >= 0:
+		case strings.IndexByte(shellSeparators, c) >= 0:
 			flush()
 		default:
 			word.WriteByte(c)
