@@ -1484,7 +1484,14 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			// An expansion still present may hold any value, including "..",
 			// so no part of the word bounds where it points: unresolved.
 			if unresolvedExpansion.MatchString(expanded) {
-				if strings.Contains(expanded, "/") && !inProgram {
+				if inProgram {
+					// Text to Python: a path beside a backtick is still named.
+					for part := range strings.SplitSeq(expanded, "`") {
+						considerExpanded(part, dotted)
+					}
+					continue
+				}
+				if strings.Contains(expanded, "/") {
 					unresolved = append(unresolved, word)
 				}
 				continue
@@ -1578,7 +1585,11 @@ var (
 // another command (flock, su, docker run, eval, ssh) the word may be a lock
 // file, a user or an image, and a shell may read the program (#375). A
 // spelling it does not know leaves the word unresolved, which blocks removals.
-var pythonProgram = regexp.MustCompile(`^\s*(?:exec[ \t]+)?(?:/[A-Za-z0-9._/-]*/)?python[0-9.]*(?:[ \t]+-[A-Za-z]+)*[ \t]+-[A-Za-z]*c[ \t]+'`)
+// No option may hold an m: after -mNAME the -c belongs to that module.
+var pythonProgram = regexp.MustCompile(`^\s*(?:exec[ \t]+)?(?:/[A-Za-z0-9._/-]*/)?python[0-9.]*(?:[ \t]+-[A-Za-ln-z]+)*[ \t]+-[A-Za-ln-z]*c[ \t]+'`)
+
+// shellSeparators are the bytes that end an unquoted shell word.
+const shellSeparators = " \t\r\n;&|<>()"
 
 // inlineProgram returns the Python program that command passes in single
 // quotes, as the word the program receives. The shell expands nothing in it,
@@ -1596,7 +1607,7 @@ func inlineProgram(command string) (string, bool) {
 	}
 	var program strings.Builder
 	rest := command[at[1]-1:]
-	for rest != "" && !strings.ContainsRune(" \t\r\n;&|<>()", rune(rest[0])) {
+	for rest != "" && strings.IndexByte(shellSeparators, rest[0]) < 0 {
 		switch {
 		case strings.HasPrefix(rest, `"'"`):
 			program.WriteByte('\'')
@@ -1784,7 +1795,7 @@ func forEachWord(text string, depth int, visit func(string)) {
 }
 
 // holdsWords reports whether a quoted word may itself be a command.
-func holdsWords(word string) bool { return strings.ContainsAny(word, " \t\n;&|<>()") }
+func holdsWords(word string) bool { return strings.ContainsAny(word, shellSeparators) }
 
 // expandPathname performs, for one word, the pathname expansions a shell
 // applies after parameter expansion: brace expansion ({a,b}), tilde
@@ -2070,7 +2081,7 @@ func shellWords(s string) []string {
 				}
 				word.WriteByte(s[i])
 			}
-		case strings.IndexByte(" \t\n\r;&|<>()", c) >= 0:
+		case strings.IndexByte(shellSeparators, c) >= 0:
 			flush()
 		default:
 			word.WriteByte(c)

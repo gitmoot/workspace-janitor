@@ -949,6 +949,10 @@ func TestSpecPathReferencesInlineProgramText(t *testing.T) {
 		// Live 2026-12-26: names beside paths, and a docstring inside a function.
 		"exec /usr/bin/python3 -IB -c '\"\"\"Stages.\n\n  journal/  the directory of `use`, only read\n\"\"\"\ndef f(name):\n    \"\"\"The new file `name`.\"\"\"\nopen(\"/work/inline-data/in.json\")\nexit('\"'\"'no'\"'\"')\n' intake",
 		"python3 -c '\nimport os\nos.system(\"rm -rf `pwd`/build /work/inline-data/in.json\")\n'",
+		// The path touches a backtick.
+		"python3 -c '\nimport os\nos.system(\"tar cf /srv/o.tar -T `ls /work/inline-data/in.json`\")\n'",
+		"python3 -c '\n\"\"\"Reads `/work/inline-data/in.json`.\"\"\"\n'",
+		"python3 -c '`/work/inline-data/in.json`'",
 	} {
 		refs, unresolved := command(cmd)
 		if len(unresolved) != 0 {
@@ -971,6 +975,8 @@ func TestSpecPathReferencesInlineProgramText(t *testing.T) {
 		"bash -c \"python3 -c '\n# `pwd`\nopen(1/2)\n'\"",
 		"python3 -c '\nopen(\"$OUT/`x`\")\n'",
 		"python3 -c '`x`/a' || bash -c '`x`/a'",
+		"python3 -mIPython -c '!rm -rf `pwd`/build'",
+		"python3 -Im IPython -c '!rm -rf `pwd`/build'",
 		"flock /run/lock/python -c '\n# x\ncd `git rev-parse --show-toplevel`\nrm -rf build/x\n'",
 		"flock /run/lock/python -c '\"\"\"\n`pwd`\n\"\"\"\nrm -rf build/x\n'",
 		"su python -c '\"\"\"\n`pwd`\n\"\"\"\nrm -rf build/x\n'",
