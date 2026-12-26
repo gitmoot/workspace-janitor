@@ -1573,8 +1573,11 @@ var (
 )
 
 // pythonProgram matches a Python call up to the opening quote of the program
-// it takes as its -c argument.
-var pythonProgram = regexp.MustCompile(`(?:^|[\s/;&|(])python[0-9.]*(?:[ \t]+-[A-Za-z]+)*[ \t]+-[A-Za-z]*c[ \t]+'`)
+// it takes as its -c argument. Python must be the command itself: after
+// another command (flock, su, docker run, eval, ssh) the word may be a lock
+// file, a user or an image, and a shell may read the program (#375). A
+// spelling it does not know leaves the word unresolved, which blocks removals.
+var pythonProgram = regexp.MustCompile(`^\s*(?:exec[ \t]+)?(?:/[A-Za-z0-9._/-]*/)?python[0-9.]*(?:[ \t]+-[A-Za-z]+)*[ \t]+-[A-Za-z]*c[ \t]+'`)
 
 // inlinePrograms returns the Python programs that command passes in single
 // quotes, as the word the program receives. The shell expands nothing in
@@ -1612,8 +1615,10 @@ func inlinePrograms(command string) map[string]bool {
 }
 
 // onlyQuotedNames reports whether the backticks in an inline program of
-// several lines are markup in its comments: there is no $ at all, and every
-// line with a backtick closes it and holds no slash. A line that ends in a
+// several lines are markup: there is no $ at all, and every line with a
+// backtick closes it, holds no slash, and is a comment or part of the
+// docstring that opens the program. Any other string may be handed to a shell
+// (os.system); a shell reads a # line as a comment too. A line that ends in a
 // backslash goes on in the next one, so text with one is never exempt. The
 // words of the program are visited on their own and still protect what they
 // name.
@@ -1621,6 +1626,24 @@ func onlyQuotedNames(text string) bool {
 	if strings.Contains(text, "$") || strings.Contains(text, "\\\n") || !strings.Contains(text, "\n") {
 		return false
 	}
+	if doc, ok := strings.CutPrefix(strings.TrimSpace(text), `"""`); ok {
+		doc, rest, closed := strings.Cut(doc, `"""`)
+		if !closed || !quotesNames(doc) {
+			return false
+		}
+		text = rest
+	}
+	for line := range strings.SplitSeq(text, "\n") {
+		if strings.Contains(line, "`") && !strings.HasPrefix(strings.TrimSpace(line), "#") {
+			return false
+		}
+	}
+	return quotesNames(text)
+}
+
+// quotesNames reports whether every line of text with a backtick closes it
+// and holds no slash.
+func quotesNames(text string) bool {
 	for line := range strings.SplitSeq(text, "\n") {
 		if n := strings.Count(line, "`"); n%2 != 0 || n > 0 && strings.Contains(line, "/") {
 			return false
