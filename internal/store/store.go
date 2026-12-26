@@ -36,8 +36,8 @@ const (
 
 // writeLockWait bounds how long Write waits for another process's write
 // lock. Janitor's processes share one database: the watcher persists a whole
-// inventory (and trims old ones) in a single write transaction while a cycle
-// journals tens of thousands of per-file receipts. On a multi-gigabyte
+// inventory (and trims old scans in separate one-scan transactions) while a
+// cycle journals tens of thousands of per-file receipts. On a multi-gigabyte
 // database under load that transaction holds the write lock longer than the
 // connection's five-second busy_timeout (about 5.7 and 9.4 s on 2026-11-10),
 // and a receipt write that gives up after its file was renamed leaves a

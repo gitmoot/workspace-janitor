@@ -778,20 +778,24 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 	if err != nil {
 		return err
 	}
-	db, err := store.OpenReadOnly(ctx, paths.DatabaseFile)
+	// The scan is already stored; finish reporting its paths even if ctx was
+	// cancelled while history was trimming, so a restart does not find them
+	// already in the prior scan and never report them (#361).
+	reportCtx := context.WithoutCancel(ctx)
+	db, err := store.OpenReadOnly(reportCtx, paths.DatabaseFile)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 	var scan core.Scan
 	var entries []core.Entry
-	err = db.Read(ctx, func(tx *store.Tx) error {
+	err = db.Read(reportCtx, func(tx *store.Tx) error {
 		var err error
-		scan, err = tx.Scan(ctx, scanID)
+		scan, err = tx.Scan(reportCtx, scanID)
 		if err != nil {
 			return err
 		}
-		entries, err = tx.Entries(ctx, scan.ID)
+		entries, err = tx.Entries(reportCtx, scan.ID)
 		return err
 	})
 	if err != nil {
@@ -799,11 +803,11 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 	}
 	report := watchReport{Reason: reason, ScanID: scan.ID, Reconciled: overflow,
 		Paths: []watchGuidance{}, DeferredEvents: req.deferred, UnwatchedRoots: req.unwatched}
-	report.Capacity, err = sampleCapacity(ctx, policy, paths, time.Now().UTC(), false)
+	report.Capacity, err = sampleCapacity(reportCtx, policy, paths, time.Now().UTC(), false)
 	if err != nil {
 		return err
 	}
-	alerts, err := reportDiskPressure(ctx, policy, paths, scan.ID, time.Now().UTC())
+	alerts, err := reportDiskPressure(reportCtx, policy, paths, scan.ID, time.Now().UTC())
 	if err != nil {
 		return err
 	}
