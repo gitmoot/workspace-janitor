@@ -503,6 +503,9 @@ func watchLoop(ctx context.Context, e *env, paths config.Paths, policy config.Po
 			var after map[string]os.FileInfo
 			if openErr == nil {
 				after = rearmed.armed()
+				if after == nil {
+					after = map[string]os.FileInfo{}
+				}
 			}
 			markReplaced(pendingRebound, before, after)
 			if openErr != nil {
@@ -726,8 +729,11 @@ const (
 )
 
 // markReplaced marks owed every root armed before an overflow whose
-// directory is not the one armed after it. A root the reopened watcher did
-// not arm is checked by path; one whose identity cannot be read (gone,
+// directory is not the one armed after it. When the reopened watcher
+// succeeded (after != nil), a root it could not arm already failed its
+// reopen-time identity check and stays marked even if the directory returns
+// before this check runs (#334). When reopening failed (after == nil), the
+// path is checked directly; one whose identity cannot be read (gone,
 // unreadable, an I/O error) is marked too. That is the safe direction: a
 // rebound costs one report of the paths the root really holds, while a
 // missed replacement loses its guidance for good (#332 review).
@@ -739,7 +745,7 @@ func markReplaced(rebound map[string]reboundState, before, after map[string]os.F
 			}
 			continue
 		}
-		if !sameDirectory(root, info) {
+		if after != nil || !sameDirectory(root, info) {
 			rebound[root] = reboundOwed
 		}
 	}

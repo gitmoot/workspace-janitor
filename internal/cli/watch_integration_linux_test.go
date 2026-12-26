@@ -2519,3 +2519,93 @@ func TestWatchOverflowDrainsPostMarkerNames(t *testing.T) {
 		t.Fatalf("unchanged path %s spuriously reported: %+v", kept, report.Paths)
 	}
 }
+
+// #334: a root moved aside when overflow recovery reopens the watcher is
+// skipped by openTopWatcher. Even if the same directory returns before
+// markReplaced runs, the reopen-time missing observation must stay a rebound.
+func TestWatchOverflowPreservesReopenMissingRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		hideDuringOpen bool
+		wantProj       bool
+	}{
+		{name: "missing_at_reopen_then_restored", hideDuringOpen: true, wantProj: true},
+		{name: "present_at_reopen", hideDuringOpen: false, wantProj: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, root, _ := watchFixture(t)
+			proj := filepath.Join(root, "proj")
+			if err := os.Mkdir(proj, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if _, stderr, code := f.run(t, "scan"); code != ExitOK {
+				t.Fatalf("prior scan exited %d: %s", code, stderr)
+			}
+			sink := &watchSink{reports: make(chan watchReport, 16)}
+			e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
+			paths, err := e.resolvePaths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy, err := e.loadPolicy(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			events := make(chan watchEvent)
+			opens := 0
+			open := func() (eventWatcher, error) {
+				opens++
+				if opens == 1 {
+					info, err := os.Lstat(root)
+					if err != nil {
+						return nil, err
+					}
+					return &chanWatcher{events: events, roots: map[string]os.FileInfo{root: info}}, nil
+				}
+				if tc.hideDuringOpen {
+					aside := root + ".aside"
+					if err := os.Rename(root, aside); err != nil {
+						return nil, err
+					}
+					w, err := openTopWatcher([]string{root})
+					if restoreErr := os.Rename(aside, root); restoreErr != nil {
+						if w != nil {
+							_ = w.close()
+						}
+						return nil, restoreErr
+					}
+					return w, err
+				}
+				return openTopWatcher([]string{root})
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- watchLoop(ctx, e, paths, policy, open, watchChurnInterval) }()
+			deadline := time.After(30 * time.Second)
+			next := func(what string) watchReport {
+				select {
+				case report := <-sink.reports:
+					return report
+				case err := <-done:
+					t.Fatalf("watch loop exited: %v", err)
+				case <-deadline:
+					t.Fatalf("no %s report", what)
+				}
+				return watchReport{}
+			}
+			for next("startup").Reason != "startup" {
+			}
+			events <- watchEvent{Overflow: true}
+			report := next("overflow recovery")
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			gotProj := slices.ContainsFunc(report.Paths, func(g watchGuidance) bool { return g.Path == proj && g.Class != "" })
+			if gotProj != tc.wantProj {
+				t.Fatalf("proj reported = %v, want %v: %+v", gotProj, tc.wantProj, report.Paths)
+			}
+		})
+	}
+}
