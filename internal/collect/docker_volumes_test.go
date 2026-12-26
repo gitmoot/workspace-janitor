@@ -15,10 +15,11 @@ import (
 )
 
 type volumeFixture struct {
-	Name      string            `json:"Name"`
-	CreatedAt string            `json:"CreatedAt,omitempty"`
-	Labels    map[string]string `json:"Labels"`
-	Scope     string            `json:"Scope,omitempty"`
+	Name          string            `json:"Name"`
+	CreatedAt     string            `json:"CreatedAt,omitempty"`
+	Labels        map[string]string `json:"Labels"`
+	Scope         string            `json:"Scope,omitempty"`
+	ClusterVolume map[string]any    `json:"ClusterVolume,omitempty"`
 }
 
 type usageFixture struct {
@@ -51,11 +52,7 @@ func serveVolumes(t *testing.T, listing string, usage []usageFixture) string {
 
 func listing(t *testing.T, volumes []volumeFixture, warnings ...string) string {
 	t.Helper()
-	var w any
-	if warnings != nil {
-		w = warnings
-	}
-	body, err := json.Marshal(map[string]any{"Volumes": volumes, "Warnings": w})
+	body, err := json.Marshal(map[string]any{"Volumes": volumes, "Warnings": warnings})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,8 +85,8 @@ func TestDockerDanglingVolumesCountsWhatDockerListsAsDangling(t *testing.T) {
 		// An explicitly named volume that merely looks random.
 		{Name: strings.Repeat("cd", 32), CreatedAt: "2026-12-10T01:00:00Z"},
 		{Name: "pgdata", CreatedAt: "2026-12-10T02:00:00Z", Labels: map[string]string{"com.docker.compose.project": "efm"}, Scope: "local"},
-		// A published CSI volume sharing its name with an in-use local one.
-		{Name: "db", CreatedAt: "2026-12-10T02:00:00Z", Labels: anon, Scope: "global"},
+		// A Swarm cluster volume sharing its name with an in-use local one.
+		{Name: "db", CreatedAt: "2026-12-10T02:00:00Z", Labels: anon, Scope: "global", ClusterVolume: map[string]any{"ID": "cv-1"}},
 	}), []usageFixture{
 		{Name: "old", UsageData: map[string]int64{"Size": 100, "RefCount": 0}},
 		{Name: "edge", UsageData: map[string]int64{"Size": 20, "RefCount": 0}},
@@ -177,6 +174,10 @@ func TestSummariseDanglingVolumesProperties(t *testing.T) {
 		cluster := 0
 		for i := range rng.IntN(12) {
 			v := dockerVolume{Name: strings.Repeat("0f", 30) + string(rune('a'+i)) + "000", Scope: []string{"local", "local", "", "global"}[rng.IntN(4)]}
+			isCluster := rng.IntN(5) == 0
+			if isCluster {
+				v.ClusterVolume = json.RawMessage(`{"ID":"cv"}`)
+			}
 			anonymous := false
 			switch rng.IntN(4) {
 			case 0:
@@ -189,6 +190,10 @@ func TestSummariseDanglingVolumesProperties(t *testing.T) {
 			size, sized := []int64{0, 1, 1 << 40}[rng.IntN(3)], rng.IntN(4) != 0
 			if sized {
 				sizes[v.Name] = size
+			}
+			// Disk usage measures local volumes only.
+			if v.Scope == "global" {
+				sized = false
 			}
 			offset := []time.Duration{-48 * time.Hour, -time.Second, 0, time.Second, time.Hour}[rng.IntN(5)]
 			created := since.Add(offset)
@@ -208,7 +213,7 @@ func TestSummariseDanglingVolumesProperties(t *testing.T) {
 				}
 			}
 			switch {
-			case v.Scope == "global":
+			case isCluster:
 				cluster++
 				continue
 			case !anonymous:
@@ -236,5 +241,44 @@ func TestSummariseDanglingVolumesProperties(t *testing.T) {
 			got.Other != want.Other || !same(got.Oldest, oldest) || !same(got.Newest, newest) || (len(got.Partial) != 0) != (cluster != 0) {
 			t.Fatalf("case %d: got %+v want %+v cluster %d (oldest %v/%v newest %v/%v)\n%+v", c, got, want, cluster, got.Oldest, oldest, got.Newest, newest, volumes)
 		}
+	}
+}
+
+// #340: Swarm cluster volumes are identified by ClusterVolume, not Scope.
+// Ordinary global-scope plugin volumes stay in the tally (unsized, because
+// /system/df measures local volumes only), and a listing containing only
+// cluster volumes skips /system/df.
+func TestDockerDanglingVolumesDistinguishesClusterAndGlobalPlugin(t *testing.T) {
+	since := time.Date(2026, 12, 9, 3, 0, 0, 0, time.UTC)
+	socket := serveVolumes(t, listing(t, []volumeFixture{
+		{Name: "local-ok", CreatedAt: "2026-12-10T01:00:00Z", Labels: anon, Scope: "local"},
+		// Ordinary global-scope plugin volume sharing a name with a local /system/df row.
+		{Name: "shared", CreatedAt: "2026-12-10T01:00:00Z", Labels: anon, Scope: "global"},
+		// Swarm cluster volume: excluded and noted in Partial.
+		{Name: "swarm-cv", CreatedAt: "2026-12-10T01:00:00Z", Labels: anon, Scope: "global", ClusterVolume: map[string]any{"ID": "cv-1"}},
+	}), []usageFixture{
+		{Name: "local-ok", UsageData: map[string]int64{"Size": 50, "RefCount": 0}},
+		{Name: "shared", UsageData: map[string]int64{"Size": 9999, "RefCount": 1}},
+	})
+	got, err := DockerDanglingVolumes(context.Background(), socket, since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.VolumeTally != (VolumeTally{Count: 2, Bytes: 50, Unsized: 1}) ||
+		len(got.Partial) != 1 || !strings.Contains(got.Partial[0], "1 cluster volumes not counted") {
+		t.Fatalf("mixed global plugin and cluster: %+v", got)
+	}
+
+	// Only cluster volumes: /system/df must not be called (usage=nil fails if called).
+	clusterOnly := serveVolumes(t, listing(t, []volumeFixture{
+		{Name: "swarm-only", CreatedAt: "2026-12-10T01:00:00Z", Labels: anon, Scope: "global", ClusterVolume: map[string]any{"ID": "cv-2"}},
+	}), nil)
+	got, err = DockerDanglingVolumes(context.Background(), clusterOnly, since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Count != 0 || got.Other.Count != 0 ||
+		len(got.Partial) != 1 || !strings.Contains(got.Partial[0], "1 cluster volumes not counted") {
+		t.Fatalf("cluster-only listing: %+v", got)
 	}
 }
