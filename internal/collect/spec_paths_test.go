@@ -944,6 +944,9 @@ func TestSpecPathReferencesInlineProgramText(t *testing.T) {
 	if !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == "/work/inline-data/in.json" }) {
 		t.Fatalf("path in the program is not protected: %+v", refs)
 	}
+	if _, unresolved := command("python3 -c '\n# `intake` runs once.\nopen(\"/work/in.json\")\n'"); len(unresolved) != 0 {
+		t.Fatalf("a name quoted in a comment is unresolved: %q", unresolved)
+	}
 	for _, cmd := range []string{
 		"rm -rf \"$(\n  git rev-parse --show-toplevel\n)/build\"",
 		"rm -rf \"`\n  git rev-parse --show-toplevel\n`/build\"",
@@ -956,6 +959,14 @@ func TestSpecPathReferencesInlineProgramText(t *testing.T) {
 		"python3 -c \"\n# `git rev-parse --show-toplevel`\nopen('a/b')\n\"",
 		"bash -c \"python3 -c '\n# `pwd`\nopen(1/2)\n'\"",
 		"python3 -c '\nimport os\nos.system(\"rm -rf `pwd`/build\")\n'",
+		"python3 -c '\nimport os\nos.system(\"\"\"\ncd `git rev-parse --show-toplevel`\nrm -rf build/x\n\"\"\")\n'",
+		"python3 -c '\"\"\"Doc.\"\"\"\nimport os\nos.system(\"\"\"\ncd `git rev-parse --show-toplevel`\nrm -rf build/x\n\"\"\")\n'",
+		"flock /run/lock/python -c '\n# x\ncd `git rev-parse --show-toplevel`\nrm -rf build/x\n'",
+		"flock /run/lock/python -c '\"\"\"\n`pwd`\n\"\"\"\nrm -rf build/x\n'",
+		"su python -c '\"\"\"\n`pwd`\n\"\"\"\nrm -rf build/x\n'",
+		"docker run --entrypoint bash python -c '\"\"\"\n`pwd`\n\"\"\"\nrm -rf build/x\n'",
+		"eval python3 -c '\"\"\"\n`pwd`\n\"\"\"\nopen(\"a/b\")\n'",
+		"ssh host python3 -c '\"\"\"\n`pwd`\n\"\"\"\nopen(\"a/b\")\n'",
 		"python3 -c \"\nfrom pathlib import Path\nopen(Path('$OUT')/'state.json')\n\"",
 		"python3 -c \"\nopen('$OUT' +\n  '/state.json')\n\"",
 	} {

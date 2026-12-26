@@ -223,8 +223,12 @@ func runScan(ctx context.Context, e *env, args []string, opts scanOptions) error
 	}
 
 	if !opts.noPersist {
-		if err := persistScan(ctx, db, scan, result.Entries, scope, deep, historyRetention(policy)); err != nil {
+		trimErr, err := persistScan(ctx, db, scan, result.Entries, scope, deep, historyRetention(policy))
+		if err != nil {
 			return err
+		}
+		if trimErr != nil && e.stderr != nil {
+			fmt.Fprintf(e.stderr, "janitor: history trim after scan %s: %v\n", scan.ID, trimErr)
 		}
 		report.Persisted = true
 		if opts.recordScanID != nil {
@@ -379,8 +383,10 @@ func priorInventory(ctx context.Context, db *store.Store, opts scanOptions) ([]c
 const persistTrimBatch = 2
 
 // persistScan commits the scan before it trims history, so the write lock is
-// free in between for other writers such as the capacity sampler.
-func persistScan(ctx context.Context, db *store.Store, scan core.Scan, entries []core.Entry, scope string, deep bool, retention store.HistoryRetention) error {
+// free in between for other writers such as the capacity sampler. Once the
+// scan is stored, trimming is best effort: trimErr is returned separately so
+// the caller can report it without failing a completed scan (#361).
+func persistScan(ctx context.Context, db *store.Store, scan core.Scan, entries []core.Entry, scope string, deep bool, retention store.HistoryRetention) (trimErr error, err error) {
 	if err := db.Write(ctx, func(tx *store.Tx) error {
 		if err := tx.CreateScan(ctx, scan); err != nil {
 			return err
@@ -395,11 +401,11 @@ func persistScan(ctx context.Context, db *store.Store, scan core.Scan, entries [
 		}
 		return nil
 	}); err != nil {
-		return err
+		return nil, err
 	}
-	_, err := db.TrimHistory(ctx, store.HistoryTrim{Retention: retention, Now: time.Now().UTC(),
+	_, trimErr = db.TrimHistory(ctx, store.HistoryTrim{Retention: retention, Now: time.Now().UTC(),
 		PreserveID: scan.ID, MaxScans: persistTrimBatch})
-	return err
+	return trimErr, nil
 }
 
 // newScanID builds a sortable, collision-resistant scan identifier.

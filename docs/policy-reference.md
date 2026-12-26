@@ -677,9 +677,11 @@ baselines and the few plans active receipts depend on), roughly 200 MB on a
 host whose scans hold 3,300 entries, against the 2.9 GB that a few weeks of
 watcher scans reached under a count-only bound.
 
-Each persisted scan trims at most two eligible scans, oldest first, inside its
-own write transaction. `janitor history --confirm` and every `cycle` drain the
-rest in transactions of 16 scans. The cycle then reclaims the freed file
+After each persisted scan commits, best-effort trimming removes at most two
+eligible scans, oldest first, one scan per transaction with a brief pause
+before each so other writers are not starved. `janitor history --confirm` and
+every `cycle` drain the rest the same way, one scan per transaction. The cycle
+then reclaims the freed file
 space: when free pages are at least 25% of `janitor.db`, and the database's
 filesystem has free at least the larger of the file size and twice its live
 pages, plus `safety.min_free_bytes`, it runs `VACUUM` and truncates the WAL.

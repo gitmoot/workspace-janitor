@@ -1335,6 +1335,7 @@ func (w *scriptedWatcher) close() error                { w.closed = true; return
 func (*scriptedWatcher) unwatched() []skippedRoot      { return nil }
 func (*scriptedWatcher) armed() map[string]os.FileInfo { return nil }
 func (*scriptedWatcher) takeRebound() []string         { return nil }
+func (*scriptedWatcher) drain() []watchEvent           { return nil }
 
 func TestWatchOverflowAndRestartReconcileMissedChanges(t *testing.T) {
 	f, root, _ := watchFixture(t)
@@ -1466,6 +1467,7 @@ func (*pulseWatcher) close() error                  { return nil }
 func (*pulseWatcher) unwatched() []skippedRoot      { return nil }
 func (*pulseWatcher) armed() map[string]os.FileInfo { return nil }
 func (*pulseWatcher) takeRebound() []string         { return nil }
+func (*pulseWatcher) drain() []watchEvent           { return nil }
 
 func TestWatchBoundsProtectedChurnWithoutLosingRealDirectories(t *testing.T) {
 	f, root, canonical := watchFixture(t)
@@ -1979,6 +1981,7 @@ func (w *chanWatcher) takeRebound() []string {
 	w.rebound = nil
 	return rebound
 }
+func (*chanWatcher) drain() []watchEvent { return nil }
 
 // Live 2026-11-05: one path rewritten every ~30 s triggered a full scan of
 // every root each time and kept the watcher at 0.7 of a core. Changes inside
@@ -2411,5 +2414,198 @@ func TestWatchReplacementDuringPendingSettleGetsItsOwnRevisit(t *testing.T) {
 	}
 	if _, ok := next(10*time.Second, settledA); !ok {
 		t.Fatal("the replacement of a, carried by the old directory's revisit, never got its own")
+	}
+}
+
+type overflowHookWatcher struct {
+	*topWatcher
+	trigger chan func()
+}
+
+func (w *overflowHookWatcher) next(ctx context.Context) (watchEvent, error) {
+	select {
+	case fn := <-w.trigger:
+		fn()
+		return watchEvent{Overflow: true}, nil
+	default:
+	}
+	return w.topWatcher.next(ctx)
+}
+
+func TestWatchOverflowDrainsPostMarkerNames(t *testing.T) {
+	f, root, _ := watchFixture(t)
+	kept := filepath.Join(root, "kept")
+	if err := os.Mkdir(kept, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sink := &watchSink{reports: make(chan watchReport, 16)}
+	e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
+	paths, err := e.resolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := e.loadPolicy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	trigger := make(chan func(), 1)
+	opens := 0
+	open := func() (eventWatcher, error) {
+		opens++
+		w, err := openTopWatcher([]string{root})
+		if err != nil {
+			return nil, err
+		}
+		if opens == 1 {
+			return &overflowHookWatcher{topWatcher: w, trigger: trigger}, nil
+		}
+		return w, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- watchLoop(ctx, e, paths, policy, open, watchChurnInterval) }()
+	deadline := time.After(30 * time.Second)
+	next := func(what string) watchReport {
+		select {
+		case report := <-sink.reports:
+			return report
+		case err := <-done:
+			t.Fatalf("watch loop exited: %v", err)
+		case <-deadline:
+			t.Fatalf("no %s report", what)
+		}
+		return watchReport{}
+	}
+	for next("startup").Reason != "startup" {
+	}
+	postMarker := filepath.Join(root, "post-marker")
+	trigger <- func() {
+		// Queue a transient create/delete pair in the real kernel inotify fd
+		// right as the overflow marker is delivered.
+		if err := os.Mkdir(postMarker, 0o700); err != nil {
+			t.Errorf("mkdir post-marker: %v", err)
+		}
+		if err := os.Remove(postMarker); err != nil {
+			t.Errorf("remove post-marker: %v", err)
+		}
+	}
+	// Wake next() so it sees the trigger.
+	preMarker := filepath.Join(root, "pre-marker")
+	if err := os.WriteFile(preMarker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(preMarker); err != nil {
+		t.Fatal(err)
+	}
+	report := next("overflow recovery")
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var sawPost, sawKept bool
+	for _, g := range report.Paths {
+		if g.Path == postMarker && g.ObservedAbsent {
+			sawPost = true
+		}
+		if g.Path == kept {
+			sawKept = true
+		}
+	}
+	if !sawPost {
+		t.Fatalf("post-marker transient path lost across overflow drain: %+v", report.Paths)
+	}
+	if sawKept {
+		t.Fatalf("unchanged path %s spuriously reported: %+v", kept, report.Paths)
+	}
+}
+
+// #334: a root moved aside when overflow recovery reopens the watcher is
+// skipped by openTopWatcher. Even if the same directory returns before
+// markReplaced runs, the reopen-time missing observation must stay a rebound.
+func TestWatchOverflowPreservesReopenMissingRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		hideDuringOpen bool
+		wantProj       bool
+	}{
+		{name: "missing_at_reopen_then_restored", hideDuringOpen: true, wantProj: true},
+		{name: "present_at_reopen", hideDuringOpen: false, wantProj: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, root, _ := watchFixture(t)
+			proj := filepath.Join(root, "proj")
+			if err := os.Mkdir(proj, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if _, stderr, code := f.run(t, "scan"); code != ExitOK {
+				t.Fatalf("prior scan exited %d: %s", code, stderr)
+			}
+			sink := &watchSink{reports: make(chan watchReport, 16)}
+			e := &env{opts: &globalOpts{format: "json"}, stdout: sink, stderr: io.Discard, lookup: config.MapLookup(f.env)}
+			paths, err := e.resolvePaths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy, err := e.loadPolicy(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			events := make(chan watchEvent)
+			opens := 0
+			open := func() (eventWatcher, error) {
+				opens++
+				if opens == 1 {
+					info, err := os.Lstat(root)
+					if err != nil {
+						return nil, err
+					}
+					return &chanWatcher{events: events, roots: map[string]os.FileInfo{root: info}}, nil
+				}
+				if tc.hideDuringOpen {
+					aside := root + ".aside"
+					if err := os.Rename(root, aside); err != nil {
+						return nil, err
+					}
+					w, err := openTopWatcher([]string{root})
+					if restoreErr := os.Rename(aside, root); restoreErr != nil {
+						if w != nil {
+							_ = w.close()
+						}
+						return nil, restoreErr
+					}
+					return w, err
+				}
+				return openTopWatcher([]string{root})
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- watchLoop(ctx, e, paths, policy, open, watchChurnInterval) }()
+			deadline := time.After(30 * time.Second)
+			next := func(what string) watchReport {
+				select {
+				case report := <-sink.reports:
+					return report
+				case err := <-done:
+					t.Fatalf("watch loop exited: %v", err)
+				case <-deadline:
+					t.Fatalf("no %s report", what)
+				}
+				return watchReport{}
+			}
+			for next("startup").Reason != "startup" {
+			}
+			events <- watchEvent{Overflow: true}
+			report := next("overflow recovery")
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			gotProj := slices.ContainsFunc(report.Paths, func(g watchGuidance) bool { return g.Path == proj && g.Class != "" })
+			if gotProj != tc.wantProj {
+				t.Fatalf("proj reported = %v, want %v: %+v", gotProj, tc.wantProj, report.Paths)
+			}
+		})
 	}
 }

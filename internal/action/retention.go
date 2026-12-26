@@ -384,20 +384,11 @@ func (e *Engine) receiptPolicy() safety.Policy {
 		// holds them (hetzner2 protects /root/.local, 2026-12-21), say
 		// nothing about a receipt: every receipt lies inside them. The
 		// original pathname is still judged against the full policy.
-		if !holdsOrIs(protected, e.Policy.StateDir) && !holdsOrIs(protected, e.Policy.QuarantineDir) {
+		if !core.PathWithin(e.Policy.StateDir, protected) && !core.PathWithin(e.Policy.QuarantineDir, protected) {
 			policy.ProtectedPaths = append(policy.ProtectedPaths, protected)
 		}
 	}
 	return policy
-}
-
-// holdsOrIs reports whether dir is path or one of its ancestors.
-func holdsOrIs(dir, path string) bool {
-	if dir == "" || path == "" {
-		return false
-	}
-	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 // liveSessionFootprint holds a receipt to herdr by its original footprint,

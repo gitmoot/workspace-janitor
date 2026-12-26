@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -719,7 +720,7 @@ func TestCategoryArchiveOwnerRestoreWithdrawsExpiry(t *testing.T) {
 
 // refusedCategoryQuarantine archives the fixture item, approves its
 // quarantine, and has a process start using it so apply's fresh check refuses
-// the move: the receipt stays prepared and the item never moves.
+// the move: the item never moves and its receipt is closed (#344).
 func refusedCategoryQuarantine(t *testing.T) (*categoryFixture, core.CleanupItem) {
 	t.Helper()
 	x := newCategoryFixture(t)
@@ -744,14 +745,45 @@ func refusedCategoryQuarantine(t *testing.T) (*categoryFixture, core.CleanupItem
 		t.Fatal("quarantine moved an item a live process was using")
 	}
 	receipt := x.receipt(t)
-	if receipt.State != core.CleanupPrepared {
-		t.Fatalf("refused quarantine left receipt %s, want prepared", receipt.State)
+	if receipt.State != core.CleanupRestored {
+		t.Fatalf("refused quarantine left receipt %s, want restored", receipt.State)
 	}
 	x.preserved(t, x.source)
 	if err := os.RemoveAll(pid); err != nil {
 		t.Fatal(err)
 	}
 	return x, receipt
+}
+
+// interruptedCategoryQuarantine is refusedCategoryQuarantine with the receipt
+// still prepared, as a crash between the journal row and the move leaves it.
+func interruptedCategoryQuarantine(t *testing.T) (*categoryFixture, core.CleanupItem) {
+	t.Helper()
+	x, _ := refusedCategoryQuarantine(t)
+	reopenReceipt(t, x.paths(t).DatabaseFile, x.source)
+	return x, x.receipt(t)
+}
+
+// reopenReceipt sets the closed receipt of source back to prepared and
+// returns the reason it was closed with.
+func reopenReceipt(t *testing.T, database, source string) string {
+	t.Helper()
+	db, err := sql.Open("sqlite", database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var reason string
+	if err := db.QueryRow(`SELECT reason FROM cleanup_items WHERE source = ? AND state = ?`,
+		source, core.CleanupRestored).Scan(&reason); err != nil {
+		t.Fatalf("no closed receipt for %s: %v", source, err)
+	}
+	// The row as it was journaled, which is what its manifest holds.
+	if _, err := db.Exec(`UPDATE cleanup_items SET state = ?, reason = '', updated_at = created_at WHERE source = ? AND state = ?`,
+		core.CleanupPrepared, source, core.CleanupRestored); err != nil {
+		t.Fatal(err)
+	}
+	return reason
 }
 
 // keepsCategoryExpiry fails unless the never-moved item is proposed for
@@ -770,8 +802,13 @@ func keepsCategoryExpiry(t *testing.T, x *categoryFixture) {
 // undo, so the archive keeps its expiry authority (live 2026-10-28: six
 // archived items lost expiry after their never-moved receipts were cancelled).
 func TestCategoryArchiveCancelledPrepareKeepsExpiry(t *testing.T) {
-	x, receipt := refusedCategoryQuarantine(t)
+	x, receipt := interruptedCategoryQuarantine(t)
 	x.data(t, "restore", "--confirm", receipt.CleanupID)
+	keepsCategoryExpiry(t, x)
+}
+
+func TestCategoryArchiveRefusedQuarantineKeepsExpiry(t *testing.T) {
+	x, _ := refusedCategoryQuarantine(t)
 	keepsCategoryExpiry(t, x)
 }
 
@@ -780,7 +817,7 @@ func TestCategoryArchiveCancelledPrepareKeepsExpiry(t *testing.T) {
 // and cannot restore), then moved back and restored. No move was journaled,
 // so this is not an undo either.
 func TestCategoryArchiveNeverMovedInvestigateRestoreKeepsExpiry(t *testing.T) {
-	x, receipt := refusedCategoryQuarantine(t)
+	x, receipt := interruptedCategoryQuarantine(t)
 	aside := x.source + ".aside"
 	if err := os.Rename(x.source, aside); err != nil {
 		t.Fatal(err)

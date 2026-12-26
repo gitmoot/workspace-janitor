@@ -546,6 +546,11 @@ func TestRefusedArchivedSessionQuarantineNamesTheFailedCheck(t *testing.T) {
 			t.Fatalf("refused unit moved: %v", err)
 		}
 	}
+	// The refusal closed its receipt (#344). One left prepared by a crash
+	// still has explain name the check.
+	if reason := reopenReceipt(t, x.paths(t).DatabaseFile, session); !strings.Contains(reason, check) {
+		t.Fatalf("closed receipt does not name the failed check: %s", reason)
+	}
 	var receipt explainedReceipt
 	field(t, x.data(t, "explain", session), "receipt", &receipt)
 	if receipt.State != string(core.CleanupPrepared) || receipt.Revalidation == nil || !receipt.Revalidation.Refused() ||

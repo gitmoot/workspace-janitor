@@ -76,22 +76,45 @@ func (e *Engine) Prepare(ctx context.Context, item core.CleanupItem) (core.Clean
 	}
 	// The destination may not move across devices, even when planning offered
 	// an optional copy. v0.1 never copies and never follows a final symlink.
-	if err := createReceiptDir(base); err != nil {
-		return item, fmt.Errorf("create receipt directory: %w", err)
+	// Check the quarantine root first so a failed insert (such as an active
+	// source collision) never leaves an empty receipt directory behind (#344).
+	if err := createReceiptDir(root); err != nil {
+		return item, fmt.Errorf("create quarantine directory: %w", err)
 	}
-	if err := sameFilesystem(item.Source, base); err != nil {
+	if err := sameFilesystem(item.Source, root); err != nil {
 		return item, err
 	}
-	if err := syncDir(filepath.Dir(base)); err != nil {
+	if err := e.DB.Write(ctx, func(tx *store.Tx) error {
+		if holder, ok, err := tx.ActiveCleanupForSource(ctx, item.Source); err != nil {
+			return err
+		} else if ok {
+			return fmt.Errorf("source %s is already held by %s receipt %s/%s; run `janitor restore --confirm %s` to release it",
+				item.Source, holder.State, holder.CleanupID, holder.ActionID, holder.CleanupID)
+		}
+		return tx.InsertCleanup(ctx, item)
+	}); err != nil {
 		return item, err
 	}
-	if err := e.DB.Write(ctx, func(tx *store.Tx) error { return tx.InsertCleanup(ctx, item) }); err != nil {
-		return item, err
-	}
-	if err := ensureManifest(item); err != nil {
-		return item, err
+	if err := installReceipt(item, base); err != nil {
+		// The row already holds the source; nothing moved.
+		return e.closeUnmovedPrepared(ctx, item, err)
 	}
 	return item, nil
+}
+
+// installReceipt creates the durable receipt directory and manifest of a
+// journaled item.
+func installReceipt(item core.CleanupItem, base string) error {
+	if err := createReceiptDir(base); err != nil {
+		return fmt.Errorf("create receipt directory: %w", err)
+	}
+	if err := sameFilesystem(item.Source, base); err != nil {
+		return err
+	}
+	if err := syncDir(filepath.Dir(base)); err != nil {
+		return err
+	}
+	return ensureManifest(item)
 }
 
 // PreflightOfficial reruns the complete safety decision immediately before a
@@ -158,10 +181,11 @@ func (e *Engine) Quarantine(ctx context.Context, item core.CleanupItem) (core.Cl
 	defer handle.Close()
 	verdict, observeErr := e.revalidatePrepared(ctx, item, handle)
 	if errors.Is(observeErr, collect.ErrArchiveVerifyDeferred) {
-		return e.deferPrepared(ctx, item, observeErr)
+		return e.closeUnmovedPrepared(ctx, item, observeErr)
 	}
 	if !verdict.Allows(item.Action.Kind) {
-		return item, verdictError(observeErr, verdict, "revalidation refused %s: %s", item.Source, verdict.Detail())
+		cause := verdictError(observeErr, verdict, "revalidation refused %s: %s", item.Source, verdict.Detail())
+		return e.closeUnmovedPrepared(ctx, item, cause)
 	}
 	if err := e.moveUnit(ctx, item, handle.Identity()); err != nil {
 		return item, err
@@ -219,14 +243,15 @@ func (e *Engine) revalidatePrepared(ctx context.Context, item core.CleanupItem, 
 	return verdict, observeErr
 }
 
-// deferPrepared closes a prepared receipt whose revalidation ran out of its
-// archive verification budget before anything moved. The object stays in
-// place and protected. A receipt left prepared would hold its source until
-// an operator restored it (live 2026-11-14), while a closed one lets the
-// next cycle plan, verify and move it again. Like a restore of a prepared
-// item, it requires the source unmoved and the destination absent; when it
-// cannot close the receipt, the error is a refusal, not a deferral.
-func (e *Engine) deferPrepared(ctx context.Context, item core.CleanupItem, cause error) (core.CleanupItem, error) {
+// closeUnmovedPrepared closes a prepared receipt that was deferred or refused
+// before anything moved. The object stays in place and protected. A receipt
+// left prepared would hold its source until an operator restored it (live
+// 2026-11-14, 2026-12-14 #344), while a closed one lets the next cycle plan,
+// verify and move it again. Like a restore of a prepared item, it requires
+// the source unmoved and the destination absent; when it cannot close the
+// receipt, the returned error drops any deferral/refusal wrapping so the
+// caller treats it as a hard failure.
+func (e *Engine) closeUnmovedPrepared(ctx context.Context, item core.CleanupItem, cause error) (core.CleanupItem, error) {
 	if !unmoved(item) {
 		return item, fmt.Errorf("%v; the prepared source or destination changed, so the receipt stays prepared", cause)
 	}

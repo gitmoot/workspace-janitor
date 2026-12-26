@@ -1,6 +1,7 @@
 package collect
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,10 +17,19 @@ const dockerAnonymousLabel = "com.docker.volume.anonymous"
 
 // dockerVolume is the part of one GET /volumes entry the report reads.
 type dockerVolume struct {
-	Name      string            `json:"Name"`
-	CreatedAt string            `json:"CreatedAt"`
-	Labels    map[string]string `json:"Labels"`
-	Scope     string            `json:"Scope"`
+	Name          string            `json:"Name"`
+	CreatedAt     string            `json:"CreatedAt"`
+	Labels        map[string]string `json:"Labels"`
+	Scope         string            `json:"Scope"`
+	ClusterVolume json.RawMessage   `json:"ClusterVolume"`
+}
+
+// isCluster reports whether v is a Swarm cluster volume. Docker appends
+// cluster volumes to GET /volumes regardless of the dangling filter, so
+// whether one is in use is unknown.
+func (v dockerVolume) isCluster() bool {
+	raw := bytes.TrimSpace(v.ClusterVolume)
+	return len(raw) > 0 && !bytes.Equal(raw, []byte("null"))
 }
 
 // dockerVolumeUsage is the part of one GET /system/df?type=volume entry the
@@ -53,8 +63,10 @@ func (t *VolumeTally) add(size int64, sized bool) {
 // running or stopped, uses. The anonymous ones (Docker's anonymous label)
 // are what is left of containers removed without their volumes.
 //
-// Partial lists every reason the summary may not cover all dangling
-// volumes or all their sizes; a summary without it is complete.
+// Partial lists collection gaps beyond Unsized and Undated (such as
+// omitted cluster volumes, listing warnings, or a failed size query).
+// Unsized and Undated report their own gaps, so an empty Partial alone
+// does not mean the summary is complete.
 type DanglingVolumes struct {
 	VolumeTally
 	// Since starts the window New counts: volumes created at or after it.
@@ -102,9 +114,10 @@ func DockerDanglingVolumes(ctx context.Context, socket string, since time.Time) 
 			warnings = []string{"unreadable listing warnings: " + string(raw)}
 		}
 	}
+	reportable, cluster := splitClusterVolumes(volumes)
 	var sizes map[string]int64
 	var sizeErr error
-	if len(volumes) != 0 {
+	if len(reportable) != 0 {
 		var usage struct {
 			Volumes []dockerVolumeUsage `json:"Volumes"`
 		}
@@ -117,7 +130,7 @@ func DockerDanglingVolumes(ctx context.Context, socket string, since time.Time) 
 			}
 		}
 	}
-	summary := summariseDanglingVolumes(volumes, sizes, since)
+	summary := summariseReportableVolumes(reportable, cluster, sizes, since)
 	for _, warning := range warnings {
 		summary.Partial = append(summary.Partial, "Docker warned while listing volumes: "+warning)
 	}
@@ -127,20 +140,34 @@ func DockerDanglingVolumes(ctx context.Context, socket string, since time.Time) 
 	return summary, nil
 }
 
-// summariseDanglingVolumes tallies volumes, all listed as dangling, with
-// the sizes Docker measured for local volumes by name.
-func summariseDanglingVolumes(volumes []dockerVolume, sizes map[string]int64, since time.Time) DanglingVolumes {
-	summary := DanglingVolumes{Since: since.UTC()}
-	cluster := 0
+func splitClusterVolumes(volumes []dockerVolume) (reportable []dockerVolume, cluster int) {
 	for _, volume := range volumes {
-		// Swarm cluster volumes are appended to the listing whatever the
-		// filter, so whether one is used is unknown, and the size query
-		// measures local volumes only, so a name could match another one.
-		if volume.Scope != "" && volume.Scope != "local" {
+		if volume.isCluster() {
 			cluster++
 			continue
 		}
-		size, sized := sizes[volume.Name]
+		reportable = append(reportable, volume)
+	}
+	return reportable, cluster
+}
+
+// summariseDanglingVolumes tallies volumes, all listed as dangling, with
+// the sizes Docker measured for local volumes by name.
+func summariseDanglingVolumes(volumes []dockerVolume, sizes map[string]int64, since time.Time) DanglingVolumes {
+	reportable, cluster := splitClusterVolumes(volumes)
+	return summariseReportableVolumes(reportable, cluster, sizes, since)
+}
+
+func summariseReportableVolumes(volumes []dockerVolume, cluster int, sizes map[string]int64, since time.Time) DanglingVolumes {
+	summary := DanglingVolumes{Since: since.UTC()}
+	for _, volume := range volumes {
+		var size int64
+		var sized bool
+		// Disk usage measures local volumes only, so a global-scope plugin
+		// volume stays unsized rather than matching a same-named local row.
+		if volume.Scope == "" || volume.Scope == "local" {
+			size, sized = sizes[volume.Name]
+		}
 		if _, anonymous := volume.Labels[dockerAnonymousLabel]; !anonymous {
 			summary.Other.add(size, sized)
 			continue

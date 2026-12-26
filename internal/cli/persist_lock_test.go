@@ -1,15 +1,20 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
 	"github.com/gitmoot/workspace-janitor/internal/store"
 )
@@ -51,9 +56,12 @@ func TestPersistedScanAndEachTrimAreSeparateCommits(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT, 'refused old-1'); END`); err != nil {
 		t.Fatal(err)
 	}
-	err = persistScan(ctx, db, scan("new", now), nil, strings.Repeat("a", 64), false, store.HistoryRetention{KeepRecent: 2})
-	if err == nil || !strings.Contains(err.Error(), "refused old-1") {
-		t.Fatalf("persistScan = %v, want the refused trim", err)
+	trimErr, err := persistScan(ctx, db, scan("new", now), nil, strings.Repeat("a", 64), false, store.HistoryRetention{KeepRecent: 2})
+	if err != nil {
+		t.Fatalf("persistScan failed after storing scan: %v", err)
+	}
+	if trimErr == nil || !strings.Contains(trimErr.Error(), "refused old-1") {
+		t.Fatalf("persistScan trimErr = %v, want the refused trim", trimErr)
 	}
 	for id, want := range map[string]bool{"new": true, "old-0": false, "old-1": true, "old-2": true} {
 		err := db.Read(ctx, func(tx *store.Tx) error { _, err := tx.Scan(ctx, id); return err })
@@ -63,5 +71,164 @@ func TestPersistedScanAndEachTrimAreSeparateCommits(t *testing.T) {
 		if got := err == nil; got != want {
 			t.Errorf("scan %s stored = %v, want %v", id, got, want)
 		}
+	}
+}
+
+// #361: once a scan is stored, history trimming is best effort. If a trim
+// fails or the watcher is stopped while history is trimming, reconcileWatch
+// still reports the new path so a restart does not find it already in the
+// prior scan and never report it.
+func TestWatchReportsNewPathWhenTrimFailsOrStopsAfterCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		refuseTrim     bool
+		stopAfterStore bool
+		wantStderr     string
+		wantOld0Gone   bool
+	}{
+		{name: "trim_fails_after_commit", refuseTrim: true, wantStderr: "refused old-0"},
+		{name: "stopped_after_commit", stopAfterStore: true},
+		{name: "normal_trim_succeeds", wantOld0Gone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			root := filepath.Join(f.home, "workspace")
+			if err := os.MkdirAll(root, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			f.writePolicy(t, "roots:\n  - path: "+root+
+				"\ncollectors:\n  git: false\n  processes: false\n  services: false\n"+
+				"prevention:\n  min_free_percent: 0\n  min_free_bytes: 0\n"+
+				"  history:\n    keep_recent: 2\n    keep_days: 0\n")
+
+			// Seed a baseline scan so the new directory is new_since_prior_scan,
+			// plus older scans eligible for trimming.
+			if _, stderr, code := f.run(t, "scan"); code != ExitOK {
+				t.Fatalf("baseline scan exited %d: %s", code, stderr)
+			}
+			var stdout, stderr bytes.Buffer
+			e := &env{opts: &globalOpts{format: "json"}, stdout: &stdout, stderr: &stderr, lookup: config.MapLookup(f.env)}
+			paths, err := e.resolvePaths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy, err := e.loadPolicy(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			db, err := store.Open(context.Background(), paths.DatabaseFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			if err := db.Write(context.Background(), func(tx *store.Tx) error {
+				for i := range 4 {
+					at := now.AddDate(0, 0, i-20)
+					s := core.Scan{ID: fmt.Sprintf("old-%d", i), ContractVersion: core.ContractVersion,
+						Roots: []string{root}, Status: core.ScanCompleted, StartedAt: at, FinishedAt: &at}
+					if err := tx.CreateScan(context.Background(), s); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+			db.Close()
+
+			if tc.refuseTrim {
+				raw, err := sql.Open("sqlite", paths.DatabaseFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := raw.Exec(`CREATE TRIGGER refuse BEFORE DELETE ON scans WHEN old.id = 'old-0'
+					BEGIN SELECT RAISE(ABORT, 'refused old-0'); END`); err != nil {
+					raw.Close()
+					t.Fatal(err)
+				}
+				raw.Close()
+			}
+
+			proj := filepath.Join(root, "new-proj")
+			if err := os.Mkdir(proj, 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.stopAfterStore {
+				// Cancel as soon as the 6th scan (1 baseline + 4 old + 1 new) is
+				// committed, while TrimHistory is still in its 250ms trimPause.
+				stopDone := make(chan struct{})
+				defer func() {
+					cancel()
+					<-stopDone
+				}()
+				go func() {
+					defer close(stopDone)
+					raw, err := sql.Open("sqlite", paths.DatabaseFile)
+					if err != nil {
+						return
+					}
+					defer raw.Close()
+					tick := time.NewTicker(5 * time.Millisecond)
+					defer tick.Stop()
+					for {
+						select {
+						case <-ctx.Done():
+							return
+						case <-tick.C:
+							var n int
+							if raw.QueryRow(`SELECT COUNT(*) FROM scans`).Scan(&n) == nil && n >= 6 {
+								cancel()
+								return
+							}
+						}
+					}
+				}()
+			}
+
+			if err := reconcileWatch(ctx, e, paths, policy, watchScan{
+				reason:  "change",
+				changed: map[string]bool{proj: true},
+			}); err != nil {
+				t.Fatalf("reconcileWatch returned error: %v (stderr: %s)", err, stderr.String())
+			}
+			if tc.stopAfterStore && ctx.Err() == nil {
+				t.Fatalf("fixture: context was not cancelled before reconcileWatch finished")
+			}
+
+			var report watchReport
+			if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &report); err != nil {
+				t.Fatalf("decode watch report %q: %v", stdout.String(), err)
+			}
+			gotProj := slices.ContainsFunc(report.Paths, func(g watchGuidance) bool {
+				return g.Path == proj && g.New
+			})
+			if !gotProj {
+				t.Fatalf("report omitted new path %s: %+v", proj, report.Paths)
+			}
+			if tc.wantStderr != "" && !strings.Contains(stderr.String(), tc.wantStderr) {
+				t.Fatalf("stderr = %q, want %q", stderr.String(), tc.wantStderr)
+			}
+			if tc.wantStderr == "" && !tc.stopAfterStore && stderr.Len() != 0 {
+				t.Fatalf("unexpected stderr on clean trim: %q", stderr.String())
+			}
+			if tc.wantOld0Gone {
+				checkDB, err := store.OpenReadOnly(context.Background(), paths.DatabaseFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer checkDB.Close()
+				err = checkDB.Read(context.Background(), func(tx *store.Tx) error {
+					_, err := tx.Scan(context.Background(), "old-0")
+					return err
+				})
+				if !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("old-0 scan err = %v, want ErrNotFound", err)
+				}
+			}
+		})
 	}
 }

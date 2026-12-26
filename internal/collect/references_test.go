@@ -410,6 +410,68 @@ func TestSystemdUnitSpecifiersAndPathLists(t *testing.T) {
 	}
 }
 
+// A bare colon-separated list that also contains "=" (such as %I:/srv/ws/k=v
+// or vol:/srv/ws:mode=ro) must keep its absolute entries and unresolved
+// specifiers before "=" as well as anything after "=" (#369).
+func TestExecPathsColonListWithEquals(t *testing.T) {
+	spec := unitSpecifiers("/home/u/.config/systemd/user")[0]
+	for _, tc := range []struct {
+		name        string
+		line        string
+		wantPaths   []string
+		wantUnknown []string
+	}{
+		{
+			name:      "percent-I list with equals in path",
+			line:      "/usr/bin/app %I:/srv/ws/k=v",
+			wantPaths: []string{"/usr/bin/app", "/srv/ws/k=v"},
+		},
+		{
+			name:      "percent-i list with equals in path",
+			line:      "/usr/bin/app %i:/srv/ws/a=b",
+			wantPaths: []string{"/usr/bin/app", "/srv/ws/a=b"},
+		},
+		{
+			name:      "plain name list with option equals",
+			line:      "/usr/bin/podman run -v vol:/srv/ws:mode=ro",
+			wantPaths: []string{"/usr/bin/podman", "/srv/ws"},
+		},
+		{
+			name:      "entries both before and after equals",
+			line:      "/usr/bin/app %I:/srv/ws:k=/srv/other",
+			wantPaths: []string{"/usr/bin/app", "/srv/ws", "/srv/other"},
+		},
+		{
+			name:        "unresolved specifier before equals",
+			line:        "/usr/bin/app %I:%f/sub:k=v",
+			wantPaths:   []string{"/usr/bin/app"},
+			wantUnknown: []string{"%f/sub"},
+		},
+		{
+			name:      "valid URL assignment and non-path percent-I stay clean",
+			line:      "/usr/bin/app URL=http://host/x -listen %I:443 PYTHONPATH=/opt/a:/opt/b",
+			wantPaths: []string{"/usr/bin/app", "/opt/a:/opt/b", "/opt/a", "/opt/b"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotPaths, gotUnknown := execPaths(expandSpecifiers(tc.line, spec))
+			for _, want := range tc.wantPaths {
+				if !slices.Contains(gotPaths, want) {
+					t.Errorf("paths = %q, missing %q", gotPaths, want)
+				}
+			}
+			for _, got := range gotPaths {
+				if !slices.Contains(tc.wantPaths, got) {
+					t.Errorf("paths = %q, unexpected %q", gotPaths, got)
+				}
+			}
+			if !slices.Equal(gotUnknown, tc.wantUnknown) {
+				t.Errorf("unresolved = %q, want %q", gotUnknown, tc.wantUnknown)
+			}
+		})
+	}
+}
+
 func TestSystemdAliasesReuseProvenUnitWithoutPartial(t *testing.T) {
 	workspace := t.TempDir()
 	service := mustMkdir(t, filepath.Join(workspace, "service"))
