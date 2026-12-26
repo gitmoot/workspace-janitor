@@ -944,8 +944,19 @@ func TestSpecPathReferencesInlineProgramText(t *testing.T) {
 	if !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == "/work/inline-data/in.json" }) {
 		t.Fatalf("path in the program is not protected: %+v", refs)
 	}
-	if _, unresolved := command("python3 -c '\n# `intake` runs once.\nopen(\"/work/in.json\")\n'"); len(unresolved) != 0 {
-		t.Fatalf("a name quoted in a comment is unresolved: %q", unresolved)
+	for _, cmd := range []string{
+		"python3 -c '\n# `intake` runs once.\nopen(\"/work/inline-data/in.json\")\n'",
+		// Live 2026-12-26: names beside paths, and a docstring inside a function.
+		"exec /usr/bin/python3 -IB -c '\"\"\"Stages.\n\n  journal/  the directory of `use`, only read\n\"\"\"\ndef f(name):\n    \"\"\"The new file `name`.\"\"\"\nopen(\"/work/inline-data/in.json\")\nexit('\"'\"'no'\"'\"')\n' intake",
+		"python3 -c '\nimport os\nos.system(\"rm -rf `pwd`/build /work/inline-data/in.json\")\n'",
+	} {
+		refs, unresolved := command(cmd)
+		if len(unresolved) != 0 {
+			t.Errorf("inline program text is unresolved: %q", unresolved)
+		}
+		if !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == "/work/inline-data/in.json" }) {
+			t.Errorf("path in the program is not protected: %q: %+v", cmd, refs)
+		}
 	}
 	for _, cmd := range []string{
 		"rm -rf \"$(\n  git rev-parse --show-toplevel\n)/build\"",
@@ -958,9 +969,8 @@ func TestSpecPathReferencesInlineProgramText(t *testing.T) {
 		"cd \"`git\n rev-parse`\"\nbash -c 'cd `git rev-parse --show-toplevel`\nrm -rf build/x'",
 		"python3 -c \"\n# `git rev-parse --show-toplevel`\nopen('a/b')\n\"",
 		"bash -c \"python3 -c '\n# `pwd`\nopen(1/2)\n'\"",
-		"python3 -c '\nimport os\nos.system(\"rm -rf `pwd`/build\")\n'",
-		"python3 -c '\nimport os\nos.system(\"\"\"\ncd `git rev-parse --show-toplevel`\nrm -rf build/x\n\"\"\")\n'",
-		"python3 -c '\"\"\"Doc.\"\"\"\nimport os\nos.system(\"\"\"\ncd `git rev-parse --show-toplevel`\nrm -rf build/x\n\"\"\")\n'",
+		"python3 -c '\nopen(\"$OUT/`x`\")\n'",
+		"python3 -c '`x`/a' || bash -c '`x`/a'",
 		"flock /run/lock/python -c '\n# x\ncd `git rev-parse --show-toplevel`\nrm -rf build/x\n'",
 		"flock /run/lock/python -c '\"\"\"\n`pwd`\n\"\"\"\nrm -rf build/x\n'",
 		"su python -c '\"\"\"\n`pwd`\n\"\"\"\nrm -rf build/x\n'",
@@ -976,10 +986,10 @@ func TestSpecPathReferencesInlineProgramText(t *testing.T) {
 	}
 }
 
-// Whatever a program holds, inlinePrograms reads it from a single-quoted
+// Whatever a program holds, inlineProgram reads it from a single-quoted
 // argument as the same word the shell passes on, and never from another
 // quoting.
-func TestInlineProgramsMatchShellWords(t *testing.T) {
+func TestInlineProgramMatchesShellWords(t *testing.T) {
 	pieces := []string{"`x`", "'", "\"", "\\", "\n", " ", "/", "$A", "#", "print(1)", ";", "é"}
 	rng := rand.New(rand.NewPCG(747223, 1))
 	for range 300 {
@@ -993,16 +1003,16 @@ func TestInlineProgramsMatchShellWords(t *testing.T) {
 			quote = `'\''`
 		}
 		command := "exec /usr/bin/python3 -IB -c '" + strings.ReplaceAll(text, "'", quote) + "' run"
-		if !inlinePrograms(command)[text] {
-			t.Fatalf("program not found in %q: %v", command, inlinePrograms(command))
+		if got, ok := inlineProgram(command); got != text || ok == strings.Contains(text, "$") {
+			t.Fatalf("program in %q read as %q, %v", command, got, ok)
 		}
 		if !slices.Contains(shellWords(command), text) {
 			t.Fatalf("the shell passes %q, not %q", shellWords(command), text)
 		}
 	}
 	for _, command := range []string{"python3 -c \"`x`\"", "python3 -c '`x`'\"`y`\"", "python3 -c '`x`", "bash -c '`x`'", "python3 run.py '`x`'"} {
-		if got := inlinePrograms(command); len(got) != 0 {
-			t.Errorf("inlinePrograms(%q) = %v", command, got)
+		if got, ok := inlineProgram(command); ok {
+			t.Errorf("inlineProgram(%q) = %q", command, got)
 		}
 	}
 }
