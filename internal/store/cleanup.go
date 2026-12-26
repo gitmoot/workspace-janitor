@@ -132,6 +132,22 @@ func (t *Tx) PendingCleanupItems(ctx context.Context) ([]core.CleanupItem, error
 		 ORDER BY updated_at, cleanup_id, action_id`)
 }
 
+// ActiveCleanupForSource returns the active receipt currently holding source,
+// if any.
+func (t *Tx) ActiveCleanupForSource(ctx context.Context, source string) (core.CleanupItem, bool, error) {
+	row := t.tx.QueryRowContext(ctx,
+		`SELECT `+cleanupColumns+` FROM cleanup_items
+		 WHERE source = ? AND state IN (`+activeCleanupStates+`)`, source)
+	item, err := scanCleanup(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return core.CleanupItem{}, false, nil
+	}
+	if err != nil {
+		return core.CleanupItem{}, false, err
+	}
+	return item, true, nil
+}
+
 func (t *Tx) listCleanup(ctx context.Context, query string, args ...any) ([]core.CleanupItem, error) {
 	rows, err := t.tx.QueryContext(ctx, query, args...)
 	if err != nil {

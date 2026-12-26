@@ -1166,3 +1166,68 @@ func TestDeletionMarkerIsBoundToTheOriginalReceiptDirectory(t *testing.T) {
 		t.Fatalf("moved object was touched: %v", err)
 	}
 }
+
+// Live hetzner2 2026-12-14 (#344): a refused revalidation left a prepared
+// receipt holding the source, and a later Prepare failed with a raw UNIQUE
+// constraint error after already creating an empty receipt directory.
+func TestRefusedRevalidationClosesPreparedAndCollisionNamesHolder(t *testing.T) {
+	e, root, _ := fixtureEngine(t)
+	ctx := context.Background()
+	source := filepath.Join(root, "cache")
+	if err := os.WriteFile(source, []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first := prepareFixture(t, e, source, core.Retention30Days)
+
+	// Refuse revalidation by protecting the source before Quarantine runs.
+	e.Policy.ProtectedPaths = append(e.Policy.ProtectedPaths, source)
+	closed, err := e.Quarantine(ctx, first)
+	if !IsRefusal(err) {
+		t.Fatalf("expected refusal from Quarantine, got %v", err)
+	}
+	if closed.State != core.CleanupRestored {
+		t.Fatalf("refused unmoved receipt stayed %s, want restored", closed.State)
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Fatalf("refused source did not stay in place: %v", err)
+	}
+
+	// Because the refused receipt closed, a fresh Prepare on the same source
+	// succeeds once the protection is lifted.
+	e.Policy.ProtectedPaths = e.Policy.ProtectedPaths[:len(e.Policy.ProtectedPaths)-1]
+	entry, err := e.recollect(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	act := first.Action
+	act.ID, act.PlanID, act.CreatedAt = "action-2", "plan-2", e.now()
+	act.FilesystemID, act.Fingerprint = entry.FilesystemID, entry.Fingerprint
+	second, err := e.Prepare(ctx, core.CleanupItem{
+		CleanupID: "cleanup-2", PlanID: act.PlanID, ActionID: act.ID,
+		Source: source, Entry: entry, Action: act,
+	})
+	if err != nil || second.State != core.CleanupPrepared {
+		t.Fatalf("re-prepare after closed refusal failed: %+v %v", second, err)
+	}
+
+	// While second is still active, a third Prepare must name the holding
+	// receipt and the restore command, and leave no empty receipt directory.
+	act3 := act
+	act3.ID, act3.PlanID = "action-3", "plan-3"
+	_, err = e.Prepare(ctx, core.CleanupItem{
+		CleanupID: "cleanup-3", PlanID: act3.PlanID, ActionID: act3.ID,
+		Source: source, Entry: entry, Action: act3,
+	})
+	if err == nil || !strings.Contains(err.Error(), "cleanup-2/action-2") || !strings.Contains(err.Error(), "restore --confirm cleanup-2") {
+		t.Fatalf("collision error = %v, want holding receipt and restore command", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(e.QuarantineDir, "cleanup-3")); !os.IsNotExist(statErr) {
+		t.Fatalf("failed Prepare left receipt directory behind: %v", statErr)
+	}
+
+	// Valid path: second still quarantines normally.
+	moved, err := e.Quarantine(ctx, second)
+	if err != nil || moved.State != core.CleanupQuarantined {
+		t.Fatalf("valid quarantine failed: %+v %v", moved, err)
+	}
+}
