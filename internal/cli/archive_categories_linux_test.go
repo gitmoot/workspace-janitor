@@ -759,19 +759,31 @@ func refusedCategoryQuarantine(t *testing.T) (*categoryFixture, core.CleanupItem
 // still prepared, as a crash between the journal row and the move leaves it.
 func interruptedCategoryQuarantine(t *testing.T) (*categoryFixture, core.CleanupItem) {
 	t.Helper()
-	x, receipt := refusedCategoryQuarantine(t)
-	db, err := sql.Open("sqlite", x.paths(t).DatabaseFile)
+	x, _ := refusedCategoryQuarantine(t)
+	reopenReceipt(t, x.paths(t).DatabaseFile, x.source)
+	return x, x.receipt(t)
+}
+
+// reopenReceipt sets the closed receipt of source back to prepared and
+// returns the reason it was closed with.
+func reopenReceipt(t *testing.T, database, source string) string {
+	t.Helper()
+	db, err := sql.Open("sqlite", database)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`UPDATE cleanup_items SET state = ? WHERE cleanup_id = ?`, core.CleanupPrepared, receipt.CleanupID); err != nil {
+	var reason string
+	if err := db.QueryRow(`SELECT reason FROM cleanup_items WHERE source = ? AND state = ?`,
+		source, core.CleanupRestored).Scan(&reason); err != nil {
+		t.Fatalf("no closed receipt for %s: %v", source, err)
+	}
+	// The row as it was journaled, which is what its manifest holds.
+	if _, err := db.Exec(`UPDATE cleanup_items SET state = ?, reason = '', updated_at = created_at WHERE source = ? AND state = ?`,
+		core.CleanupPrepared, source, core.CleanupRestored); err != nil {
 		t.Fatal(err)
 	}
-	if receipt = x.receipt(t); receipt.State != core.CleanupPrepared {
-		t.Fatalf("interrupted receipt is %s, want prepared", receipt.State)
-	}
-	return x, receipt
+	return reason
 }
 
 // keepsCategoryExpiry fails unless the never-moved item is proposed for
