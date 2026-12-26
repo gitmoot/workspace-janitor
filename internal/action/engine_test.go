@@ -1231,3 +1231,37 @@ func TestRefusedRevalidationClosesPreparedAndCollisionNamesHolder(t *testing.T) 
 		t.Fatalf("valid quarantine failed: %+v %v", moved, err)
 	}
 }
+
+// The journal row is written before the receipt directory (#344), so a
+// directory that cannot be created must not leave the source held.
+func TestFailedReceiptDirectoryReleasesTheSource(t *testing.T) {
+	e, root, _ := fixtureEngine(t)
+	ctx := context.Background()
+	source := filepath.Join(root, "candidate")
+	if err := os.WriteFile(source, []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := e.recollect(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(e.QuarantineDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "gone"), filepath.Join(e.QuarantineDir, "cleanup-blocked")); err != nil {
+		t.Fatal(err)
+	}
+	act := core.Action{ID: "action-1", PlanID: "plan-1", Path: source, Kind: core.ActionQuarantine, Status: core.ActionPending,
+		Retention: core.Retention30Days, FilesystemID: entry.FilesystemID, Fingerprint: entry.Fingerprint, CreatedAt: e.now()}
+	attempt := core.CleanupItem{CleanupID: "cleanup-blocked", PlanID: act.PlanID, ActionID: act.ID, Source: source, Entry: entry, Action: act}
+	if item, err := e.Prepare(ctx, attempt); err == nil || item.State != core.CleanupRestored {
+		t.Fatalf("blocked receipt directory: state %s, error %v", item.State, err)
+	}
+	if _, err := os.Lstat(source); err != nil {
+		t.Fatalf("source did not stay in place: %v", err)
+	}
+	attempt.CleanupID = "cleanup-retry"
+	if item, err := e.Prepare(ctx, attempt); err != nil || item.State != core.CleanupPrepared {
+		t.Fatalf("source still held after a failed prepare: %+v %v", item, err)
+	}
+}

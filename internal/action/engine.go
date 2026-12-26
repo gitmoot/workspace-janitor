@@ -95,19 +95,26 @@ func (e *Engine) Prepare(ctx context.Context, item core.CleanupItem) (core.Clean
 	}); err != nil {
 		return item, err
 	}
-	if err := createReceiptDir(base); err != nil {
-		return item, fmt.Errorf("create receipt directory: %w", err)
-	}
-	if err := sameFilesystem(item.Source, base); err != nil {
-		return item, err
-	}
-	if err := syncDir(filepath.Dir(base)); err != nil {
-		return item, err
-	}
-	if err := ensureManifest(item); err != nil {
-		return item, err
+	if err := installReceipt(item, base); err != nil {
+		// The row already holds the source; nothing moved.
+		return e.closeUnmovedPrepared(ctx, item, err)
 	}
 	return item, nil
+}
+
+// installReceipt creates the durable receipt directory and manifest of a
+// journaled item.
+func installReceipt(item core.CleanupItem, base string) error {
+	if err := createReceiptDir(base); err != nil {
+		return fmt.Errorf("create receipt directory: %w", err)
+	}
+	if err := sameFilesystem(item.Source, base); err != nil {
+		return err
+	}
+	if err := syncDir(filepath.Dir(base)); err != nil {
+		return err
+	}
+	return ensureManifest(item)
 }
 
 // PreflightOfficial reruns the complete safety decision immediately before a
