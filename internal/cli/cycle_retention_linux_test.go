@@ -87,6 +87,18 @@ func quarantinedCache(t *testing.T, f *fixture) (cache, units string, receipt co
 	return cache, units, receipt
 }
 
+func appendPolicy(t *testing.T, f *fixture, extra string) {
+	t.Helper()
+	policyFile := filepath.Join(f.home, ".config", config.AppName, "policy.yaml")
+	document, err := os.ReadFile(policyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyFile, append(document, []byte(extra)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // hetzner2 2026-12-21: the policy protects /root/.local, which holds the
 // janitor's own state and quarantine directories. The quarantined copy was
 // judged against that ancestor, so every expiry was refused as
@@ -105,14 +117,7 @@ func TestExpiryIgnoresAProtectedAncestorOfTheQuarantine(t *testing.T) {
 		strings.HasPrefix(receipt.Source, ancestor+string(filepath.Separator)) {
 		t.Fatalf("fixture: %s must hold the receipt %s and not the original %s", ancestor, receipt.Destination, receipt.Source)
 	}
-	policyFile := filepath.Join(f.home, ".config", config.AppName, "policy.yaml")
-	document, err := os.ReadFile(policyFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(policyFile, append(document, []byte("protect:\n  paths:\n    - "+ancestor+"\n")...), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	appendPolicy(t, f, "protect:\n  paths:\n    - "+ancestor+"\n")
 	if _, stderr, code := f.run(t, "apply", "--expire", "--cleanup", receipt.CleanupID, "--confirm", "--dry-run=false"); code != ExitOK {
 		t.Fatalf("expiry refused under a protected ancestor of the quarantine: %s", stderr)
 	}
@@ -122,24 +127,34 @@ func TestExpiryIgnoresAProtectedAncestorOfTheQuarantine(t *testing.T) {
 }
 
 // The same ancestor rule must not unprotect the original path: a receipt
-// whose original location is protected is still refused.
+// whose original location is protected is still refused, including when one
+// protected location contains both the original and the quarantine directory
+// (#347).
 func TestExpiryStillRefusesAProtectedOriginal(t *testing.T) {
-	f := newFixture(t)
-	cache, _, receipt := quarantinedCache(t, f)
-	policyFile := filepath.Join(f.home, ".config", config.AppName, "policy.yaml")
-	document, err := os.ReadFile(policyFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(policyFile, append(document, []byte("protect:\n  paths:\n    - "+filepath.Dir(cache)+"\n")...), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_, stderr, code := f.run(t, "apply", "--expire", "--cleanup", receipt.CleanupID, "--confirm", "--dry-run=false")
-	if code == ExitOK || !strings.Contains(stderr, "protected") {
-		t.Fatalf("expiry of a receipt whose original is protected: code %d %s", code, stderr)
-	}
-	if _, err := os.Lstat(receipt.Destination); err != nil {
-		t.Fatalf("receipt of a protected original was deleted: %v", err)
+	for _, tc := range []struct {
+		name      string
+		protected func(f *fixture, cache string) string
+		shared    bool
+	}{
+		{name: "original_parent", protected: func(_ *fixture, cache string) string { return filepath.Dir(cache) }},
+		{name: "shared_ancestor_of_original_and_quarantine", protected: func(f *fixture, _ string) string { return f.home }, shared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			cache, _, receipt := quarantinedCache(t, f)
+			dir := tc.protected(f, cache)
+			if tc.shared && (!core.PathWithin(receipt.Destination, dir) || !core.PathWithin(receipt.Source, dir)) {
+				t.Fatalf("fixture: %s must contain both receipt %s and original %s", dir, receipt.Destination, receipt.Source)
+			}
+			appendPolicy(t, f, "protect:\n  paths:\n    - "+dir+"\n")
+			_, stderr, code := f.run(t, "apply", "--expire", "--cleanup", receipt.CleanupID, "--confirm", "--dry-run=false")
+			if code == ExitOK || !strings.Contains(stderr, "protected") {
+				t.Fatalf("expiry of a receipt whose original is protected: code %d %s", code, stderr)
+			}
+			if _, err := os.Lstat(receipt.Destination); err != nil {
+				t.Fatalf("receipt of a protected original was deleted: %v", err)
+			}
+		})
 	}
 }
 
