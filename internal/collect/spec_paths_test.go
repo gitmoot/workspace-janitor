@@ -953,6 +953,8 @@ func TestSpecPathReferencesInlineProgramText(t *testing.T) {
 		"python3 -c '\nimport os\nos.system(\"tar cf /srv/o.tar -T `ls /work/inline-data/in.json`\")\n'",
 		"python3 -c '\n\"\"\"Reads `/work/inline-data/in.json`.\"\"\"\n'",
 		"python3 -c '`/work/inline-data/in.json`'",
+		// Code after a closing backtick is not part of a path.
+		"python3 -c '\n# `root`/name\nitems = [1]\nopen(\"/work/inline-data/in.json\")\n'",
 	} {
 		refs, unresolved := command(cmd)
 		if len(unresolved) != 0 {

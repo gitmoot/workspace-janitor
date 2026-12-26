@@ -780,7 +780,9 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 	}
 	// The scan is already stored; finish reporting its paths even if ctx was
 	// cancelled while history was trimming, so a restart does not find them
-	// already in the prior scan and never report them (#361).
+	// already in the prior scan and never report them (#361). Only reads may
+	// outlive ctx: a write waits up to two minutes for another writer, and the
+	// watcher's exit on a stale capacity sample waits for this function.
 	reportCtx := context.WithoutCancel(ctx)
 	db, err := store.OpenReadOnly(reportCtx, paths.DatabaseFile)
 	if err != nil {
@@ -803,15 +805,15 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 	}
 	report := watchReport{Reason: reason, ScanID: scan.ID, Reconciled: overflow,
 		Paths: []watchGuidance{}, DeferredEvents: req.deferred, UnwatchedRoots: req.unwatched}
-	report.Capacity, err = sampleCapacity(reportCtx, policy, paths, time.Now().UTC(), false)
-	if err != nil {
+	// A stopped watcher reports its paths without these measurements.
+	report.Capacity, err = sampleCapacity(ctx, policy, paths, time.Now().UTC(), false)
+	if err != nil && ctx.Err() == nil {
 		return err
 	}
-	alerts, err := reportDiskPressure(reportCtx, policy, paths, scan.ID, time.Now().UTC())
-	if err != nil {
+	report.DiskAlerts, err = reportDiskPressure(ctx, policy, paths, scan.ID, time.Now().UTC())
+	if err != nil && ctx.Err() == nil {
 		return err
 	}
-	report.DiskAlerts = alerts
 	filesystemComplete := true
 	// listedRoots marks each root whose own top-level listing is complete.
 	listedRoots := map[string]bool{}
