@@ -83,11 +83,13 @@ func TestWatchReportsNewPathWhenTrimFailsOrStopsAfterCommit(t *testing.T) {
 		name           string
 		refuseTrim     bool
 		stopAfterStore bool
+		lockAfterStore bool
 		wantStderr     string
 		wantOld0Gone   bool
 	}{
 		{name: "trim_fails_after_commit", refuseTrim: true, wantStderr: "refused old-0"},
 		{name: "stopped_after_commit", stopAfterStore: true},
+		{name: "stopped_while_another_writer_holds_the_lock", stopAfterStore: true, lockAfterStore: true},
 		{name: "normal_trim_succeeds", wantOld0Gone: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -98,7 +100,8 @@ func TestWatchReportsNewPathWhenTrimFailsOrStopsAfterCommit(t *testing.T) {
 			}
 			f.writePolicy(t, "roots:\n  - path: "+root+
 				"\ncollectors:\n  git: false\n  processes: false\n  services: false\n"+
-				"prevention:\n  min_free_percent: 0\n  min_free_bytes: 0\n"+
+				"prevention:\n  min_free_percent: 0\n  min_free_bytes: 0\n  capacity_interval: 1m\n"+
+				"  targets:\n    - path: "+root+"\n      target_free_bytes: 1\n      reserve_free_bytes: 0\n      recovery_margin_bytes: 0\n"+
 				"  history:\n    keep_recent: 2\n    keep_days: 0\n")
 
 			// Seed a baseline scan so the new directory is new_since_prior_scan,
@@ -157,12 +160,14 @@ func TestWatchReportsNewPathWhenTrimFailsOrStopsAfterCommit(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			reported := make(chan struct{})
 			if tc.stopAfterStore {
 				// Cancel as soon as the 6th scan (1 baseline + 4 old + 1 new) is
 				// committed, while TrimHistory is still in its 250ms trimPause.
 				stopDone := make(chan struct{})
 				defer func() {
 					cancel()
+					close(reported)
 					<-stopDone
 				}()
 				go func() {
@@ -181,7 +186,17 @@ func TestWatchReportsNewPathWhenTrimFailsOrStopsAfterCommit(t *testing.T) {
 						case <-tick.C:
 							var n int
 							if raw.QueryRow(`SELECT COUNT(*) FROM scans`).Scan(&n) == nil && n >= 6 {
+								if tc.lockAfterStore {
+									raw.SetMaxOpenConns(1)
+									if _, err := raw.Exec("PRAGMA busy_timeout = 10000; BEGIN IMMEDIATE"); err != nil {
+										t.Errorf("take the write lock: %v", err)
+									}
+									defer raw.Exec("ROLLBACK")
+								}
 								cancel()
+								if tc.lockAfterStore {
+									<-reported
+								}
 								return
 							}
 						}
@@ -189,11 +204,16 @@ func TestWatchReportsNewPathWhenTrimFailsOrStopsAfterCommit(t *testing.T) {
 				}()
 			}
 
+			started := time.Now()
 			if err := reconcileWatch(ctx, e, paths, policy, watchScan{
 				reason:  "change",
 				changed: map[string]bool{proj: true},
 			}); err != nil {
 				t.Fatalf("reconcileWatch returned error: %v (stderr: %s)", err, stderr.String())
+			}
+			// A write that ignored the stop would wait two minutes.
+			if took := time.Since(started); took > time.Minute {
+				t.Fatalf("a stopped reconcile took %s", took)
 			}
 			if tc.stopAfterStore && ctx.Err() == nil {
 				t.Fatalf("fixture: context was not cancelled before reconcileWatch finished")
