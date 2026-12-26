@@ -2243,9 +2243,8 @@ func execPaths(value string) (paths, unresolved []string) {
 			add(word)
 			return
 		}
-		if !strings.HasPrefix(word, "-") && !strings.Contains(word, "=") && strings.Contains(word, ":") {
-			add(word) // lib.jar:/srv/x.jar, volume:/data
-			return
+		if !strings.HasPrefix(word, "-") && strings.Contains(word, ":") {
+			add(word) // lib.jar:/srv/x.jar, volume:/data, %I:/srv/ws/k=v
 		}
 		if _, after, found := strings.Cut(word, "="); found {
 			add(after)
