@@ -1421,11 +1421,18 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			refs = append(refs, Reference{Path: real, Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: signal, Detail: detail + " (through " + p + ")", specKey: currentKey})
 		}
 	}
+	// inSpan is set while a whole span between backticks is read, beside the
+	// words in it.
+	var inSpan bool
 	// add applies the shell's pathname expansions to one candidate: braces,
 	// a leading ~, then globs against the filesystem as it is now. A pattern
 	// that cannot be expanded safely is unresolved.
 	add := func(candidate string) {
 		paths, ok := expandPathname(candidate)
+		if !ok && inSpan && usageText(candidate) {
+			emit(candidate)
+			return
+		}
 		if !ok {
 			unresolved = append(unresolved, candidate)
 			return
@@ -1490,7 +1497,9 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 					// words cuts up (#386). No path goes on past its line.
 					for part := range strings.SplitSeq(expanded, "`") {
 						line, _, _ := strings.Cut(part, "\n")
+						inSpan = true
 						considerExpanded(line, dotted)
+						inSpan = false
 					}
 					continue
 				}
@@ -1866,6 +1875,17 @@ func expandPathname(word string) ([]string, bool) {
 		}
 	}
 	return out, true
+}
+
+// usageText reports whether the pattern characters of a span of several words
+// belong to arguments (/opt/run.sh [--force]) and not to a path (/my dir/*.x):
+// no word has a slash before its first one (#390).
+func usageText(span string) bool {
+	words := strings.Fields(span)
+	return len(words) > 1 && !slices.ContainsFunc(words, func(word string) bool {
+		i := strings.IndexAny(word, "*?[{")
+		return i >= 0 && strings.Contains(word[:i], "/")
+	})
 }
 
 // expandBraces expands one level of {a,b,...} groups, innermost-free: a
