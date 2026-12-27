@@ -773,7 +773,9 @@ func reconcileWatch(ctx context.Context, e *env, paths config.Paths, policy conf
 	if err != nil {
 		return err
 	}
-	err = runScan(ctx, quiet, nil, scanOptions{noDeepSize: true, recordScanID: &scanID})
+	// Nothing here expires a workspace, so no archive is bound: the walk for
+	// dependents read gigabytes per scan (live 2026-12-26).
+	err = runScan(ctx, quiet, nil, scanOptions{noDeepSize: true, noArchiveBind: true, recordScanID: &scanID})
 	unlockScan()
 	if err != nil {
 		return err
