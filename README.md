@@ -264,9 +264,9 @@ janitor plan --approve-all                # approve every mutating action
 janitor explain /path/to/thing            # trace one decision
 ```
 
-A running watcher's scans do not check workspace archives. When the latest scan
-is one of those and a released workspace could expire, `janitor plan` refuses
-and asks for a `janitor scan` first.
+A running watcher's scans do not check workspace archives. When a released
+workspace in such a scan could expire, `janitor plan` refuses the scan and asks
+for a `janitor scan` first.
 
 `explain` prints the winning rules and their reasons, the alternatives that
 were rejected and why, the collected evidence, the safety verdict, the

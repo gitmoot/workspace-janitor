@@ -99,8 +99,10 @@ func TestWatchScanBindsNoArchive(t *testing.T) {
 		}
 	}
 	// A plan of this scan would silently keep the folder.
-	if out, stderr, code := x.run(t, "plan", "--no-jev"); code == ExitOK || !strings.Contains(stderr+out, "janitor scan") {
-		t.Errorf("plan of a watcher scan exited %d: %s%s", code, stderr, out)
+	for _, args := range [][]string{{"plan", "--no-jev"}, {"plan", "--no-jev", "--scan", scan.ID}} {
+		if out, stderr, code := x.run(t, args...); code == ExitOK || !strings.Contains(stderr+out, "janitor scan") {
+			t.Errorf("%v of a watcher scan exited %d: %s%s", args, code, stderr, out)
+		}
 	}
 	x.source = path
 	if _, action := x.action(t, path); action.Kind != core.ActionQuarantine {

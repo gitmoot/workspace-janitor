@@ -1178,8 +1178,8 @@ timeout's binding budget.
 
 A verification that stops on its own budget's deadline, with nothing found
 wrong, is **deferred**, not refused: the item keeps its blocking protection
-(`archive verification deferred: budget 30m0s exceeded; retried next
-cycle`) and stays where it is. Before a quarantine move nothing has moved,
+(`archive verification deferred: budget 30m0s exceeded`) and stays where it
+is. Before a quarantine move nothing has moved,
 so the prepared receipt is closed as `restored` ("left in place: …") and the
 next cycle plans, verifies and moves the item again. Repeating the same
 plan's apply retries it too, under a fresh cleanup id, while the other

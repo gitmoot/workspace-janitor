@@ -1877,14 +1877,18 @@ func expandPathname(word string) ([]string, bool) {
 	return out, true
 }
 
-// usageText reports whether the pattern characters of a span of several words
-// belong to arguments (/opt/run.sh [--force]) and not to a path (/my dir/*.x):
-// no word has a slash before its first one (#390).
+// usageText reports whether every pattern character of a span only opens a
+// bracketed option (/opt/run.sh [--force], #390). Any other one may belong to
+// a path whose name holds a space (/data/Run [1-3]/x, /my dir*), which must
+// stay unresolved (#393).
 func usageText(span string) bool {
-	words := strings.Fields(span)
-	return len(words) > 1 && !slices.ContainsFunc(words, func(word string) bool {
-		i := strings.IndexAny(word, "*?[{")
-		return i >= 0 && strings.Contains(word[:i], "/")
+	return !slices.ContainsFunc(strings.Fields(span), func(word string) bool {
+		if !strings.ContainsAny(word, "*?[{") {
+			return false
+		}
+		option, ok := strings.CutPrefix(word, "[-")
+		_, after, _ := strings.Cut(option, "]")
+		return !ok || after != "" || strings.ContainsAny(option, "*?[{")
 	})
 }
 
