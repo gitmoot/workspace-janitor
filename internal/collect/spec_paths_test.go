@@ -1015,6 +1015,31 @@ func TestInlineProgramBacktickPathsThatWordsMiss(t *testing.T) {
 	}
 }
 
+// #390: usage text between backticks names its program and is no pattern; a
+// pattern in a path that holds a space still is one.
+func TestInlineProgramBacktickUsageText(t *testing.T) {
+	for span, resolved := range map[string]bool{
+		"/opt/run.sh [--force]":     true,
+		"/opt/run.sh [--file=/x/y]": true,
+		"/opt/run.sh {start":        true,
+		"/opt/run.sh /in/*.json":    false,
+		"/opt/my dir/*.json":        false,
+		"/opt/*.json":               false,
+	} {
+		cmd := "python3 -c '\n\"\"\"Usage: `" + span + "`.\"\"\"\n'"
+		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (len(unresolved) == 0) != resolved {
+			t.Errorf("%s: unresolved %q, want resolved %v", span, unresolved, resolved)
+		}
+		if resolved && !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == "/opt/run.sh" }) {
+			t.Errorf("%s: program is not protected: %+v", span, refs)
+		}
+	}
+}
+
 // Whatever a program holds, inlineProgram reads it from a single-quoted
 // argument as the same word the shell passes on, and never from another
 // quoting.

@@ -231,7 +231,12 @@ func (e *Engine) QuarantineCheck(ctx context.Context, item core.CleanupItem) (co
 	if item.State != core.CleanupPrepared {
 		return core.Verdict{}, fmt.Errorf("item %s is not prepared", item.ActionID)
 	}
-	if err := sameFilesystem(item.Source, filepath.Dir(item.Destination)); err != nil {
+	parent := filepath.Dir(item.Destination)
+	if _, err := os.Lstat(parent); errors.Is(err, os.ErrNotExist) {
+		// Quarantine recreates a missing receipt directory in its root.
+		parent = filepath.Dir(filepath.Dir(parent))
+	}
+	if err := sameFilesystem(item.Source, parent); err != nil {
 		return core.Verdict{}, err
 	}
 	handle, err := safety.Open(item.Source)
@@ -271,11 +276,15 @@ func (e *Engine) revalidatePrepared(ctx context.Context, item core.CleanupItem, 
 // 2026-11-14, 2026-12-14 #344), while a closed one lets the next cycle plan,
 // verify and move it again. Like a restore of a prepared item, it requires
 // the source unmoved and the destination absent; otherwise the receipt is
-// recorded for investigation, as Reconcile does in the same state, and the
-// error still wraps cause, so a refusal stays one. A failed update drops that
-// wrapping: the caller then treats it as a hard failure.
+// recorded for investigation, as Reconcile does in the same state. That error
+// wraps only a refusal: a deferral promises a retry, which a receipt under
+// investigation prevents (#391). A failed update drops the wrapping too: the
+// caller then treats it as a hard failure.
 func (e *Engine) closeUnmovedPrepared(ctx context.Context, item core.CleanupItem, cause error) (core.CleanupItem, error) {
 	if !unmoved(item) {
+		if !IsRefusal(cause) {
+			cause = errors.New(cause.Error())
+		}
 		return e.investigateCause(ctx, item, fmt.Errorf("%w; the prepared source or destination changed", cause))
 	}
 	closed := item

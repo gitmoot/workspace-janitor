@@ -103,8 +103,6 @@ func collectWorkspaceArchives(ctx context.Context, opts *Options, entries []core
 			rule := item.rule
 			ref := Reference{Path: item.path, Source: core.SourcePolicy, Protection: core.ProtectDurableEvidence, Signal: "workspace_archive", Detail: "released workspace remains retained"}
 			switch {
-			case opts.ArchiveBindPaths != nil && !opts.ArchiveBindPaths[item.path]:
-				ref.Detail = "its archive is not bound in this observation"
 			case ctx.Err() != nil:
 				ref.Detail = "archive observation deadline expired"
 			case budgetCtx.Err() != nil && !item.protected:
@@ -116,6 +114,9 @@ func collectWorkspaceArchives(ctx context.Context, opts *Options, entries []core
 				ref.Detail = "only an ordinary released directory or regular file may expire; symlinks and other types remain protected"
 			case !rule.LocalExpiryEnabled:
 				ref.Detail = LocalExpiryRefusal(rule, time.Time{}, now)
+			case opts.ArchiveBindPaths != nil && !opts.ArchiveBindPaths[item.path]:
+				ref.Signal = signalArchiveUnbound
+				ref.Detail = "its archive is not bound in this observation"
 			default:
 				scope := workspacearchive.BindingScope(budgetCtx, *policy, rule, opts.ProcRoot, &categoryDependents)
 				// A full verification runs under its own budget, which
@@ -228,6 +229,19 @@ func bindingBudget(ctx context.Context, own time.Duration) time.Time {
 // budget (limits.archive_verify_timeout) cut short. Nothing was found wrong:
 // the unit stays protected, and a later cycle verifies it again.
 var ErrArchiveVerifyDeferred = errors.New("archive verification deferred")
+
+// signalArchiveUnbound is the evidence signal of a released workspace whose
+// archive the scan was told not to bind. It is unknown, not protected: a scan
+// that binds the archive may find that it can expire.
+const signalArchiveUnbound = core.UnknownSignalPrefix + "workspace_archive_unbound"
+
+// ArchiveUnbound reports whether entry's scan skipped binding its archive, so
+// the scan cannot say whether the workspace may expire.
+func ArchiveUnbound(entry core.Entry) bool {
+	return slices.ContainsFunc(entry.Evidence, func(evidence core.Evidence) bool {
+		return evidence.Signal == signalArchiveUnbound
+	})
+}
 
 // signalArchiveVerifyDeferred is the evidence signal of such a deferral.
 const signalArchiveVerifyDeferred = "workspace_archive_verify_deferred"

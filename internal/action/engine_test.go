@@ -4,6 +4,8 @@ package action
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -309,6 +311,9 @@ func TestPreparedManifestRecoversAfterInterruptedWrite(t *testing.T) {
 	// directory either (#378).
 	if err := os.RemoveAll(filepath.Dir(filepath.Dir(path))); err != nil {
 		t.Fatal(err)
+	}
+	if verdict, err := e.QuarantineCheck(context.Background(), item); err != nil || !verdict.Allows(item.Action.Kind) {
+		t.Fatalf("check refuses a move that recreates its directory: %+v %v", verdict, err)
 	}
 	item, err := e.Quarantine(ctx, item)
 	if err != nil {
@@ -1272,6 +1277,27 @@ func TestSourceReplacedDuringRevalidationIsARefusal(t *testing.T) {
 	}
 	if data, err := os.ReadFile(source); err != nil || string(data) != "saved again" {
 		t.Fatalf("replacement touched: %q %v", data, err)
+	}
+}
+
+// #391: a deferral promises a retry, which a receipt under investigation
+// prevents, so a deferral whose source was replaced is a failure.
+func TestDeferralOfAReplacedSourceIsAFailure(t *testing.T) {
+	e, root, _ := fixtureEngine(t)
+	source := filepath.Join(root, "cache")
+	if err := os.WriteFile(source, []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	item := prepareFixture(t, e, source, core.Retention30Days)
+	if err := os.WriteFile(source+".new", []byte("saved again"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(source+".new", source); err != nil {
+		t.Fatal(err)
+	}
+	item, err := e.closeUnmovedPrepared(context.Background(), item, fmt.Errorf("verify: %w", collect.ErrArchiveVerifyDeferred))
+	if err == nil || errors.Is(err, collect.ErrArchiveVerifyDeferred) || IsRefusal(err) || item.State != core.CleanupInvestigate {
+		t.Fatalf("state %s, error %v; want a hard failure under investigation", item.State, err)
 	}
 }
 

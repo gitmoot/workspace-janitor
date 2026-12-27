@@ -5,10 +5,12 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,6 +43,7 @@ func TestWatchScanBindsNoArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	policy.Prevention.MinFreePercent = 0 // no alert before the one below
 	binds := 0
 	collect.BeforeWorkspaceArchiveBind = func() { binds++ }
 	defer func() { collect.BeforeWorkspaceArchiveBind = nil }()
@@ -55,8 +58,10 @@ func TestWatchScanBindsNoArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	var scan core.Scan
 	if err := db.Read(ctx, func(tx *store.Tx) error {
-		scan, err := tx.LatestScan(ctx, core.ScanCompleted)
+		var err error
+		scan, err = tx.LatestScan(ctx, core.ScanCompleted)
 		if err != nil {
 			return err
 		}
@@ -79,6 +84,23 @@ func TestWatchScanBindsNoArchive(t *testing.T) {
 	}
 	if _, err := os.Lstat(path); err != nil {
 		t.Fatal(err)
+	}
+	// The folder may be reclaimable, so an alert must not call it protected
+	// (#389).
+	policy.Prevention.MinFreeBytes = 1 << 60
+	alerts, err := reportDiskPressure(ctx, policy, paths, scan.ID, time.Now().UTC())
+	if err != nil || len(alerts) == 0 {
+		t.Fatalf("no disk alert: %+v %v", alerts, err)
+	}
+	for _, alert := range alerts {
+		if alert.UnknownBytes == nil || *alert.UnknownBytes == 0 {
+			summary, _ := json.Marshal(alert)
+			t.Errorf("unbound archive is not counted as unknown: %s", summary)
+		}
+	}
+	// A plan of this scan would silently keep the folder.
+	if out, stderr, code := x.run(t, "plan", "--no-jev"); code == ExitOK || !strings.Contains(stderr+out, "janitor scan") {
+		t.Errorf("plan of a watcher scan exited %d: %s%s", code, stderr, out)
 	}
 	x.source = path
 	if _, action := x.action(t, path); action.Kind != core.ActionQuarantine {
