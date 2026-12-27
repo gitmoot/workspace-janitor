@@ -582,6 +582,10 @@ func quarantineArtifactBatch(ctx context.Context, engine *action.Engine, policy 
 	journaled := make(map[string]bool, len(existing))
 	for _, item := range existing {
 		journaled[item.ActionID] = true
+		if item.State == core.CleanupRestored && item.MovedAt == nil {
+			notes.add("an earlier run left it in place", item.Source, false)
+			continue
+		}
 		if item.State != core.CleanupPrepared || dryRun {
 			continue
 		}

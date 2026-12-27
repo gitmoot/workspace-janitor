@@ -305,9 +305,11 @@ func TestPreparedManifestRecoversAfterInterruptedWrite(t *testing.T) {
 	}
 	item := prepareFixture(t, e, source, core.Retention30Days)
 	path := filepath.Join(filepath.Dir(item.Destination), "manifest.json")
-	if err := os.Remove(path); err != nil {
+	// Crash between journal commit and receipt install: no manifest, and no
+	// directory either (#378).
+	if err := os.RemoveAll(filepath.Dir(filepath.Dir(path))); err != nil {
 		t.Fatal(err)
-	} // crash between journal commit and manifest install
+	}
 	item, err := e.Quarantine(ctx, item)
 	if err != nil {
 		t.Fatal(err)
@@ -1218,7 +1220,7 @@ func TestRefusedRevalidationClosesPreparedAndCollisionNamesHolder(t *testing.T) 
 		CleanupID: "cleanup-3", PlanID: act3.PlanID, ActionID: act3.ID,
 		Source: source, Entry: entry, Action: act3,
 	})
-	if err == nil || !strings.Contains(err.Error(), "cleanup-2/action-2") || !strings.Contains(err.Error(), "restore --confirm cleanup-2") {
+	if err == nil || !strings.Contains(err.Error(), "cleanup-2/action-2") || !strings.Contains(err.Error(), "restore --confirm cleanup-2 "+source) {
 		t.Fatalf("collision error = %v, want holding receipt and restore command", err)
 	}
 	if _, statErr := os.Lstat(filepath.Join(e.QuarantineDir, "cleanup-3")); !os.IsNotExist(statErr) {
@@ -1230,10 +1232,51 @@ func TestRefusedRevalidationClosesPreparedAndCollisionNamesHolder(t *testing.T) 
 	if err != nil || moved.State != core.CleanupQuarantined {
 		t.Fatalf("valid quarantine failed: %+v %v", moved, err)
 	}
+
+	// A new object at the source of a quarantined holder: restore would
+	// refuse the occupied original, so no restore command is advised (#381).
+	if err := os.WriteFile(source, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if entry, err = e.recollect(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	act3.FilesystemID, act3.Fingerprint = entry.FilesystemID, entry.Fingerprint
+	_, err = e.Prepare(ctx, core.CleanupItem{
+		CleanupID: "cleanup-3", PlanID: act3.PlanID, ActionID: act3.ID,
+		Source: source, Entry: entry, Action: act3,
+	})
+	if err == nil || !strings.Contains(err.Error(), "must expire first") || strings.Contains(err.Error(), "--confirm") {
+		t.Fatalf("collision with a quarantined holder = %v", err)
+	}
 }
 
-// The journal row is written before the receipt directory (#344), so a
-// directory that cannot be created must not leave the source held.
+// #380: a source replaced while it is revalidated is a refusal, which a
+// scheduled cycle survives, and its receipt is recorded for investigation.
+func TestSourceReplacedDuringRevalidationIsARefusal(t *testing.T) {
+	e, root, _ := fixtureEngine(t)
+	source := filepath.Join(root, "cache")
+	if err := os.WriteFile(source, []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	item := prepareFixture(t, e, source, core.Retention30Days)
+	if err := os.WriteFile(source+".new", []byte("saved again"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(source+".new", source); err != nil {
+		t.Fatal(err)
+	}
+	item, err := e.Quarantine(context.Background(), item)
+	if !IsRefusal(err) || item.State != core.CleanupInvestigate {
+		t.Fatalf("state %s, error %v; want a refusal under investigation", item.State, err)
+	}
+	if data, err := os.ReadFile(source); err != nil || string(data) != "saved again" {
+		t.Fatalf("replacement touched: %q %v", data, err)
+	}
+}
+
+// A receipt directory that cannot be created journals nothing: the source is
+// not held, and the same receipt id can be prepared later (#377).
 func TestFailedReceiptDirectoryReleasesTheSource(t *testing.T) {
 	e, root, _ := fixtureEngine(t)
 	ctx := context.Background()
@@ -1254,13 +1297,18 @@ func TestFailedReceiptDirectoryReleasesTheSource(t *testing.T) {
 	act := core.Action{ID: "action-1", PlanID: "plan-1", Path: source, Kind: core.ActionQuarantine, Status: core.ActionPending,
 		Retention: core.Retention30Days, FilesystemID: entry.FilesystemID, Fingerprint: entry.Fingerprint, CreatedAt: e.now()}
 	attempt := core.CleanupItem{CleanupID: "cleanup-blocked", PlanID: act.PlanID, ActionID: act.ID, Source: source, Entry: entry, Action: act}
-	if item, err := e.Prepare(ctx, attempt); err == nil || item.State != core.CleanupRestored {
-		t.Fatalf("blocked receipt directory: state %s, error %v", item.State, err)
+	if item, err := e.Prepare(ctx, attempt); err == nil {
+		t.Fatalf("blocked receipt directory: state %s, no error", item.State)
+	}
+	if items, err := e.Items(ctx, attempt.CleanupID); err != nil || len(items) != 0 {
+		t.Fatalf("a receipt without a directory was journaled: %+v %v", items, err)
 	}
 	if _, err := os.Lstat(source); err != nil {
 		t.Fatalf("source did not stay in place: %v", err)
 	}
-	attempt.CleanupID = "cleanup-retry"
+	if err := os.Remove(filepath.Join(e.QuarantineDir, "cleanup-blocked")); err != nil {
+		t.Fatal(err)
+	}
 	if item, err := e.Prepare(ctx, attempt); err != nil || item.State != core.CleanupPrepared {
 		t.Fatalf("source still held after a failed prepare: %+v %v", item, err)
 	}

@@ -780,6 +780,32 @@ func TestSessionArtifactsCorruptArchiveMovesNothing(t *testing.T) {
 	}
 }
 
+// #377: a run that cannot create its receipt directory journals nothing, so
+// the next run moves the file instead of settling the batch without it.
+func TestSessionArtifactsRetryAfterFailedReceiptDirectory(t *testing.T) {
+	x := newArtifactFixture(t)
+	session := x.liveSession(t, "-proj", sessionA, "4242", map[string]time.Duration{"a.log": oldArtifact})
+	item := categoryItem(t, x.categories(t, false), session)
+	paths := x.paths(t)
+	if err := os.MkdirAll(paths.QuarantineDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(paths.QuarantineDir, item.CleanupID)
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, _, code := x.run(t, "--format", "json", "apply", "--quarantine", "--artifacts", "--dry-run=false", "--confirm"); code == ExitOK {
+		t.Fatalf("blocked receipt directory did not fail: %s", out)
+	}
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	report := x.quarantineArtifacts(t)
+	if len(report.Batches) != 1 || report.Batches[0].Moved != 1 || report.Batches[0].Kept != 0 {
+		t.Fatalf("next run did not move the file: %+v", report)
+	}
+}
+
 // A file that changes after its contents were verified, while the batch's
 // live-process pass runs, is re-checked just before its rename and stays.
 func TestSessionArtifactsChangeDuringQuarantineStaysLocal(t *testing.T) {
