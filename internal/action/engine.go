@@ -76,23 +76,31 @@ func (e *Engine) Prepare(ctx context.Context, item core.CleanupItem) (core.Clean
 	}
 	// The destination may not move across devices, even when planning offered
 	// an optional copy. v0.1 never copies and never follows a final symlink.
-	// Check the quarantine root first so a failed insert (such as an active
-	// source collision) never leaves an empty receipt directory behind (#344).
 	if err := createReceiptDir(root); err != nil {
 		return item, fmt.Errorf("create quarantine directory: %w", err)
 	}
 	if err := sameFilesystem(item.Source, root); err != nil {
 		return item, err
 	}
+	// The receipt directory comes before the row: a directory that cannot be
+	// created leaves nothing journaled, so an artifact batch, whose receipt
+	// ids are fixed, tries the file again (#377).
+	if err := createReceiptDir(base); err != nil {
+		return item, fmt.Errorf("create receipt directory: %w", err)
+	}
 	if err := e.DB.Write(ctx, func(tx *store.Tx) error {
 		if holder, ok, err := tx.ActiveCleanupForSource(ctx, item.Source); err != nil {
 			return err
 		} else if ok {
-			return fmt.Errorf("source %s is already held by %s receipt %s/%s; run `janitor restore --confirm %s` to release it",
-				item.Source, holder.State, holder.CleanupID, holder.ActionID, holder.CleanupID)
+			return fmt.Errorf("source %s is already held by %s receipt %s/%s; %s",
+				item.Source, holder.State, holder.CleanupID, holder.ActionID, releaseAdvice(holder))
 		}
 		return tx.InsertCleanup(ctx, item)
 	}); err != nil {
+		// Leave no empty receipt directory behind (#344). Remove deletes
+		// only empty ones, and Quarantine recreates one it needs.
+		_ = os.Remove(base)
+		_ = os.Remove(filepath.Dir(base))
 		return item, err
 	}
 	if err := installReceipt(item, base); err != nil {
@@ -100,6 +108,19 @@ func (e *Engine) Prepare(ctx context.Context, item core.CleanupItem) (core.Clean
 		return e.closeUnmovedPrepared(ctx, item, err)
 	}
 	return item, nil
+}
+
+// releaseAdvice says how the source an active receipt holds gets free, given
+// that some object is at the source now.
+func releaseAdvice(holder core.CleanupItem) string {
+	switch holder.State {
+	case core.CleanupPrepared:
+		return fmt.Sprintf("run `janitor restore --confirm %s %s` to release it", holder.CleanupID, holder.Source)
+	case core.CleanupQuarantined:
+		return "its quarantined copy must expire first, or the object now at the source be moved away and the copy restored"
+	default:
+		return fmt.Sprintf("it needs investigation: preview `janitor restore %s %s`", holder.CleanupID, holder.Source)
+	}
 }
 
 // installReceipt creates the durable receipt directory and manifest of a
@@ -168,10 +189,8 @@ func (e *Engine) Quarantine(ctx context.Context, item core.CleanupItem) (core.Cl
 	if item.State != core.CleanupPrepared {
 		return item, fmt.Errorf("item %s is not prepared", item.ActionID)
 	}
-	if err := ensureManifest(item); err != nil {
-		return item, err
-	}
-	if err := sameFilesystem(item.Source, filepath.Dir(item.Destination)); err != nil {
+	// A crash after the journal row may have left no directory or manifest.
+	if err := installReceipt(item, filepath.Dir(item.Destination)); err != nil {
 		return item, err
 	}
 	handle, err := safety.Open(item.Source)
@@ -188,6 +207,9 @@ func (e *Engine) Quarantine(ctx context.Context, item core.CleanupItem) (core.Cl
 		return e.closeUnmovedPrepared(ctx, item, cause)
 	}
 	if err := e.moveUnit(ctx, item, handle.Identity()); err != nil {
+		if suffix, _ := companionOf(item); unmoved(item) && (suffix == "" || absent(item.Destination+suffix) == nil) {
+			return e.closeUnmovedPrepared(ctx, item, err) // nothing of the unit moved
+		}
 		return item, err
 	}
 	// Once renamed, never roll back on an error: recovery can identify this
@@ -248,12 +270,13 @@ func (e *Engine) revalidatePrepared(ctx context.Context, item core.CleanupItem, 
 // left prepared would hold its source until an operator restored it (live
 // 2026-11-14, 2026-12-14 #344), while a closed one lets the next cycle plan,
 // verify and move it again. Like a restore of a prepared item, it requires
-// the source unmoved and the destination absent; when it cannot close the
-// receipt, the returned error drops any deferral/refusal wrapping so the
-// caller treats it as a hard failure.
+// the source unmoved and the destination absent; otherwise the receipt is
+// recorded for investigation, as Reconcile does in the same state, and the
+// error still wraps cause, so a refusal stays one. A failed update drops that
+// wrapping: the caller then treats it as a hard failure.
 func (e *Engine) closeUnmovedPrepared(ctx context.Context, item core.CleanupItem, cause error) (core.CleanupItem, error) {
 	if !unmoved(item) {
-		return item, fmt.Errorf("%v; the prepared source or destination changed, so the receipt stays prepared", cause)
+		return e.investigateCause(ctx, item, fmt.Errorf("%w; the prepared source or destination changed", cause))
 	}
 	closed := item
 	closed.State, closed.UpdatedAt, closed.Reason = core.CleanupRestored, e.now(), "left in place: "+cause.Error()

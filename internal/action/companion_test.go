@@ -172,11 +172,14 @@ func TestQuarantineRefusesAUnitWhoseCompanionIsReferenced(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.Collect.ServiceSources.CronPaths = []string{crontab}
-	_, err := e.Quarantine(context.Background(), item)
+	item, err := e.Quarantine(context.Background(), item)
 	if err == nil || !strings.Contains(err.Error(), "companion revalidation refused") || !strings.Contains(err.Error(), string(core.ProtectServiceReference)) {
 		t.Fatalf("quarantine of a unit with a referenced companion: %v", err)
 	}
 	requireUnitAt(t, item, item.Source)
+	if !IsRefusal(err) || item.State != core.CleanupRestored { // #379: the source is not held
+		t.Fatalf("refused unmoved unit: state %s, error %v", item.State, err)
+	}
 }
 
 // A companion moves first. If its primary then cannot move, the companion
