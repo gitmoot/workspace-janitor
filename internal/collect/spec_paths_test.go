@@ -1031,6 +1031,11 @@ func TestInlineProgramBacktickUsageText(t *testing.T) {
 		"/opt/run.sh /in/*.json":    false,
 		"/opt/my dir/*.json":        false,
 		"/opt/*.json":               false,
+
+		"~nosuchuser/x":                  false,
+		"~nosuchuser/x [--force]":        false,
+		"/opt/run.sh --f=~nosuchuser/x":  false,
+		"/opt/run.sh [--f=~nosuchuser/]": false,
 	} {
 		cmd := "python3 -c '\n\"\"\"Usage: `" + span + "`.\"\"\"\n'"
 		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields)
