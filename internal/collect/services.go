@@ -1429,11 +1429,16 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	// that cannot be expanded safely is unresolved.
 	add := func(candidate string) {
 		paths, ok := expandPathname(candidate)
-		// Not for a ~ path: emit takes no relative one, so it would be
-		// neither protected nor reported (#395).
-		if !ok && inSpan && strings.HasPrefix(candidate, "/") && usageText(candidate) {
-			emit(candidate)
-			return
+		if !ok && inSpan && usageText(candidate) {
+			// A ~ that cannot be expanded stays unresolved (#395); one that
+			// can names its program as a / path does (#397).
+			first := strings.Fields(candidate)[0]
+			if programs, expands := expandPathname(first); expands {
+				for _, program := range programs {
+					emit(program + strings.TrimPrefix(candidate, first))
+				}
+				return
+			}
 		}
 		if !ok {
 			unresolved = append(unresolved, candidate)

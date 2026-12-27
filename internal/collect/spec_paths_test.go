@@ -1018,7 +1018,12 @@ func TestInlineProgramBacktickPathsThatWordsMiss(t *testing.T) {
 // #390: usage text between backticks names its program and is no pattern; a
 // pattern in a path that holds a space still is one.
 func TestInlineProgramBacktickUsageText(t *testing.T) {
+	t.Setenv("HOME", "/opt")
 	for span, resolved := range map[string]bool{
+		"~/run.sh [--force]":        true,
+		"~/run.sh [--file=~/x]":     true,
+		"~/my dir*/run.sh":          false,
+		"~/*.json [--force]":        false,
 		"/opt/run.sh [--force]":     true,
 		"/opt/run.sh [--file=/x/y]": true,
 		"/opt/run.sh [--file F]":    true,
