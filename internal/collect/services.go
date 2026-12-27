@@ -1421,25 +1421,11 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			refs = append(refs, Reference{Path: real, Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: signal, Detail: detail + " (through " + p + ")", specKey: currentKey})
 		}
 	}
-	// inSpan is set while a whole span between backticks is read, beside the
-	// words in it.
-	var inSpan bool
 	// add applies the shell's pathname expansions to one candidate: braces,
 	// a leading ~, then globs against the filesystem as it is now. A pattern
 	// that cannot be expanded safely is unresolved.
 	add := func(candidate string) {
 		paths, ok := expandPathname(candidate)
-		if !ok && inSpan && usageText(candidate) {
-			// A ~ that cannot be expanded stays unresolved (#395); one that
-			// can names its program as a / path does (#397).
-			first := strings.Fields(candidate)[0]
-			if programs, expands := expandPathname(first); expands {
-				for _, program := range programs {
-					emit(program + strings.TrimPrefix(candidate, first))
-				}
-				return
-			}
-		}
 		if !ok {
 			unresolved = append(unresolved, candidate)
 			return
@@ -1488,6 +1474,42 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			inValue = true
 		}
 	}
+	// considerSpan reads one line of text beside a backtick in an inline
+	// program. Usage text (/opt/my tool [--file=/x]) is split into program
+	// and options, and each is read by the same rules as any other word, so
+	// a pattern that is no trailing option stays unresolved.
+	considerSpan := func(line string, dotted bool) {
+		if tilde, _, _ := strings.Cut(line, "/"); strings.HasPrefix(line, "~") && strings.ContainsAny(tilde, " \t") {
+			// No user name holds a space: "~ approx" is several words.
+			for _, field := range strings.Fields(line) {
+				considerExpanded(field, dotted)
+			}
+			return
+		}
+		usage := usageLine.FindStringSubmatch(line)
+		if usage == nil {
+			considerExpanded(line, dotted)
+			return
+		}
+		program, options := usage[1], usage[2]
+		considerExpanded(program, dotted)
+		// The brackets may still be part of a file name: keep the literal.
+		if paths, ok := expandPathname(program); ok {
+			for _, path := range paths {
+				emit(path + options)
+			}
+		}
+		for _, option := range usageOption.FindAllStringSubmatch(options, -1) {
+			// A value follows "=" or a space, and may hold spaces itself.
+			considerExpanded(option[1], dotted)
+			if _, value, ok := strings.Cut(option[1], " "); ok {
+				considerExpanded(strings.TrimSpace(value), dotted)
+			}
+			for _, field := range strings.Fields(option[1]) {
+				considerExpanded(field, dotted)
+			}
+		}
+	}
 	// inProgram is set while the words of an inline program are read, in
 	// which no shell expands a backtick.
 	var inProgram bool
@@ -1504,9 +1526,7 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 					// words cuts up (#386). No path goes on past its line.
 					for part := range strings.SplitSeq(expanded, "`") {
 						line, _, _ := strings.Cut(part, "\n")
-						inSpan = true
-						considerExpanded(line, dotted)
-						inSpan = false
+						considerSpan(line, dotted)
 					}
 					continue
 				}
@@ -1597,6 +1617,11 @@ var (
 	shellParam = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-=]([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
 	// unresolvedExpansion is anything a shell would still expand.
 	unresolvedExpansion = regexp.MustCompile("\\$|`")
+	// usageLine splits usage text into the program and its bracketed options;
+	// only operands without a path or pattern may follow them.
+	usageLine = regexp.MustCompile(`^(.*?)((?:\s+\[-[-A-Za-z][^\[\]*?{}]*\])+)(?:\s[^/~\[\]*?{}]*)?$`)
+	// usageOption is one of those options, without its brackets.
+	usageOption = regexp.MustCompile(`\[(-[^\]]*)\]`)
 )
 
 // pythonProgram matches a Python call up to the opening quote of the program
@@ -1882,21 +1907,6 @@ func expandPathname(word string) ([]string, bool) {
 		}
 	}
 	return out, true
-}
-
-// usageText reports whether every pattern character of a span only opens a
-// bracketed option (/opt/run.sh [--force], #390). Any other one may belong to
-// a path whose name holds a space (/data/Run [1-3]/x, /my dir*), which must
-// stay unresolved (#393).
-func usageText(span string) bool {
-	return !slices.ContainsFunc(strings.Fields(span), func(word string) bool {
-		if !strings.ContainsAny(word, "*?[{") {
-			return false
-		}
-		option, ok := strings.CutPrefix(word, "[-")
-		_, after, _ := strings.Cut(option, "]")
-		return !ok || after != "" || strings.ContainsAny(option, "*?[{")
-	})
 }
 
 // expandBraces expands one level of {a,b,...} groups, innermost-free: a
