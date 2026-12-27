@@ -110,7 +110,11 @@ func reportDiskPressure(ctx context.Context, policy config.Policy, paths config.
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	var emitted []diskAlert
+	type pressure struct {
+		alert   *diskAlert
+		summary string
+	}
+	var pressures []pressure
 	for _, id := range ids {
 		alert := volumes[id]
 		sort.Strings(alert.Roots)
@@ -165,17 +169,28 @@ func reportDiskPressure(ctx context.Context, policy config.Policy, paths config.
 		if err != nil {
 			return nil, err
 		}
-		var claimed bool
-		if err := db.Write(ctx, func(tx *store.Tx) error {
-			var err error
-			claimed, err = tx.ClaimDiskAlert(ctx, fmt.Sprintf("%d", id), string(summary), now, policy.Prevention.AlertInterval.Duration())
-			return err
-		}); err != nil {
-			return nil, err
+		pressures = append(pressures, pressure{alert, string(summary)})
+	}
+	if len(pressures) == 0 {
+		return nil, nil
+	}
+	// One transaction claims every volume: a failure or stop in between must
+	// not start the cooldown of an alert that is never printed (#385).
+	var emitted []diskAlert
+	if err := db.Write(ctx, func(tx *store.Tx) error {
+		emitted = nil
+		for _, p := range pressures {
+			claimed, err := tx.ClaimDiskAlert(ctx, fmt.Sprintf("%d", p.alert.Device), p.summary, now, policy.Prevention.AlertInterval.Duration())
+			if err != nil {
+				return err
+			}
+			if claimed {
+				emitted = append(emitted, *p.alert)
+			}
 		}
-		if claimed {
-			emitted = append(emitted, *alert)
-		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return emitted, nil
 }
