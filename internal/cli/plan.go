@@ -242,8 +242,8 @@ func buildOrLoadPlan(
 	// A watcher scan binds no archives, so its plan would silently keep every
 	// archived workspace. An older scan is no substitute: apply accepts only
 	// a plan of the latest one.
-	if opts.scanID == "" && slices.ContainsFunc(entries, collect.ArchiveUnbound) {
-		return plan.Result{}, nil, advisorRun{}, fmt.Errorf("the latest scan %s is a watcher scan, which does not check workspace archives: run \"janitor scan\" first", scanID)
+	if slices.ContainsFunc(entries, collect.ArchiveUnbound) {
+		return plan.Result{}, nil, advisorRun{}, fmt.Errorf("scan %s is a watcher scan, which does not check workspace archives: run \"janitor scan\" first", scanID)
 	}
 
 	run, err := selectAdvisor(e, db, policy, scanID, opts)

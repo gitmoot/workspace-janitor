@@ -143,7 +143,7 @@ func collectWorkspaceArchives(ctx context.Context, opts *Options, entries []core
 				case budgetSpent:
 					verifyDeferred++
 					ref.Signal = signalArchiveVerifyDeferred
-					ref.Detail = fmt.Sprintf("%s: budget %s exceeded; retried next cycle", ErrArchiveVerifyDeferred, opts.Limits.ArchiveVerifyTimeout)
+					ref.Detail = fmt.Sprintf("%s: budget %s exceeded", ErrArchiveVerifyDeferred, opts.Limits.ArchiveVerifyTimeout)
 				case err != nil:
 					ref.Detail = fmt.Sprintf("verified workspace archive does not bind the local tree: %v", err)
 				case LocalExpiryRefusal(rule, binding.CreatedAt, now) != "":

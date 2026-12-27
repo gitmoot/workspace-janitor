@@ -66,7 +66,7 @@ func (r *cleanupReport) record(path string, err error) {
 	line := fmt.Sprintf("%s: %v", path, err)
 	switch {
 	case errors.Is(err, collect.ErrArchiveVerifyDeferred):
-		r.Deferred = append(r.Deferred, line)
+		r.Deferred = append(r.Deferred, line+"; retried next cycle")
 	case action.IsRefusal(err):
 		r.Refused = append(r.Refused, line)
 	default:

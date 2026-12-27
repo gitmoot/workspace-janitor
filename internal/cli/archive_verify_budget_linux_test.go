@@ -158,7 +158,7 @@ func TestCycleDefersAQuarantineWhoseArchiveVerificationRunsOutOfBudget(t *testin
 	x.preserved(t, x.source)
 	receipts := x.sourceReceipts(t)
 	if len(receipts) != 1 || receipts[0].State != core.CleanupRestored ||
-		!strings.Contains(receipts[0].Reason, "archive verification deferred") {
+		!strings.Contains(receipts[0].Reason, "archive verification deferred") || strings.Contains(receipts[0].Reason, "retried") {
 		t.Fatalf("deferral left receipts %+v", receipts)
 	}
 	if _, err := os.Lstat(receipts[0].Destination); !os.IsNotExist(err) {
