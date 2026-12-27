@@ -1015,43 +1015,59 @@ func TestInlineProgramBacktickPathsThatWordsMiss(t *testing.T) {
 	}
 }
 
-// #390: usage text between backticks names its program and is no pattern; a
-// pattern in a path that holds a space still is one.
+// Usage text between backticks names its program and the paths in its options
+// (#390, #397, #399, #400). Any other pattern, and a ~ that cannot be
+// expanded, stays unresolved (#393, #395). No wanted path means unresolved.
 func TestInlineProgramBacktickUsageText(t *testing.T) {
 	t.Setenv("HOME", "/opt")
-	for span, resolved := range map[string]bool{
-		"~/run.sh [--force]":        true,
-		"~/run.sh [--file=~/x]":     true,
-		"~/my dir*/run.sh":          false,
-		"~/*.json [--force]":        false,
-		"/opt/run.sh [--force]":     true,
-		"/opt/run.sh [--file=/x/y]": true,
-		"/opt/run.sh [--file F]":    true,
-		"/opt/run.sh {start":        false,
-		"/data/Run [1-3]/in.json":   false,
-		"/data/Run [1-3]":           false,
-		"/data/Run [-1]/in.json":    false,
-		"/data/my dir*/in.json":     false,
-		"/data/my dir*":             false,
-		"/opt/run.sh /in/*.json":    false,
-		"/opt/my dir/*.json":        false,
-		"/opt/*.json":               false,
-
-		"~nosuchuser/x":                  false,
-		"~nosuchuser/x [--force]":        false,
-		"/opt/run.sh --f=~nosuchuser/x":  false,
-		"/opt/run.sh [--f=~nosuchuser/]": false,
+	for span, want := range map[string][]string{
+		"/opt/run.sh [--force]":            {"/opt/run.sh"},
+		"/opt/run.sh [-f] [--dry-run]":     {"/opt/run.sh"},
+		"/opt/run.sh [--force] FILE":       {"/opt/run.sh"},
+		"/opt/run.sh [--file=/x/y]":        {"/opt/run.sh", "/x/y"},
+		"/opt/run.sh [--file=/x/my y]":     {"/opt/run.sh", "/x/my y"},
+		"/opt/run.sh [--file F]":           {"/opt/run.sh"},
+		"/opt/run.sh [--file /x/y]":        {"/opt/run.sh", "/x/y"},
+		"/opt/run.sh [--file /x/my y]":     {"/opt/run.sh", "/x/my y"},
+		"/opt/run.sh [-a /x] [--b=/y]":     {"/opt/run.sh", "/x", "/y"},
+		"/opt/run.sh --in=/x/y [--force]":  {"/opt/run.sh", "/x/y"},
+		"/opt/my tool [--force]":           {"/opt/my tool", "/opt/my tool [--force]"},
+		"~/run.sh [--force]":               {"/opt/run.sh"},
+		"~/run.sh [--file=~/x]":            {"/opt/run.sh", "/opt/x"},
+		"~/my tool [--force]":              {"/opt/my tool"},
+		"~ approx":                         {"/opt"},
+		"/opt/run.sh {start":               nil,
+		"/opt/run.sh /in/*.json":           nil,
+		"/opt/run.sh /in/*.json [--force]": nil,
+		"/opt/run.sh [--file=/in/*.json]":  nil,
+		"/opt/run.sh --f=~nosuchuser/x":    nil,
+		"/opt/run.sh [--f=~nosuchuser/]":   nil,
+		"/data/Run [1-3]/in.json":          nil,
+		"/data/Run [1-3]":                  nil,
+		"/data/Run [-1]/in.json":           nil,
+		"/data/Run [-a] x/in.json":         nil,
+		"/data/my dir*/in.json":            nil,
+		"/data/my dir*":                    nil,
+		"/opt/my dir/*.json":               nil,
+		"/opt/*.json":                      nil,
+		"~/my dir*/run.sh":                 nil,
+		"~/*.json [--force]":               nil,
+		"~nosuchuser/x":                    nil,
+		"~nosuchuser/x [--force]":          nil,
+		"~nosuchuser x":                    nil,
 	} {
 		cmd := "python3 -c '\n\"\"\"Usage: `" + span + "`.\"\"\"\n'"
 		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if (len(unresolved) == 0) != resolved {
-			t.Errorf("%s: unresolved %q, want resolved %v", span, unresolved, resolved)
+		if (len(unresolved) == 0) != (want != nil) {
+			t.Errorf("%s: unresolved %q, want paths %q", span, unresolved, want)
 		}
-		if resolved && !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == "/opt/run.sh" }) {
-			t.Errorf("%s: program is not protected: %+v", span, refs)
+		for _, path := range want {
+			if !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == path }) {
+				t.Errorf("%s: %s is not protected: %+v", span, path, refs)
+			}
 		}
 	}
 }
