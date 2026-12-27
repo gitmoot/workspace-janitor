@@ -1484,13 +1484,13 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 			// An expansion still present may hold any value, including "..",
 			// so no part of the word bounds where it points: unresolved.
 			if unresolvedExpansion.MatchString(expanded) {
-				if inProgram && holdsWords(expanded) {
-					continue // its words are considered on their own
-				}
 				if inProgram {
-					// Text to Python: a path beside a backtick is still named.
+					// Text to Python: a path beside a backtick is still named,
+					// also one with a space or parenthesis that splitting into
+					// words cuts up (#386). No path goes on past its line.
 					for part := range strings.SplitSeq(expanded, "`") {
-						considerExpanded(part, dotted)
+						line, _, _ := strings.Cut(part, "\n")
+						considerExpanded(line, dotted)
 					}
 					continue
 				}

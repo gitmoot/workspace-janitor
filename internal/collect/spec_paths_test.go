@@ -994,6 +994,27 @@ func TestSpecPathReferencesInlineProgramText(t *testing.T) {
 	}
 }
 
+// #386: splitting a program into words cuts up a path that holds a space or a
+// parenthesis, and stops at a depth; the path between backticks still counts.
+func TestInlineProgramBacktickPathsThatWordsMiss(t *testing.T) {
+	for want, cmd := range map[string]string{
+		"/work/report(1)/in.json": "python3 -c '\n\"\"\"Reads `/work/report(1)/in.json`.\"\"\"\n'",
+		"/work/my report/in.json": "python3 -c '\n\"\"\"Reads `/work/my report/in.json`.\"\"\"\n'",
+		"/work/deep/in.json":      `python3 -c '"a \"b (c \\\"d ` + "`/work/deep/in.json`" + ` e\\\")\""'`,
+	} {
+		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(unresolved) != 0 {
+			t.Errorf("%s: unresolved: %q", want, unresolved)
+		}
+		if !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == want }) {
+			t.Errorf("%s is not protected: %+v", want, refs)
+		}
+	}
+}
+
 // Whatever a program holds, inlineProgram reads it from a single-quoted
 // argument as the same word the shell passes on, and never from another
 // quoting.

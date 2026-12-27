@@ -20,16 +20,19 @@ import (
 
 // scanOptions are the command-line overrides for one scan.
 type scanOptions struct {
-	maxDepth     int
-	deepSize     bool
-	noGit        bool
-	noDeepSize   bool
-	noProcesses  bool
-	noServices   bool
-	noPersist    bool
-	noPriorScan  bool
-	entriesLimit int
-	recordScanID *string
+	maxDepth    int
+	deepSize    bool
+	noGit       bool
+	noDeepSize  bool
+	noProcesses bool
+	noServices  bool
+	noPersist   bool
+	noPriorScan bool
+	// noArchiveBind leaves every released workspace protected instead of
+	// binding its archive, which walks all inventory roots for dependents.
+	noArchiveBind bool
+	entriesLimit  int
+	recordScanID  *string
 }
 
 // scanReport is the `scan` result contract.
@@ -149,23 +152,28 @@ func runScan(ctx context.Context, e *env, args []string, opts scanOptions) error
 		StartedAt: now,
 	}
 
+	var bindPaths map[string]bool // nil binds every candidate
+	if opts.noArchiveBind {
+		bindPaths = map[string]bool{}
+	}
 	result, err := collect.Run(ctx, collect.Options{
-		Roots:           roots,
-		Limits:          collectLimits(policy, opts),
-		WorktreePolicy:  &policy,
-		DeepSize:        deep,
-		Git:             policy.Collectors.Git && !opts.noGit,
-		Processes:       policy.Collectors.Processes && !opts.noProcesses,
-		Services:        policy.Collectors.Services && !opts.noServices,
-		GitmootHome:     policy.Gitmoot.Home,
-		GitmootDatabase: policy.Gitmoot.Database,
-		ProcRoot:        policy.Collectors.ProcRoot,
-		ProjectMarkers:  policy.Classification.ProjectMarkers,
-		ServiceSources:  serviceSources(policy),
-		AgentSources:    e.agentSources,
-		Herdr:           policy.Collectors.Herdr,
-		Prior:           prior,
-		PriorScanID:     priorID,
+		ArchiveBindPaths: bindPaths,
+		Roots:            roots,
+		Limits:           collectLimits(policy, opts),
+		WorktreePolicy:   &policy,
+		DeepSize:         deep,
+		Git:              policy.Collectors.Git && !opts.noGit,
+		Processes:        policy.Collectors.Processes && !opts.noProcesses,
+		Services:         policy.Collectors.Services && !opts.noServices,
+		GitmootHome:      policy.Gitmoot.Home,
+		GitmootDatabase:  policy.Gitmoot.Database,
+		ProcRoot:         policy.Collectors.ProcRoot,
+		ProjectMarkers:   policy.Classification.ProjectMarkers,
+		ServiceSources:   serviceSources(policy),
+		AgentSources:     e.agentSources,
+		Herdr:            policy.Collectors.Herdr,
+		Prior:            prior,
+		PriorScanID:      priorID,
 	})
 	if err != nil {
 		return err
