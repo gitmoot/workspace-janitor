@@ -1429,7 +1429,9 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 	// that cannot be expanded safely is unresolved.
 	add := func(candidate string) {
 		paths, ok := expandPathname(candidate)
-		if !ok && inSpan && usageText(candidate) {
+		// Not for a ~ path: emit takes no relative one, so it would be
+		// neither protected nor reported (#395).
+		if !ok && inSpan && strings.HasPrefix(candidate, "/") && usageText(candidate) {
 			emit(candidate)
 			return
 		}
