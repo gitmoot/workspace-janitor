@@ -301,6 +301,9 @@ func (e *Engine) Delete(ctx context.Context, item core.CleanupItem) (core.Cleanu
 		if err := e.update(ctx, item, core.CleanupQuarantined); err != nil {
 			return item, err
 		}
+		// Only remove the marker and receipt directory after the deleted row
+		// is committed; a tidying failure never fails expiry.
+		_ = e.tidyDeletedReceipt(item)
 		return item, nil
 	case absentSuperseded:
 		item.State, item.UpdatedAt = core.CleanupSuperseded, e.now()
@@ -342,6 +345,9 @@ func (e *Engine) Delete(ctx context.Context, item core.CleanupItem) (core.Cleanu
 	if err := e.update(ctx, item, core.CleanupQuarantined); err != nil {
 		return item, err
 	}
+	// Only remove the marker and receipt directory after the deleted row is
+	// committed; a tidying failure never fails expiry.
+	_ = e.tidyDeletedReceipt(item)
 	return item, nil
 }
 

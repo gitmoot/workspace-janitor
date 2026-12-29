@@ -58,6 +58,10 @@ type cleanupReport struct {
 	// retention.archived: the retention their receipt recorded still holds
 	// them. Being due is never deletion authority on its own.
 	ArchivedDue []archivedRetentionDue `json:"archived_retention_due,omitempty"`
+	// Tidy summarizes the bounded pass that removes leftover receipt
+	// directories of rows already committed as deleted. Failures here are
+	// reported as warnings and never fail expiry.
+	Tidy *action.TidyReport `json:"tidy,omitempty"`
 }
 
 // record files err for the item at path: a deferred archive verification
@@ -556,6 +560,11 @@ func runExpiry(ctx context.Context, out io.Writer, format output.Format, engine 
 	}
 	if opts.dryRun {
 		addReclaimEstimate(ctx, &report, eligible, policy.Limits.DeepSizeMaxEntries)
+	} else {
+		tidy := engine.TidyDeletedReceipts(ctx, opts.cleanupID, action.DefaultTidyLimit)
+		if tidy.Any() {
+			report.Tidy = &tidy
+		}
 	}
 	var activityErr error
 	if monitor != nil {
@@ -630,6 +639,24 @@ func writeCleanup(out io.Writer, format output.Format, report cleanupReport) err
 	for _, reason := range report.Deferred {
 		if _, err := fmt.Fprintf(out, "  deferred: %s\n", reason); err != nil {
 			return err
+		}
+	}
+	if report.Tidy != nil {
+		extra := ""
+		if report.Tidy.Failed != 0 {
+			extra += fmt.Sprintf(", %d skipped", report.Tidy.Failed)
+		}
+		if report.Tidy.More {
+			extra += "; more remain for next cycle"
+		}
+		if _, err := fmt.Fprintf(out, "  tidied deleted receipts: %d receipt(s), %d empty batch(es)%s\n",
+			report.Tidy.Removed, report.Tidy.RemovedBatches, extra); err != nil {
+			return err
+		}
+		for _, warn := range report.Tidy.Warnings {
+			if _, err := fmt.Fprintf(out, "  tidy warning: %s\n", warn); err != nil {
+				return err
+			}
 		}
 	}
 	if report.Estimate != nil {
