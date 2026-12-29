@@ -786,6 +786,11 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 			}
 			rule := categoryRule(category, name, item.Path, owner, release)
 			scope := workspacearchive.BindingScope(ctx, policy, rule, policy.Collectors.ProcRoot, &dependents)
+			if err := dependents.Err(); err != nil {
+				// Certain to be refused: do not scan the tree first.
+				item.Reasons = []string{"archive inspection refused: " + err.Error()}
+				continue
+			}
 			inspection, err := workspacearchive.Inspect(ctx, rule, scope)
 			item.PublishedNameMatches = inspection.PublishedNameMatches
 			if len(inspection.PublishedSecrets) > 0 {
@@ -802,18 +807,19 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 			if len(item.Reasons) != 0 {
 				continue
 			}
-			used++
 			if dryRun {
+				used++
 				item.Status, item.Name = categoryWouldArchive, name
 				continue
 			}
 			binding, err := createCategoryArchive(ctx, db, paths, category, rule, scope, report.RunID, preflight)
 			var live *liveSessionRefusal
-			switch {
-			case errors.As(err, &live):
+			if errors.As(err, &live) {
 				item.Reasons = []string{live.Error() + "; original retained"}
 				continue
-			case err != nil:
+			}
+			used++
+			if err != nil {
 				item.Status, item.Reasons = categoryFailed, []string{err.Error()}
 				failures = append(failures, fmt.Errorf("%s: %w", item.Path, err))
 				continue
@@ -824,7 +830,7 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 	// Without a complete index every candidate was refused, night after night:
 	// that is a failure of the run, not a finding about the items.
 	if dependents != nil && dependents.Err() != nil {
-		failures = append(failures, fmt.Errorf("no category item could be archived: %w", dependents.Err()))
+		failures = append(failures, fmt.Errorf("every category item that needs the dependent index was refused: %w", dependents.Err()))
 	}
 	// Session artifact batches come last: a session folder omp_sessions
 	// archives whole in this run is left to it.

@@ -594,7 +594,7 @@ func TestCategoryArchiveSharesOneDependentIndex(t *testing.T) {
 	t.Run("index over its bound", func(t *testing.T) {
 		x, items := setup(t, "  dependent_index_max_entries: 5\n")
 		out, stderr, code := x.runAgents(t, "--format", "json", "archive", "--categories")
-		if code == ExitOK || !strings.Contains(stderr, "no category item could be archived") {
+		if code == ExitOK || !strings.Contains(stderr, "every category item that needs the dependent index was refused") {
 			t.Fatalf("a run whose index refused every item passed as healthy: exit=%d stderr=%s", code, stderr)
 		}
 		var doc struct {
