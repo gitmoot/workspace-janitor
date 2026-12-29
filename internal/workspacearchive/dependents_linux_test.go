@@ -4,10 +4,14 @@ package workspacearchive
 
 import (
 	"context"
+	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // dependentFixture builds one search root holding six trees and, outside all
@@ -72,6 +76,91 @@ func TestDependentIndexFitsWhereManyPerTreeWalksExceedTheirBound(t *testing.T) {
 	}
 	if err := BuildDependentIndex(ctx, []string{root}, 1000).dependents(clean); err != nil {
 		t.Fatalf("index refused an unreferenced tree: %v", err)
+	}
+}
+
+// The directory reader decodes kernel records itself: whatever the name length
+// or bytes, it must list exactly what os.ReadDir lists, with the same types. A
+// dropped entry would hide a dependent.
+func TestReadTypedNamesMatchesReadDir(t *testing.T) {
+	root := t.TempDir()
+	random := rand.New(rand.NewSource(409))
+	for i := range 500 {
+		name := make([]byte, 1+i%255)
+		for j := range name {
+			for name[j] == 0 || name[j] == '/' {
+				name[j] = byte(random.Intn(256))
+			}
+		}
+		if string(name) == "." || string(name) == ".." {
+			continue
+		}
+		path := root + "/" + string(name)
+		if _, err := os.Lstat(path); err == nil {
+			continue
+		}
+		var err error
+		switch i % 3 {
+		case 0:
+			err = os.WriteFile(path, nil, 0o600)
+		case 1:
+			err = os.Mkdir(path, 0o700)
+		default:
+			err = os.Symlink("target", path)
+		}
+		if err != nil {
+			t.Fatalf("%q: %v", name, err)
+		}
+	}
+	listed, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]os.FileMode{}
+	for _, entry := range listed {
+		want[entry.Name()] = entry.Type()
+	}
+	dir, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	got, err := readTypedNames(dir, 1000)
+	if err != nil || len(got) != len(want) || len(got) < 400 {
+		t.Fatalf("read %d entries, os.ReadDir %d: %v", len(got), len(want), err)
+	}
+	types := map[uint32]os.FileMode{unix.S_IFREG: 0, unix.S_IFDIR: os.ModeDir, unix.S_IFLNK: os.ModeSymlink}
+	for _, entry := range got {
+		mode, known := types[entry.kind]
+		if listed, ok := want[entry.name]; !ok || entry.kind != 0 && (!known || mode != listed) {
+			t.Errorf("%q: kind %o, os.ReadDir says %v (listed %t)", entry.name, entry.kind, listed, ok)
+		}
+	}
+	if _, err := readTypedNames(dir, 100); err == nil {
+		t.Error("a listing over its bound was accepted")
+	}
+}
+
+// A search root inside another one is walked once, not once per root, and
+// still reaches the full depth below itself.
+func TestDependentIndexWalksNestedRootsOnce(t *testing.T) {
+	root := t.TempDir()
+	nested := filepath.Join(root, "nested")
+	target := filepath.Join(root, "target")
+	write(t, filepath.Join(target, "data"), []byte("x\n"), 0o644)
+	deep := filepath.Join(nested, "1", "2", "3", "4", "5")
+	for i := range 20 {
+		write(t, filepath.Join(nested, fmt.Sprintf("file-%d", i)), []byte("x\n"), 0o644)
+	}
+	write(t, filepath.Join(deep, "keep"), []byte("x\n"), 0o644)
+	mustSymlink(t, target, filepath.Join(deep, "link"))
+	// 30 entries in all; walking nested twice would visit more than 50.
+	index := BuildDependentIndex(context.Background(), []string{root, nested, root}, 32)
+	if index.Err() != nil {
+		t.Fatalf("nested roots were counted more than once: %v", index.Err())
+	}
+	if err := index.dependents(target); err == nil || !strings.Contains(err.Error(), "external dependents keep") {
+		t.Fatalf("link six levels below the nested root was missed: %v", err)
 	}
 }
 
