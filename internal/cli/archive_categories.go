@@ -743,10 +743,13 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 			}
 			return report.Items[queue[i].item].Path < report.Items[queue[j].item].Path
 		})
-		for n, next := range queue {
+		// Only an item that is (or would be) copied uses one of the places: a
+		// refused item stays in the queue and must not hold back the rest.
+		used := 0
+		for _, next := range queue {
 			category := next.category
 			item := &report.Items[next.item]
-			if n >= category.MaxItemsPerCycle {
+			if used >= category.MaxItemsPerCycle {
 				item.Status = categoryDeferred
 				item.Reasons = []string{fmt.Sprintf("max_items_per_cycle %d reached; retried next cycle", category.MaxItemsPerCycle)}
 				continue
@@ -799,6 +802,7 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 			if len(item.Reasons) != 0 {
 				continue
 			}
+			used++
 			if dryRun {
 				item.Status, item.Name = categoryWouldArchive, name
 				continue
@@ -816,6 +820,11 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 			}
 			item.Status, item.Name, item.Binding = categoryArchived, name, binding
 		}
+	}
+	// Without a complete index every candidate was refused, night after night:
+	// that is a failure of the run, not a finding about the items.
+	if dependents != nil && dependents.Err() != nil {
+		failures = append(failures, fmt.Errorf("no category item could be archived: %w", dependents.Err()))
 	}
 	// Session artifact batches come last: a session folder omp_sessions
 	// archives whole in this run is left to it.

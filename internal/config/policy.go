@@ -898,7 +898,7 @@ func DefaultPolicy(p Paths) Policy {
 			DeepSizeMaxEntries: 200000,
 			DeepSizeMaxDepth:   16,
 
-			DependentIndexMaxEntries: 5000000,
+			DependentIndexMaxEntries: 20000000,
 			ArchiveVerifyTimeout:     Duration(30 * time.Minute),
 		},
 		Prevention: Prevention{

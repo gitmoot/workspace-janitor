@@ -488,6 +488,35 @@ func TestCategoryArchiveHonorsMaxItemsPerCycle(t *testing.T) {
 	}
 }
 
+// Refused items come back every cycle, longest idle first. They must not use
+// up max_items_per_cycle, or the items behind them are never archived.
+func TestCategoryArchiveRefusedItemsUseNoPlace(t *testing.T) {
+	x := newCategoryFixture(t)
+	x.maxItems = 1
+	x.write(t)
+	var refused []string
+	for _, name := range []string{"refused-a", "refused-b"} {
+		path := x.scratch(t, name, map[string]string{"README.md": name + "\n"})
+		if err := os.Symlink(filepath.Join(path, "README.md"), filepath.Join(x.work, "link-to-"+name)); err != nil {
+			t.Fatal(err)
+		}
+		backdate(t, path, 2*categoryIdleAge)
+		refused = append(refused, path)
+	}
+	eligible := x.scratch(t, "eligible", map[string]string{"README.md": "eligible\n"})
+	backdate(t, eligible, categoryIdleAge)
+
+	report := x.categories(t, false)
+	for _, path := range refused {
+		if item := categoryItem(t, report, path); item.Status != categoryRefused || !strings.Contains(strings.Join(item.Reasons, "\n"), "external dependents keep") {
+			t.Fatalf("%s: %+v, want refused by its external dependent", path, item)
+		}
+	}
+	if item := categoryItem(t, report, eligible); item.Status != categoryArchived {
+		t.Fatalf("eligible item held back by refused ones: %+v", item)
+	}
+}
+
 // limits.deep_size_max_entries bounds each category item on its own: a large
 // first sibling that exceeds it stays refused as partial, but no longer
 // exhausts a budget shared by the root, so a later small item is still
@@ -564,9 +593,18 @@ func TestCategoryArchiveSharesOneDependentIndex(t *testing.T) {
 	})
 	t.Run("index over its bound", func(t *testing.T) {
 		x, items := setup(t, "  dependent_index_max_entries: 5\n")
-		report := x.categories(t, true)
+		out, stderr, code := x.runAgents(t, "--format", "json", "archive", "--categories")
+		if code == ExitOK || !strings.Contains(stderr, "no category item could be archived") {
+			t.Fatalf("a run whose index refused every item passed as healthy: exit=%d stderr=%s", code, stderr)
+		}
+		var doc struct {
+			Data categoryArchiveReport `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(out), &doc); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
 		for _, path := range items {
-			item := categoryItem(t, report, path)
+			item := categoryItem(t, doc.Data, path)
 			if item.Status != categoryRefused || !strings.Contains(strings.Join(item.Reasons, "\n"), "dependent index of") {
 				t.Fatalf("%s not refused by an over-bound dependent index: %+v", path, item)
 			}

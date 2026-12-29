@@ -3,9 +3,12 @@
 package workspacearchive
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,16 +42,28 @@ type DependentIndex struct {
 	err      error
 }
 
+// Err reports why the index could not be completed; it then refuses every
+// tree.
+func (x *DependentIndex) Err() error { return x.err }
+
 // BuildDependentIndex walks every search root once, visiting at most limit
-// entries in total.
+// entries in total. A search root inside another one is walked only as its
+// own root, which reaches deeper than the outer walk would.
 func BuildDependentIndex(ctx context.Context, roots []string, limit int) *DependentIndex {
 	index := &DependentIndex{}
 	if len(roots) == 0 {
 		index.err = errors.New("external dependent scan requires at least one search root")
 		return index
 	}
-	visited := 0
+	walk := indexWalk{index: index, limit: limit, roots: make(map[string]bool, len(roots))}
+	unique := make([]string, 0, len(roots))
 	for _, root := range roots {
+		if root = filepath.Clean(root); !walk.roots[root] {
+			walk.roots[root] = true
+			unique = append(unique, root)
+		}
+	}
+	for _, root := range unique {
 		dir, err := openDirectory(root)
 		if err != nil {
 			if errors.Is(err, unix.ENOENT) {
@@ -59,7 +74,7 @@ func BuildDependentIndex(ctx context.Context, roots []string, limit int) *Depend
 		}
 		rootState, err := fstate(dir)
 		if err == nil {
-			err = index.walk(ctx, dir, root, rootState.id.Device, 0, &visited, limit)
+			err = walk.directory(ctx, dir, root, rootState.id.Device, 0)
 		}
 		dir.Close()
 		if err != nil {
@@ -70,19 +85,82 @@ func BuildDependentIndex(ctx context.Context, roots []string, limit int) *Depend
 	return index
 }
 
-func (x *DependentIndex) walk(ctx context.Context, dir *os.File, dirAbs string, device uint64, depth int, visited *int, limit int) error {
-	names, err := readNames(dir, limit)
+// indexWalk is the state one BuildDependentIndex call shares between roots.
+type indexWalk struct {
+	index   *DependentIndex
+	roots   map[string]bool
+	visited int
+	limit   int
+}
+
+// typedName is one directory entry with the file type its directory records.
+type typedName struct {
+	name string
+	kind uint32 // unix.S_IF*, or 0 when the filesystem does not say
+}
+
+// readTypedNames lists dir with file types, so that a walk need not stat
+// every regular file.
+func readTypedNames(dir *os.File, limit int) ([]typedName, error) {
+	if _, err := dir.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	const header = 19 // d_ino, d_off, d_reclen, d_type
+	var entries []typedName
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := unix.Getdents(int(dir.Fd()), buf)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read directory: %w", err)
+		}
+		if n == 0 {
+			return entries, nil
+		}
+		for rest := buf[:n]; len(rest) > 0; {
+			size := 0
+			if len(rest) > header {
+				size = int(binary.NativeEndian.Uint16(rest[16:]))
+			}
+			if size <= header || size > len(rest) {
+				return nil, errors.New("read directory: malformed entry")
+			}
+			name, _, _ := bytes.Cut(rest[header:size], []byte{0})
+			// DT_* is the S_IF* type shifted down by 12 bits.
+			kind := uint32(rest[18]) << 12
+			rest = rest[size:]
+			if string(name) == "." || string(name) == ".." {
+				continue
+			}
+			if entries = append(entries, typedName{string(name), kind}); len(entries) > limit {
+				return nil, fmt.Errorf("directory listing exceeds the %d-entry bound", limit)
+			}
+		}
+	}
+}
+
+func (w *indexWalk) directory(ctx context.Context, dir *os.File, dirAbs string, device uint64, depth int) error {
+	x := w.index
+	entries, err := readTypedNames(dir, w.limit)
 	if err != nil {
 		return err
 	}
 	fd := int(dir.Fd())
-	for _, name := range names {
+	isAlternatesDir := filepath.Base(dirAbs) == "info" && filepath.Base(filepath.Dir(dirAbs)) == "objects"
+	for _, entry := range entries {
+		name := entry.name
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		*visited++
-		if *visited > limit {
-			return fmt.Errorf("exceeded the %d-entry dependent index bound; raise limits.dependent_index_max_entries", limit)
+		w.visited++
+		if w.visited > w.limit {
+			return fmt.Errorf("exceeded the %d-entry dependent index bound; raise limits.dependent_index_max_entries", w.limit)
+		}
+		pointerFile := name == ".git" || isAlternatesDir && name == "alternates"
+		if entry.kind == unix.S_IFREG && !pointerFile || entry.kind == unix.S_IFDIR && depth+1 >= dependentDepth {
+			continue
 		}
 		path := filepath.Join(dirAbs, name)
 		st, err := statxAt(fd, name, 0)
@@ -111,15 +189,14 @@ func (x *DependentIndex) walk(ctx context.Context, dir *os.File, dirAbs string, 
 			}
 			x.pointers = append(x.pointers, record)
 		case unix.S_IFREG:
-			isAlternates := name == "alternates" && filepath.Base(dirAbs) == "info" && filepath.Base(filepath.Dir(dirAbs)) == "objects"
-			if name != ".git" && !isAlternates {
+			if !pointerFile {
 				continue
 			}
 			data, err := readSmall(dir, name)
 			if err != nil {
 				return fmt.Errorf("read %s: %w", path, err)
 			}
-			if isAlternates {
+			if name == "alternates" {
 				for _, target := range alternateTargets(data, filepath.Dir(dirAbs)) {
 					x.pointers = append(x.pointers, pointer{path: path, what: "alternates", target: target, reaches: []string{target}})
 				}
@@ -127,14 +204,14 @@ func (x *DependentIndex) walk(ctx context.Context, dir *os.File, dirAbs string, 
 				x.pointers = append(x.pointers, pointer{path: path, what: "gitdir", target: target, reaches: []string{target}})
 			}
 		case unix.S_IFDIR:
-			if depth+1 >= dependentDepth || st.id.Device != device {
+			if depth+1 >= dependentDepth || st.id.Device != device || w.roots[path] {
 				continue
 			}
 			child, err := openChild(dir, name, unix.O_RDONLY|unix.O_DIRECTORY)
 			if err != nil {
 				return err
 			}
-			err = x.walk(ctx, child, path, device, depth+1, visited, limit)
+			err = w.directory(ctx, child, path, device, depth+1)
 			child.Close()
 			if err != nil {
 				return err

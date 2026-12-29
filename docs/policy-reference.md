@@ -1082,9 +1082,10 @@ Creation refuses, leaving the source and destination untouched, when:
   cannot be examined also refuses. Archive category runs, and collections
   that bind category archives, instead walk the search roots once into a
   shared index of these pointers, bounded in total by
-  `limits.dependent_index_max_entries` (default 5000000; exceeding it refuses
-  every category item, never "no dependents"), and check each item against
-  that index. The index is a snapshot from the start of the run: a pointer
+  `limits.dependent_index_max_entries` (default 20000000; exceeding it refuses
+  every category item, never "no dependents", and the run ends with an error),
+  and check each item against that index. A search root inside another one is
+  walked once. The index is a snapshot from the start of the run: a pointer
   created after it is built is not seen by that run's archive or binding of
   the item. Live-process, Git, Gitmoot and service checks are still repeated
   immediately before each copy, quarantine move and expiry, and the next
@@ -1211,7 +1212,7 @@ Binding is full before the quarantine move and before expiry.
 | `idle` | Minimum age of the newest modification anywhere in the tree, measured by a bounded deep walk of that item alone (see below); for `omp_session_artifacts`, each file's own mtime. Use `Nd` or Go syntax. Defaults: `1d` for `versioned_work`, `14d` for `merged_worktrees`, `omp_sessions`, `omp_session_artifacts` and `gitmoot_job_logs`, `30d` otherwise. Shortest accepted: `1d` for `versioned_work`, `omp_sessions`, `omp_session_artifacts` and `gitmoot_job_logs`, `7d` for `merged_worktrees`, `14d` otherwise. |
 | `archive.directory`, `expect_mount_source`, `expect_fstype` | Same approval rules as `workspace_archives` destinations. The directory must also be outside every inventory root. |
 | `local_retention` | `none`, `30d` (default) or `90d`, measured from archive creation. `none` proposes quarantine as soon as the verified archive binds the local tree. The quarantine retention (`retention.archived`, or `retention.default` while it is unset) still applies before deletion, and deletion still re-binds the quarantined copy. |
-| `max_items_per_cycle` | Default 20, at most 200. Extra candidates are `deferred`, oldest first. For `omp_session_artifacts` it counts batches (session folders). |
+| `max_items_per_cycle` | Default 20, at most 200. Extra candidates are `deferred`, oldest first; a refused item uses no place. For `omp_session_artifacts` it counts batches (session folders). |
 | `max_bytes_per_item` | Default 10 GiB. Larger or unmeasured trees are refused. For `omp_session_artifacts` it bounds one batch: files beyond it wait for a later cycle, and a single larger file is refused. |
 | `max_files_per_batch` | `omp_session_artifacts` only. Default 5000, at most 50000: the most files one session folder's batch archives in a cycle; the rest wait for a later cycle. |
 
