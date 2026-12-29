@@ -65,6 +65,14 @@ func seedOldDeleted(t *testing.T, e *Engine, cleanupID, actionID, source string)
 	return item
 }
 
+// tidyAll runs one unbounded-enough pass, as expiry does after its deletions.
+func tidyAll(t *testing.T, e *Engine) {
+	t.Helper()
+	if report := e.TidyDeletedReceipts(context.Background(), "", 100); report.Failed != 0 || report.More {
+		t.Fatalf("tidy report = %+v", report)
+	}
+}
+
 func TestDeleteRemovesReceiptDirectoryAndEmptyBatch(t *testing.T) {
 	e, root, clock := fixtureEngine(t)
 	ctx := context.Background()
@@ -91,6 +99,7 @@ func TestDeleteRemovesReceiptDirectoryAndEmptyBatch(t *testing.T) {
 	if err != nil || item1.State != core.CleanupDeleted {
 		t.Fatalf("delete item1: %+v %v", item1.State, err)
 	}
+	tidyAll(t, e)
 	receipt1 := filepath.Dir(item1.Destination)
 	batchDir := filepath.Dir(receipt1)
 	if _, err := os.Lstat(receipt1); !os.IsNotExist(err) {
@@ -105,6 +114,7 @@ func TestDeleteRemovesReceiptDirectoryAndEmptyBatch(t *testing.T) {
 	if err != nil || item2.State != core.CleanupDeleted {
 		t.Fatalf("delete item2: %+v %v", item2.State, err)
 	}
+	tidyAll(t, e)
 	receipt2 := filepath.Dir(item2.Destination)
 	if _, err := os.Lstat(receipt2); !os.IsNotExist(err) {
 		t.Fatalf("receipt2 still exists after delete: %v", err)
@@ -126,6 +136,7 @@ func TestSettleAbsentRemovesReceiptDirectoryAfterCommit(t *testing.T) {
 	if err != nil || item.State != core.CleanupDeleted {
 		t.Fatalf("settleAbsent delete: %+v %v", item.State, err)
 	}
+	tidyAll(t, e)
 	receiptDir := filepath.Dir(item.Destination)
 	batchDir := filepath.Dir(receiptDir)
 	if _, err := os.Lstat(receiptDir); !os.IsNotExist(err) {
@@ -171,6 +182,7 @@ func TestDeleteArtifactRemovesReceiptDirectoryAndEmptyBatch(t *testing.T) {
 	if err != nil || item.State != core.CleanupDeleted {
 		t.Fatalf("delete artifact: %+v %v", item.State, err)
 	}
+	tidyAll(t, e)
 	receiptDir := filepath.Dir(item.Destination)
 	batchDir := filepath.Dir(receiptDir)
 	if _, err := os.Lstat(receiptDir); !os.IsNotExist(err) {
@@ -235,6 +247,27 @@ func TestTidyDeletedReceiptsRemovesOldLeftoversAndRespectsBound(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(e.QuarantineDir, batch)); !os.IsNotExist(err) {
 			t.Fatalf("batch dir %s still exists: %v", batch, err)
 		}
+	}
+}
+
+// Folders that are kept must not use up the bound, or a pass that meets them
+// first would never get past them.
+func TestTidyKeptReceiptsDoNotUseUpTheBound(t *testing.T) {
+	e, root, _ := fixtureEngine(t)
+	for i := range 6 {
+		item := seedOldDeleted(t, e, "cleanup-mixed", fmt.Sprintf("act-%d", i), filepath.Join(root, fmt.Sprintf("mixed-%d", i)))
+		if i < 4 {
+			if err := os.WriteFile(filepath.Join(filepath.Dir(item.Destination), "extra"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for range 2 {
+		e.TidyDeletedReceipts(context.Background(), "", 1)
+	}
+	left, err := os.ReadDir(filepath.Join(e.QuarantineDir, "cleanup-mixed"))
+	if err != nil || len(left) != 4 {
+		t.Fatalf("%d folders left, want the 4 with an extra file: %v", len(left), err)
 	}
 }
 
@@ -438,11 +471,12 @@ func TestTidyCrashBeforeRowCommitStillSettlesAsDeleted(t *testing.T) {
 		t.Fatalf("deletion marker was removed before row commit: %v", err)
 	}
 
-	// Next expiry settles via settleAbsent, commits CleanupDeleted, and removes the receipt dir.
+	// Next expiry settles via settleAbsent, commits CleanupDeleted, and the pass removes the receipt dir.
 	item, err := e.Delete(ctx, item)
 	if err != nil || item.State != core.CleanupDeleted {
 		t.Fatalf("settleAbsent delete: %+v %v", item.State, err)
 	}
+	tidyAll(t, e)
 	if _, err := os.Lstat(receiptDir); !os.IsNotExist(err) {
 		t.Fatalf("receiptDir still exists after settleAbsent commit: %v", err)
 	}

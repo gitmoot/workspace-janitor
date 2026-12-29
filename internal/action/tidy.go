@@ -2,13 +2,10 @@ package action
 
 import (
 	"context"
-	"fmt"
-
-	"github.com/gitmoot/workspace-janitor/internal/core"
 )
 
 // DefaultTidyLimit bounds how many deleted receipt directories one expiry
-// pass inspects, so catching up on a large backlog does not stall a cycle.
+// pass removes, so catching up on a large backlog does not stall a cycle.
 const DefaultTidyLimit = 50000
 
 // maxTidyWarnings caps the warnings kept in one TidyReport so a large
@@ -43,20 +40,10 @@ func (r *TidyReport) addWarning(msg string) {
 // and deleting only) for rows already committed as CleanupDeleted, and then
 // removes empty cleanup-<id> directories. When cleanupID is empty it scans
 // QuarantineDir one cleanup batch at a time without loading all rows at
-// once, stopping after limit deleted receipt directories.
+// once, stopping after limit removed receipt directories.
 func (e *Engine) TidyDeletedReceipts(ctx context.Context, cleanupID string, limit int) TidyReport {
 	if limit <= 0 {
 		limit = DefaultTidyLimit
 	}
 	return tidyDeletedReceipts(ctx, e, cleanupID, limit)
-}
-
-// tidyDeletedReceipt removes the receipt directory of one item whose row has
-// already been committed as CleanupDeleted, then its cleanup-<id> directory
-// if empty. It never touches any other state.
-func (e *Engine) tidyDeletedReceipt(item core.CleanupItem) error {
-	if item.State != core.CleanupDeleted {
-		return fmt.Errorf("refusing to tidy receipt in state %s", item.State)
-	}
-	return tidyDeletedReceiptDir(e.QuarantineDir, item)
 }

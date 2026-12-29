@@ -37,62 +37,6 @@ func receiptRelativeParts(root string, item core.CleanupItem) error {
 	return nil
 }
 
-// tidyDeletedReceiptDir removes the verified manifest.json and deleting
-// regular files of one deleted receipt, then its receipt directory, then its
-// cleanup-<id> parent if empty. Every directory component is opened with
-// O_NOFOLLOW on the same filesystem as quarantineDir.
-func tidyDeletedReceiptDir(quarantineDir string, item core.CleanupItem) error {
-	if item.State != core.CleanupDeleted {
-		return fmt.Errorf("refusing to tidy receipt in state %s", item.State)
-	}
-	if quarantineDir == "" {
-		return errors.New("quarantine directory is not configured")
-	}
-	root, err := filepath.Abs(quarantineDir)
-	if err != nil {
-		return err
-	}
-	root = filepath.Clean(root)
-	if err := receiptRelativeParts(root, item); err != nil {
-		return err
-	}
-	rootFD, err := openExistingDirNoSymlinks(root)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) || errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	defer unix.Close(rootFD)
-	var rootStat unix.Stat_t
-	if err := unix.Fstat(rootFD, &rootStat); err != nil {
-		return err
-	}
-	cleanupFD, err := unix.Openat(rootFD, item.CleanupID, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil
-		}
-		return fmt.Errorf("open cleanup directory %s without symlinks: %w", item.CleanupID, err)
-	}
-	var cleanupStat unix.Stat_t
-	if err := unix.Fstat(cleanupFD, &cleanupStat); err != nil {
-		unix.Close(cleanupFD)
-		return err
-	}
-	if cleanupStat.Dev != rootStat.Dev {
-		unix.Close(cleanupFD)
-		return fmt.Errorf("cleanup directory %s crossed filesystem boundary", item.CleanupID)
-	}
-	_, tidyErr := tidyReceiptAt(cleanupFD, uint64(cleanupStat.Dev), item.CleanupID, item.ActionID)
-	unix.Close(cleanupFD)
-	if tidyErr != nil {
-		return tidyErr
-	}
-	_, err = removeEmptyDirAt(rootFD, item.CleanupID)
-	return err
-}
-
 // tidyReceiptAt removes one receipt directory opened through cleanupFD with
 // O_NOFOLLOW. It inspects every entry first: if anything other than regular
 // files named manifest.json or deleting is present, it leaves the entire
@@ -218,7 +162,7 @@ func tidyDeletedReceipts(ctx context.Context, e *Engine, onlyCleanupID string, l
 			report.More = true
 			return false
 		}
-		if report.Checked >= limit {
+		if report.Removed >= limit {
 			report.More = true
 			return false
 		}
@@ -276,8 +220,8 @@ func tidyDeletedReceipts(ctx context.Context, e *Engine, onlyCleanupID string, l
 			if err != nil && err != io.EOF {
 				report.Failed++
 				report.addWarning(fmt.Sprintf("%s: read cleanup directory: %v", cleanupName, err))
-				hitLimit = true // do not attempt rmdir after a read error
-				break
+				cleanupFile.Close()
+				return true
 			}
 			for _, actionName := range names {
 				if ctx.Err() != nil {
@@ -289,7 +233,8 @@ func tidyDeletedReceipts(ctx context.Context, e *Engine, onlyCleanupID string, l
 				if !ok {
 					continue
 				}
-				if report.Checked >= limit {
+				// Kept folders do not count, or they would fill every pass.
+				if report.Removed >= limit {
 					report.More = true
 					hitLimit = true
 					break

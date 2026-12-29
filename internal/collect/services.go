@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 	"github.com/gitmoot/workspace-janitor/internal/config"
@@ -1494,52 +1495,44 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 		}
 		program, rest := usage[1], usage[2]
 		considerExpanded(program, dotted)
-		// The brackets may still be part of a file name: keep the literal
-		// with the whole rest of the line (#403).
-		if paths, ok := expandPathname(program); ok {
-			for _, path := range paths {
-				emit(path + rest)
+		// The text does not say where a name with spaces or brackets ends, so
+		// a name is read up to every later word end. literals does that where
+		// brackets follow: there they are part of the name, not a pattern.
+		literals := func(head, tail string) {
+			if paths, ok := expandPathname(head); ok {
+				for _, path := range paths {
+					for _, word := range wordSpans(tail) {
+						emit(path + tail[:word[1]])
+					}
+				}
 			}
 		}
-		for _, tok := range usageToken.FindAllStringSubmatchIndex(rest, -1) {
-			if tok[2] < 0 {
-				// Separate operand outside brackets (#402). A path may hold
-				// spaces, so it is also read up to the next option.
-				word := rest[tok[0]:tok[1]]
-				considerExpanded(word, dotted)
-				tail, _, _ := strings.Cut(rest[tok[0]:], "[")
-				if tail = strings.TrimSpace(tail); tail != word && strings.ContainsAny(word, "/~") {
-					considerExpanded(tail, dotted)
-				}
-				continue
+		literals(program, rest)
+		for _, part := range usagePart.FindAllStringSubmatchIndex(rest, -1) {
+			start, end, option := part[0], part[1], part[2] >= 0
+			if option {
+				start, end = part[2], part[3]
 			}
-			opt := strings.TrimSpace(rest[tok[2]:tok[3]])
-			// A value after "=" may hold spaces; read the whole option first.
-			hasEq := strings.Contains(opt, "=")
-			if hasEq {
-				considerExpanded(opt, dotted)
-			}
-			// Walk word starts once: each word is read as usual, and from
-			// each path start the rest of the option is read too so a value
-			// with spaces after an alias or second flag is not cut up (#404).
-			for i := 0; i < len(opt); {
-				for i < len(opt) && (opt[i] == ' ' || opt[i] == '\t') {
-					i++
-				}
-				if i == len(opt) {
-					break
-				}
-				start := i
-				for i < len(opt) && opt[i] != ' ' && opt[i] != '\t' {
-					i++
-				}
-				field := opt[start:i]
-				if field == opt && hasEq {
+			text := rest[start:end]
+			words := wordSpans(text)
+			for i, word := range words {
+				field := text[word[0]:word[1]]
+				considerExpanded(field, dotted)
+				// "~ approx" is two words: no user name holds a space.
+				if !strings.HasPrefix(field, "/") && !strings.Contains(field, "=") && !hasFileScheme(field) &&
+					!(strings.HasPrefix(field, "~") && strings.Contains(field, "/")) {
 					continue
 				}
-				considerExpanded(field, dotted)
-				if tail := opt[start:]; tail != field && (strings.HasPrefix(field, "/") || (strings.HasPrefix(field, "~") && strings.Contains(field, "/")) || hasFileScheme(field)) {
-					considerExpanded(tail, dotted)
+				for _, last := range words[i+1:] {
+					considerExpanded(text[word[0]:last[1]], dotted)
+				}
+				if !option {
+					_, value, ok := strings.Cut(field, "=")
+					if !ok {
+						value = field
+					}
+					nameEnd := words[len(words)-1][1]
+					literals(text[word[1]-len(value):nameEnd], rest[start+nameEnd:])
 				}
 			}
 		}
@@ -1657,10 +1650,31 @@ var (
 	// with = (such as --out=/x/y), all without glob or brace characters;
 	// a relative word holding / (/data/Run [-a] x/in.json) stays unresolved.
 	usageLine = regexp.MustCompile(`^(.*?)(\s+\[-[-A-Za-z0-9][^\[\]*?{}]*\](?:\s+(?:\[-[-A-Za-z0-9][^\[\]*?{}]*\]|[/~][^\s\[\]*?{}]*|-[^/\s~\[\]*?{}]*=[^\s\[\]*?{}]*|[^/\s~\[\]*?{}]+))*\s*)$`)
-	// usageToken matches one bracketed option (capturing its body) or one
-	// separate operand word in the rest of a usage line.
-	usageToken = regexp.MustCompile(`\[(-[^\]]*)\]|[^\s\[\]]+`)
+	// usagePart matches one bracketed option (capturing its body) or the
+	// operands between two options in the rest of a usage line.
+	usagePart = regexp.MustCompile(`\[([^\]]*)\]|[^\[\]]+`)
 )
+
+// wordSpans returns the start and end of each word of s, split at the same
+// white space as strings.Fields.
+func wordSpans(s string) [][2]int {
+	var spans [][2]int
+	start := -1
+	for i, r := range s {
+		if !unicode.IsSpace(r) {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			spans = append(spans, [2]int{start, i})
+			start = -1
+		}
+	}
+	if start >= 0 {
+		spans = append(spans, [2]int{start, len(s)})
+	}
+	return spans
+}
 
 // pythonProgram matches a Python call up to the opening quote of the program
 // it takes as its -c argument. Python must be the command itself: after

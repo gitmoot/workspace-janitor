@@ -1035,6 +1035,15 @@ func TestInlineProgramBacktickUsageText(t *testing.T) {
 		"/opt/run.sh [-a] /x/my y [--b]":               {"/opt/run.sh", "/x/my y"},
 		"/opt/run.sh [-a] --out=/x/my y":               {"/opt/run.sh", "/x/my y"},
 		"/opt/run.sh [-a] ~/my y":                      {"/opt/run.sh", "/opt/my y"},
+		"/opt/run.sh [-a] /x/my y FILE":                {"/opt/run.sh", "/x/my y"},
+		"/opt/run.sh [-a] /x/my y /z/q":                {"/opt/run.sh", "/x/my y", "/z/q"},
+		"/opt/run.sh [-a] /x/my y --out=/z/q":          {"/opt/run.sh", "/x/my y", "/z/q"},
+		"/opt/run.sh [-a] /x/Run [-b] y":               {"/opt/run.sh", "/x/Run", "/x/Run [-b]"},
+		"/opt/run.sh [-a] --out=/x/Run [-b]":           {"/opt/run.sh", "/x/Run", "/x/Run [-b]"},
+		"/opt/run.sh [--in /x/my y --out /z]":          {"/opt/run.sh", "/x/my y", "/z"},
+		"/opt/run.sh [--file\u00a0/x/y]":               {"/opt/run.sh", "/x/y"},
+		"/data/Run [-a] x":                             {"/data/Run", "/data/Run [-a]", "/data/Run [-a] x"},
+		"/data/Run [-a] FILE [-b]":                     {"/data/Run", "/data/Run [-a]"},
 		"/opt/run.sh [--file=/x/y]":                    {"/opt/run.sh", "/x/y"},
 		"/opt/run.sh [--file=/x/my y]":                 {"/opt/run.sh", "/x/my y"},
 		"/opt/run.sh [--file F]":                       {"/opt/run.sh"},
@@ -1090,6 +1099,48 @@ func TestInlineProgramBacktickUsageText(t *testing.T) {
 		for _, path := range want {
 			if !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == path }) {
 				t.Errorf("%s: %s is not protected: %+v", span, path, refs)
+			}
+		}
+	}
+}
+
+// Wherever a path stands in usage text, and whatever follows it, it is found
+// or the line stays unresolved: a silent miss would let it be removed.
+func TestInlineProgramUsageTextNeverMissesAPath(t *testing.T) {
+	paths := []string{"/x/a", "/x/my b", "/x/c d e", "/x/Run [-q]", "/x/f=g"}
+	words := []string{"FILE", "-v", ">", "--n=1", "|", "~", "a=b", "[-z]", "[--k V]"}
+	rng := rand.New(rand.NewPCG(406, 1))
+	for range 500 {
+		span := "/opt/my tool [-a]"
+		want := []string{"/opt/my tool"}
+		for range 1 + rng.IntN(6) {
+			path := paths[rng.IntN(len(paths))]
+			switch form := rng.IntN(6); {
+			case form == 0:
+				span += " " + path
+			case form == 1:
+				span += " --out=" + path
+			case form == 2 && !strings.Contains(path, "["):
+				span += " [--in " + path + " -v]"
+			case form == 3 && !strings.Contains(path, "["):
+				span += " [-i | --in=" + path + "]"
+			default:
+				span += " " + words[rng.IntN(len(words))]
+				continue
+			}
+			want = append(want, path)
+		}
+		cmd := "python3 -c '\n\"\"\"Usage: `" + span + "`.\"\"\"\n'"
+		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(unresolved) != 0 {
+			continue
+		}
+		for _, path := range want {
+			if !slices.ContainsFunc(refs, func(ref Reference) bool { return ref.Path == path }) {
+				t.Errorf("%s: %s is neither protected nor reported", span, path)
 			}
 		}
 	}
