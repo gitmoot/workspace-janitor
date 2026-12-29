@@ -12,7 +12,10 @@ import (
 	"github.com/gitmoot/workspace-janitor/internal/core"
 )
 
-const maxManifestBytes = 4 << 20
+const (
+	maxManifestBytes    = 4 << 20
+	receiptManifestName = "manifest.json"
+)
 
 // ensureManifest makes a prepared journal row recoverable even if the process
 // stopped after committing the row but before installing its manifest. The
@@ -31,7 +34,7 @@ func ensureManifest(item core.CleanupItem) error {
 		return errors.New("receipt manifest exceeds size bound")
 	}
 	base := filepath.Dir(item.Destination)
-	path := filepath.Join(base, "manifest.json")
+	path := filepath.Join(base, receiptManifestName)
 	if err := matchesManifest(path, body); err == nil {
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {

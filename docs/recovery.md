@@ -89,6 +89,12 @@ marker on the next expiry. A `superseded_by_original` receipt, like
 path. Superseded items do not fail `janitor cycle`; any other expiry refusal
 still does.
 
+Once an item is recorded as `deleted`, expiry removes its receipt directory;
+the database keeps the row. Each expiry also removes up to 50,000 directories
+that earlier releases left behind. A directory that holds anything besides
+`manifest.json` and the removal marker is left unchanged and reported as a
+warning.
+
 An `identity_changed` refusal after upgrading can also mean that an older
 receipt used a different fingerprint format; it is not proof of replacement.
 Janitor recognizes the pre-Git-activity format only when the saved digest
