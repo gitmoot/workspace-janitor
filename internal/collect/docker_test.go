@@ -652,6 +652,25 @@ func TestDockerComposeCommaSplitsOnlyWhenCertain(t *testing.T) {
 			t.Fatalf("paths = %q, err = %v", paths, err)
 		}
 	})
+	t.Run("in a directory closed to scans", func(t *testing.T) {
+		// Not looked up, even where the entry exists: the other reading
+		// stays inside the closed directory. A split outside it is still
+		// checked.
+		closed := filepath.Join(base, "closed")
+		mkdirs(t, filepath.Join(closed, "exists,"))
+		symlink(t, closed, filepath.Join(base, "door"))
+		guard := noentry.New([]string{closed})
+		for _, dir := range []string{closed, filepath.Join(closed, "deeper"), filepath.Join(base, "door")} {
+			first := filepath.Join(dir, "exists")
+			if paths, err := composePaths(first+","+next, guard); err != nil || !slices.Equal(paths, []string{first, next}) {
+				t.Errorf("%s: paths = %q, err = %v", first, paths, err)
+			}
+		}
+		inside, open := filepath.Join(closed, "a.yml"), filepath.Join(base, "subdir")
+		if paths, err := composePaths(strings.Join([]string{inside, open, next}, ","), guard); err == nil || !slices.Equal(paths, []string{inside, open, next}) {
+			t.Errorf("open split after a closed one: paths = %q, err = %v", paths, err)
+		}
+	})
 	t.Run("a directory that cannot be resolved", func(t *testing.T) {
 		// The path itself cannot be resolved either, which alone leaves
 		// the evidence incomplete; the split is not certain.

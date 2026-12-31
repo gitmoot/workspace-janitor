@@ -1015,7 +1015,9 @@ destinations may not lie in one, also not through a symlink.
 - **Services:** systemd units, cron files, PM2 dumps, configuration files and
   pipelines that lie in one, or are links into one, are not read; the report
   records each as unread. A reference that names a path in one is kept as
-  written and not resolved.
+  written and not resolved. A comma after such a path in a Compose label
+  separates two paths, unless the next part is not absolute; whether the comma
+  belongs to a file name is not looked up there.
 - **Cache trims:** `path` and `path_glob` may not overlap one. A trim that still
   meets one at run time is refused, in the emergency run too.
 - **Archives, sessions and scratch:** a unit that is, contains or keeps its Git
