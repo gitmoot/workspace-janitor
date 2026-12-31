@@ -11,8 +11,8 @@ import (
 	"sort"
 	"syscall"
 
-	"github.com/gitmoot/workspace-janitor/internal/collect"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 )
 
 // ReclaimEstimate counts blocks that would become unreferenced after deleting
@@ -38,7 +38,7 @@ type inodeUse struct {
 //
 // A directory noEntry holds is never opened: meeting one is an incomplete
 // traversal, so there is no estimate.
-func EstimateReclaim(ctx context.Context, entries []core.Entry, maxEntries int, noEntry collect.NoEntry) (ReclaimEstimate, error) {
+func EstimateReclaim(ctx context.Context, entries []core.Entry, maxEntries int, noEntry noentry.Guard) (ReclaimEstimate, error) {
 	if maxEntries <= 0 {
 		return ReclaimEstimate{}, fmt.Errorf("estimate entry limit must be positive")
 	}

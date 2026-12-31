@@ -147,12 +147,20 @@ func collectGit(ctx context.Context, opts *Options, entries []core.Entry, now ti
 		if opts.noEntry.Holds(entry.Path, entry.FilesystemID) {
 			continue
 		}
-		marker, kind, err := gitMarker(entry.Path)
-		if (err != nil || kind != gitMarkerNone) && opts.noEntry.Below(entry.Path) {
+		// Asked before gitMarker, which stats a gitdir pointer's target.
+		held := opts.noEntry.LeadsGit(entry.Path)
+		var marker string
+		var kind gitMarkerKind
+		var err error
+		if !held {
+			marker, kind, err = gitMarker(entry.Path)
+		}
+		if held || (err != nil || kind != gitMarkerNone) && opts.noEntry.Below(entry.Path) {
 			// git status lists untracked directories and cannot be told to
-			// stay out of one. The gap is this entry's alone.
+			// stay out of one, and Git reads its history wherever the
+			// checkout points. The gap is this entry's alone.
 			report.Visited++
-			detail := "Git was not asked: the checkout contains a directory that protect.never_enter keeps every scan out of"
+			detail := "Git was not asked: the checkout contains, or keeps its history in, a directory that protect.never_enter keeps every scan out of"
 			entry.Git = &core.GitState{RepoRoot: entry.Path, Degraded: true, DegradedReason: detail}
 			addUnknown(entry, core.SourceGit, core.ProtectPolicyProtected, "git_not_inspected", detail, now)
 			continue

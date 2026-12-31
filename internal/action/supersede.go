@@ -138,6 +138,11 @@ func (e *Engine) supersedingOriginal(ctx context.Context, item core.CleanupItem)
 			return nil
 		}
 	}
+	if policy := e.Collect.WorktreePolicy; policy != nil {
+		if guard := policy.Protect.Guard(); guard.Overlaps(item.Source) || guard.Leads(item.Source) {
+			return nil
+		}
+	}
 	if _, err := os.Lstat(item.Source); err != nil {
 		return nil
 	}

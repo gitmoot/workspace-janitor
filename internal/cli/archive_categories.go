@@ -17,6 +17,7 @@ import (
 	"github.com/gitmoot/workspace-janitor/internal/collect"
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 	"github.com/gitmoot/workspace-janitor/internal/output"
 	"github.com/gitmoot/workspace-janitor/internal/plan"
 	"github.com/gitmoot/workspace-janitor/internal/safety"
@@ -140,7 +141,7 @@ func activeCategoryRule(policy config.Policy, record store.CategoryArchive) (con
 	// A version that became one of the newest after it was archived keeps
 	// no quarantine or expiry authority.
 	if category.Kind == config.CategoryVersionedWork {
-		if reason := versionedRetention(category, record.Path); reason != "" {
+		if reason := versionedRetention(category, record.Path, policy.Protect.Guard()); reason != "" {
 			return config.WorkspaceArchiveRule{}, reason
 		}
 	}
@@ -297,6 +298,7 @@ func categorySpecs(policy config.Policy, releases bool) ([]collect.RootSpec, err
 			specs = append(specs, spec)
 		}
 	}
+	noEntry := policy.Protect.Guard()
 	for _, root := range roots {
 		for _, configured := range policy.Roots {
 			if configured.Path != root {
@@ -308,6 +310,9 @@ func categorySpecs(policy config.Policy, releases bool) ([]collect.RootSpec, err
 				add(spec)
 				continue
 			}
+			if noEntry.Leads(root) {
+				return nil, fmt.Errorf("list OMP session projects of %s: %s", root, noentry.Reason)
+			}
 			projects, err := os.ReadDir(root)
 			if err != nil {
 				return nil, fmt.Errorf("list OMP session projects: %w", err)
@@ -318,9 +323,10 @@ func categorySpecs(policy config.Policy, releases bool) ([]collect.RootSpec, err
 			for _, project := range projects {
 				// Only real project directories hold sessions; a symlink is
 				// never followed into another tree.
-				if project.IsDir() && !strings.HasPrefix(project.Name(), ".") {
+				path := filepath.Join(root, project.Name())
+				if project.IsDir() && !strings.HasPrefix(project.Name(), ".") && !noEntry.Leads(path) {
 					sessions := spec
-					sessions.Path = filepath.Join(root, project.Name())
+					sessions.Path = path
 					add(sessions)
 				}
 			}
@@ -409,9 +415,12 @@ func categoryRefusals(policy config.Policy, category config.WorkspaceArchiveCate
 // presentVersions lists the distinct versions of the directories directly
 // inside a versioned_work category's roots right now. Any directory counts,
 // so a Git checkout of a newer version also protects older plain folders.
-func presentVersions(category config.WorkspaceArchiveCategory) (map[int64]bool, error) {
+func presentVersions(category config.WorkspaceArchiveCategory, noEntry noentry.Guard) (map[int64]bool, error) {
 	seen := map[int64]bool{}
 	for _, root := range category.Roots {
+		if noEntry.Leads(root) {
+			return nil, fmt.Errorf("%s: %s", root, noentry.Reason)
+		}
 		entries, err := os.ReadDir(root)
 		if err != nil {
 			return nil, err
@@ -430,12 +439,12 @@ func presentVersions(category config.WorkspaceArchiveCategory) (map[int64]bool, 
 
 // versionedRetention reports why a versioned_work path must stay local now,
 // or "" when it may be archived or expire.
-func versionedRetention(category config.WorkspaceArchiveCategory, path string) string {
+func versionedRetention(category config.WorkspaceArchiveCategory, path string, noEntry noentry.Guard) string {
 	version, ok := category.Version(filepath.Base(path))
 	if !ok {
 		return "its name no longer matches the category pattern"
 	}
-	present, err := presentVersions(category)
+	present, err := presentVersions(category, noEntry)
 	if err != nil {
 		return fmt.Sprintf("current versions could not be listed: %v", err)
 	}
@@ -655,7 +664,7 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 			continue
 		}
 		if category.Kind == config.CategoryVersionedWork {
-			if reason := versionedRetention(*category, entry.Path); reason != "" {
+			if reason := versionedRetention(*category, entry.Path, policy.Protect.Guard()); reason != "" {
 				item.Reasons = []string{reason}
 				report.Items = append(report.Items, item)
 				continue

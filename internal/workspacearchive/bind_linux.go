@@ -46,6 +46,9 @@ func Bind(ctx context.Context, rule config.WorkspaceArchiveRule, scope Scope, lo
 	if rule.Path != localPath {
 		paths = append(paths, original...)
 	}
+	if err := scope.closed(paths...); err != nil {
+		return nil, err
+	}
 	for _, path := range paths {
 		if core.PathsOverlap(path, rule.Archive.Directory) {
 			return nil, errors.New("archive directory must be outside the archived workspace")
@@ -77,7 +80,7 @@ func Bind(ctx context.Context, rule config.WorkspaceArchiveRule, scope Scope, lo
 	defer local.Close()
 	// One member beyond the manifest is already a difference, so the
 	// manifest's own size bounds the walk.
-	walk, err := scanTree(ctx, local, localPath, scope.SensitiveNames, len(m.Members), full, true, scope.PublishedNameMatches)
+	walk, err := scanTree(ctx, local, localPath, scope.SensitiveNames, len(m.Members), full, true, scope.PublishedNameMatches, scope.NoEntry)
 	if err != nil {
 		return nil, fmt.Errorf("local tree cannot be matched to its archive; local changes would be lost: %w", err)
 	}
@@ -173,6 +176,9 @@ func verifyCompanion(ctx context.Context, rule config.WorkspaceArchiveRule, scop
 	}
 	if rule.Companion == "" {
 		return errors.New("the workspace archive rule binds no companion")
+	}
+	if err := scope.closed(path, rule.Companion); err != nil {
+		return err
 	}
 	for _, name := range []string{path, rule.Companion} {
 		if core.PathsOverlap(name, rule.Archive.Directory) {

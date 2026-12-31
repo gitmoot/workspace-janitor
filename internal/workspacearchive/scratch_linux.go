@@ -18,6 +18,7 @@ import (
 
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 )
@@ -28,10 +29,16 @@ type ScratchDir struct {
 	path string
 	dir  *os.File
 	st   state
+	// noEntry holds directories no observation may open.
+	noEntry noentry.Guard
 }
 
-// OpenScratch opens path without following symlinks on the way.
-func OpenScratch(path string) (*ScratchDir, error) {
+// OpenScratch opens path without following symlinks on the way. Nothing
+// noEntry holds is opened, now or by the returned directory.
+func OpenScratch(path string, noEntry noentry.Guard) (*ScratchDir, error) {
+	if noEntry.Leads(path) {
+		return nil, fmt.Errorf("scratch directory %s: %s", path, noentry.Reason)
+	}
 	dir, err := openDirectory(path)
 	if err != nil {
 		return nil, fmt.Errorf("scratch directory: %w", err)
@@ -41,7 +48,7 @@ func OpenScratch(path string) (*ScratchDir, error) {
 		dir.Close()
 		return nil, err
 	}
-	return &ScratchDir{path: path, dir: dir, st: st}, nil
+	return &ScratchDir{path: path, dir: dir, st: st, noEntry: noEntry}, nil
 }
 
 // Close releases the directory descriptor.
@@ -65,7 +72,7 @@ func (s *ScratchDir) Observe(ctx context.Context, name string, patterns []string
 	if limit <= 0 {
 		limit = defaultMaxEntries
 	}
-	w := &walker{ctx: ctx, source: s.path, rootState: s.st, patterns: patterns, max: limit, screen: true}
+	w := &walker{ctx: ctx, source: s.path, rootState: s.st, patterns: patterns, max: limit, screen: true, noEntry: s.noEntry}
 	if err := w.visit(s.dir, ".", name, 0); err != nil {
 		return entry, err
 	}

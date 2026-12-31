@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gitmoot/workspace-janitor/internal/action"
-	"github.com/gitmoot/workspace-janitor/internal/collect"
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
 	"github.com/gitmoot/workspace-janitor/internal/plan"

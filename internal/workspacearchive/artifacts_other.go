@@ -6,6 +6,7 @@ import (
 	"context"
 
 	"github.com/gitmoot/workspace-janitor/internal/config"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 )
 
 type artifactState struct{}
@@ -13,7 +14,7 @@ type artifactState struct{}
 // ArtifactRoot is unavailable off Linux.
 type ArtifactRoot struct{}
 
-func OpenArtifactRoot(string) (*ArtifactRoot, error) { return nil, errUnsupported }
+func OpenArtifactRoot(string, noentry.Guard) (*ArtifactRoot, error) { return nil, errUnsupported }
 
 func (r *ArtifactRoot) Close() {}
 

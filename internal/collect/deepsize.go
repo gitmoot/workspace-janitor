@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 )
 
 // collectDeepSize computes recursive sizes for directory entries.
@@ -44,7 +45,7 @@ func collectDeepSize(ctx context.Context, opts *Options, entries []core.Entry, n
 		}
 		if opts.noEntry.Holds(entry.Path, entry.FilesystemID) {
 			entry.SizeIsLowerBound = true
-			addEvidence(entry, core.Evidence{Source: core.SourceFilesystem, Signal: "deep_size_skipped", Detail: neverEntered, ObservedAt: now})
+			addEvidence(entry, core.Evidence{Source: core.SourceFilesystem, Signal: "deep_size_skipped", Detail: noentry.Reason, ObservedAt: now})
 			continue
 		}
 		if opts.DeepSizePerEntry && strings.HasPrefix(filepath.Base(entry.Path), ".") {
@@ -169,7 +170,7 @@ type sizeSum struct {
 	device          uint64
 	maxDepth        int
 	budget          int
-	noEntry         NoEntry
+	noEntry         noentry.Guard
 
 	bytes   int64
 	visited int
@@ -286,7 +287,7 @@ func (s *sizeSum) walkIn(ctx context.Context, dir string, depth int, gitDir stri
 		stat := statOf(info)
 		if info.IsDir() && s.noEntry.Holds(path, core.FilesystemID{Device: stat.Device, Inode: stat.Inode}) {
 			s.limited = true
-			s.note(neverEntered)
+			s.note(noentry.Reason)
 			continue
 		}
 		inGit := gitDir

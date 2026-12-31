@@ -22,6 +22,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 	"gopkg.in/yaml.v3"
 )
 
@@ -1072,7 +1073,7 @@ type stagehandPrefixes struct {
 	observed []string
 	// seen caches each prefix's verdict: "" proven, else why not.
 	seen    map[string]string
-	noEntry NoEntry
+	noEntry noentry.Guard
 }
 
 func newStagehandPrefixes(ctx context.Context, opts *Options) *stagehandPrefixes {

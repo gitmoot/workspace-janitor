@@ -6,7 +6,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -68,13 +67,4 @@ func TestDeepSizeDoesNotEnterMountBoundaryEntry(t *testing.T) {
 	if report.Visited == 0 || entries[0].SizeBytes < 64<<10 {
 		t.Fatalf("cross_filesystem root did not measure %s: visited %d size %d", mount, report.Visited, entries[0].SizeBytes)
 	}
-}
-
-func hasEvidenceDetail(entry core.Entry, signal, detail string) bool {
-	for _, e := range entry.Evidence {
-		if e.Signal == signal && strings.Contains(e.Detail, detail) {
-			return true
-		}
-	}
-	return false
 }

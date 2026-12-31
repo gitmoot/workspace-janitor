@@ -19,6 +19,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 )
 
 // cacheTrimLoop re-runs the standing cache trims every cache_trim_interval
@@ -128,6 +129,7 @@ func runCacheTrims(ctx context.Context, policy config.Policy, trims []config.Cac
 		return reports, nil
 	}
 	defer release()
+	noEntry := policy.Protect.Guard()
 	var reports []cacheTrimReport
 	var errs []error
 	// run applies trim. A path_glob match (bound set) keeps the path it was
@@ -142,7 +144,13 @@ func runCacheTrims(ctx context.Context, policy config.Policy, trims []config.Cac
 				trim.Path = resolved
 			}
 		}
-		if refusal := archiveOnlyTrimRefusal(ctx, &policy, trim); refusal != "" {
+		refusal := archiveOnlyTrimRefusal(ctx, &policy, trim)
+		if trim.Path != "" && (noEntry.Overlaps(trim.Path) || noEntry.Leads(trim.Path)) {
+			// Validation compares the paths as written; this also sees a
+			// symlink or a bind mount.
+			refusal = "it would enter a directory: " + noentry.Reason
+		}
+		if refusal != "" {
 			reports = append(reports, cacheTrimReport{Kind: trim.Kind, Path: written, PathGlob: trim.PathGlob, MaxBytes: trim.MaxBytes,
 				Status: cacheTrimFailed, Error: refusal})
 			errs = append(errs, fmt.Errorf("cache trim %s %s: %s", trim.Kind, written, refusal))
@@ -166,7 +174,7 @@ func runCacheTrims(ctx context.Context, policy config.Policy, trims []config.Cac
 			run(trim, core.FilesystemID{})
 			continue
 		}
-		matches, err := cargoTargetGlob(trim.PathGlob, policy.Prevention.CacheTrims)
+		matches, err := cargoTargetGlob(trim.PathGlob, policy.Prevention.CacheTrims, noEntry)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			reports = append(reports, cacheTrimReport{Kind: trim.Kind, PathGlob: trim.PathGlob, MaxBytes: trim.MaxBytes,
 				Status: cacheTrimFailed, Error: err.Error()})
@@ -200,7 +208,10 @@ func runCacheTrims(ctx context.Context, policy config.Policy, trims []config.Cac
 // min_idle apply to it. Only the configured parent's own path is resolved;
 // no match is ever followed through a symlink. Whether each one is a cargo
 // target is decided when its trim opens it.
-func cargoTargetGlob(glob string, all []config.CacheTrim) ([]cargoMatch, error) {
+func cargoTargetGlob(glob string, all []config.CacheTrim, noEntry noentry.Guard) ([]cargoMatch, error) {
+	if noEntry.Leads(filepath.Dir(glob)) {
+		return nil, fmt.Errorf("%s: %s", filepath.Dir(glob), noentry.Reason)
+	}
 	parent, err := filepath.EvalSymlinks(filepath.Dir(glob))
 	if err != nil {
 		return nil, err
@@ -214,7 +225,7 @@ func cargoTargetGlob(glob string, all []config.CacheTrim) ([]cargoMatch, error) 
 			}
 		}
 	}
-	return discoverCargoTargets(parent, filepath.Base(glob), explicit)
+	return discoverCargoTargets(parent, filepath.Base(glob), explicit, noEntry)
 }
 
 func trimCache(ctx context.Context, procRoot string, trim config.CacheTrim) cacheTrimReport {

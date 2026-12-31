@@ -987,11 +987,22 @@ protect:
 `protect.paths` stops every move and deletion, but scans still list and measure
 what lies inside. `protect.never_enter` lists absolute directories that are
 closed to scans as well. Each one is also a protected path. Janitor takes only
-the directory's own metadata: the metadata walk stops at it, a deep size of a
-parent becomes a lower bound, a block estimate that would meet it is not made,
-and Git is not run in a checkout that contains it, which leaves that checkout
-protected as uninspected. A bind mount of a listed directory is recognised by
-its identity. A listed directory may not be or contain a discovery root.
+the directory's own metadata. A listed directory is recognised by its path, by
+its real path when it is listed through a symlink, and by its identity, which
+covers a bind mount. It may not be or contain a discovery root.
+
+- **Scans:** the metadata walk stops at it, a deep size of a parent becomes a
+  lower bound, and a block estimate that would meet it is not made. A root that
+  turns out to be one, for example through a symlink, is not listed.
+- **Git:** not run in a checkout that contains one or whose history lies in one
+  (`.git`, a `gitdir:` pointer, the common directory, borrowed objects). That
+  checkout stays protected as uninspected.
+- **Cache trims:** `path` and `path_glob` may not overlap one. A trim that still
+  meets one at run time is refused, in the emergency run too.
+- **Archives, sessions and scratch:** a unit that is, contains or keeps its Git
+  history in one is refused; session projects and artifacts in one are left out.
+- **Dependents:** the search for links into a unit leaves these directories out,
+  so a link that lies inside one is not seen.
 
 ```yaml
 protect:

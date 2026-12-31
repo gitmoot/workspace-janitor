@@ -20,6 +20,7 @@ import (
 
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 )
@@ -105,6 +106,9 @@ func inspect(ctx context.Context, rule config.WorkspaceArchiveRule, scope Scope)
 		return nil, err
 	}
 	paths := unitPaths(rule, rule.Path)
+	if err := scope.closed(paths...); err != nil {
+		return nil, err
+	}
 	for _, path := range paths {
 		if core.PathsOverlap(path, rule.Archive.Directory) {
 			return nil, errors.New("archive directory must be outside the archived workspace")
@@ -136,7 +140,7 @@ func inspect(ctx context.Context, rule config.WorkspaceArchiveRule, scope Scope)
 	if in.source, _, err = openEntry(in.parent, rule.Path, true); err != nil {
 		return nil, fmt.Errorf("workspace: %w", err)
 	}
-	walk, err := scanTree(ctx, in.source, rule.Path, scope.SensitiveNames, scope.limit(), false, true, scope.PublishedNameMatches)
+	walk, err := scanTree(ctx, in.source, rule.Path, scope.SensitiveNames, scope.limit(), false, true, scope.PublishedNameMatches, scope.NoEntry)
 	if err != nil {
 		return nil, err
 	}
@@ -963,7 +967,7 @@ func extractFile(dir *os.File, name string, m Member, content io.Reader) error {
 // re-reads the restored companion, if any, and compares both with the
 // manifest.
 func verifyRestored(ctx context.Context, root, companion *os.File, destination string, m Manifest) error {
-	walk, err := scanTree(ctx, root, destination, nil, len(m.Members), true, false, false)
+	walk, err := scanTree(ctx, root, destination, nil, len(m.Members), true, false, false, noentry.Guard{})
 	if err != nil {
 		return err
 	}

@@ -193,8 +193,6 @@ func TestParsePolicyKeepsBuiltinProtections(t *testing.T) {
 	}
 }
 
-// protect.published_name_matches accepts only its documented values, and an
-// omitted value stays omitted (refuse).
 func TestParsePolicyNeverEnter(t *testing.T) {
 	paths := fixturePaths(t)
 	policy, err := parse(t, paths, "version: 1\nroots:\n  - path: /repos\nprotect:\n  never_enter: [/repos/seat/held]\n")
@@ -211,6 +209,8 @@ func TestParsePolicyNeverEnter(t *testing.T) {
 	}
 }
 
+// protect.published_name_matches accepts only its documented values, and an
+// omitted value stays omitted (refuse).
 func TestParsePolicyPublishedNameMatches(t *testing.T) {
 	paths := fixturePaths(t)
 	for _, value := range []string{"", "refuse", "allow"} {
@@ -920,5 +920,21 @@ func TestHerdrUnresolvableStoreFailsClosed(t *testing.T) {
 	h := &HerdrCollector{Binary: "/bin/herdr", SessionRoots: []string{filepath.Join(agent, "sessions")}}
 	if !h.Reaches(filepath.Join(top, "anything"), false) {
 		t.Fatal("a store of unknown identity does not make every path reach it")
+	}
+}
+
+func TestParsePolicyRefusesCacheTrimOverNeverEnter(t *testing.T) {
+	paths := fixturePaths(t)
+	for trim, bad := range map[string]bool{
+		"kind: go-build, path: /cache/go, binary: /usr/bin/go, max_bytes: 1024":  true,
+		"kind: cargo-target, path: /cache/go/held/target, max_bytes: 1024":       true,
+		"kind: cargo-target, path_glob: \"/cache/g*\", max_bytes: 1024":          true,
+		"kind: cargo-target, path_glob: \"/cache/*-target\", max_bytes: 1024":    false,
+		"kind: go-build, path: /cache/go2, binary: /usr/bin/go, max_bytes: 1024": false,
+	} {
+		_, err := parse(t, paths, "version: 1\nroots:\n  - path: /repos\nprotect:\n  never_enter: [/cache/go/held]\nprevention:\n  cache_trims:\n    - {"+trim+"}\n")
+		if refused := err != nil && strings.Contains(err.Error(), "never_enter"); refused != bad {
+			t.Errorf("%s: refused %t (%v), want %t", trim, refused, err, bad)
+		}
 	}
 }

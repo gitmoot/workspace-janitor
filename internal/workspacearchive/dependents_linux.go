@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 	"golang.org/x/sys/unix"
 )
 
@@ -48,14 +49,15 @@ func (x *DependentIndex) Err() error { return x.err }
 
 // BuildDependentIndex walks every search root once, visiting at most limit
 // entries in total. A search root inside another one is walked only as its
-// own root, which reaches deeper than the outer walk would.
-func BuildDependentIndex(ctx context.Context, roots []string, limit int) *DependentIndex {
+// own root, which reaches deeper than the outer walk would. Directories
+// noEntry holds are not opened, so pointers inside them are not indexed.
+func BuildDependentIndex(ctx context.Context, roots []string, limit int, noEntry noentry.Guard) *DependentIndex {
 	index := &DependentIndex{}
 	if len(roots) == 0 {
 		index.err = errors.New("external dependent scan requires at least one search root")
 		return index
 	}
-	walk := indexWalk{index: index, limit: limit, roots: make(map[string]bool, len(roots))}
+	walk := indexWalk{index: index, limit: limit, noEntry: noEntry, roots: make(map[string]bool, len(roots))}
 	unique := make([]string, 0, len(roots))
 	for _, root := range roots {
 		if root = filepath.Clean(root); !walk.roots[root] {
@@ -64,6 +66,9 @@ func BuildDependentIndex(ctx context.Context, roots []string, limit int) *Depend
 		}
 	}
 	for _, root := range unique {
+		if noEntry.Leads(root) {
+			continue
+		}
 		dir, err := openDirectory(root)
 		if err != nil {
 			if errors.Is(err, unix.ENOENT) {
@@ -91,6 +96,7 @@ type indexWalk struct {
 	roots   map[string]bool
 	visited int
 	limit   int
+	noEntry noentry.Guard
 }
 
 // typedName is one directory entry with the file type its directory records.
@@ -177,7 +183,7 @@ func (w *indexWalk) directory(ctx context.Context, dir *os.File, dirAbs string, 
 				return err
 			}
 			record := pointer{path: path, what: "symlink", target: target}
-			reached, err := resolveLink(path, target)
+			reached, err := resolveLink(path, target, w.noEntry)
 			if err != nil {
 				record.unresolved = err.Error()
 			} else {
@@ -204,7 +210,7 @@ func (w *indexWalk) directory(ctx context.Context, dir *os.File, dirAbs string, 
 				x.pointers = append(x.pointers, pointer{path: path, what: "gitdir", target: target, reaches: []string{target}})
 			}
 		case unix.S_IFDIR:
-			if depth+1 >= dependentDepth || st.id.Device != device || w.roots[path] {
+			if depth+1 >= dependentDepth || st.id.Device != device || w.roots[path] || w.noEntry.Holds(path, st.id) {
 				continue
 			}
 			child, err := openChild(dir, name, unix.O_RDONLY|unix.O_DIRECTORY)
@@ -266,5 +272,5 @@ func (s Scope) dependents(ctx context.Context, source string) error {
 	if s.Dependents != nil {
 		return s.Dependents.dependents(source)
 	}
-	return externalDependents(ctx, source, s.SearchRoots, s.limit())
+	return externalDependents(ctx, source, s.SearchRoots, s.limit(), s.NoEntry)
 }

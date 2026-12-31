@@ -15,6 +15,7 @@ import (
 
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 )
 
 // collectFilesystem walks each root with lstat only, to the root's configured
@@ -33,6 +34,16 @@ func collectFilesystem(ctx context.Context, opts *Options, now time.Time) ([]cor
 	// top-level paths exist.
 	var incomplete []string
 	for _, root := range opts.Roots {
+		// A root can be made at run time (an OMP session project) or reach a
+		// listed directory through a symlink, so policy validation cannot
+		// rule this out.
+		if opts.noEntry.Leads(root.Path) {
+			report.Unknowns++
+			report.Status = core.CollectorPartial
+			details = append(details, fmt.Sprintf("%s: %s", root.Path, noentry.Reason))
+			incomplete = append(incomplete, root.Path)
+			continue
+		}
 		rootInfo, err := os.Lstat(root.Path)
 		if err != nil {
 			report.Unknowns++
@@ -251,8 +262,8 @@ func (w *metadataWalk) entryFor(path string, dirBounded bool) (core.Entry, bool)
 		return entry, false
 	}
 	if w.opts.noEntry.Holds(path, entry.FilesystemID) {
-		addEvidence(&entry, core.Evidence{Source: core.SourcePolicy, Signal: "never_entered", Detail: neverEntered, ObservedAt: w.now})
-		addProtection(&entry, core.Protection{Kind: core.ProtectPolicyProtected, Reason: neverEntered, Source: core.SourcePolicy, Blocking: true})
+		addEvidence(&entry, core.Evidence{Source: core.SourcePolicy, Signal: "never_entered", Detail: noentry.Reason, ObservedAt: w.now})
+		addProtection(&entry, core.Protection{Kind: core.ProtectPolicyProtected, Reason: noentry.Reason, Source: core.SourcePolicy, Blocking: true})
 		return entry, false
 	}
 	w.recordProjectMarkers(&entry)
@@ -334,6 +345,11 @@ func (w *metadataWalk) resolveSymlink(entry *core.Entry) {
 		return
 	}
 
+	if w.opts.noEntry.Leads(entry.Path) {
+		addUnknown(entry, core.SourceFilesystem, core.ProtectSymlinkEscape,
+			"symlink_not_resolved", "following it would enter a directory: "+noentry.Reason, w.now)
+		return
+	}
 	resolved, err := filepath.EvalSymlinks(entry.Path)
 	if err != nil {
 		w.report.Unknowns++

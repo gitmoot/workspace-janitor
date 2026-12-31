@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 	"gopkg.in/yaml.v3"
 )
 
@@ -98,6 +99,10 @@ type Protect struct {
 	// Untracked, ignored, modified or unpublished matches always block.
 	PublishedNameMatches string `yaml:"published_name_matches,omitempty" json:"published_name_matches,omitempty"`
 }
+
+// Guard resolves NeverEnter for one run; every walker asks it before it opens
+// a directory.
+func (p Protect) Guard() noentry.Guard { return noentry.New(p.NeverEnter) }
 
 // Values of protect.published_name_matches.
 const (
@@ -1437,6 +1442,16 @@ func (p *Policy) Validate() core.FieldErrors {
 				if root.ArchiveOnly && core.PathsOverlap(target, root.Path) {
 					errs.Add(field+".path", "overlaps archive_only root %q; only an archive category may remove data there", root.Path)
 				}
+			}
+		}
+		for _, held := range p.Protect.NeverEnter {
+			switch {
+			case trim.PathGlob != "" && trim.Kind == CacheTrimCargoTarget:
+				if trim.GlobOverlaps(held) {
+					errs.Add(field+".path_glob", "matches or lies inside the protect.never_enter directory %q", held)
+				}
+			case slices.ContainsFunc(targets, func(target string) bool { return core.PathsOverlap(target, held) }):
+				errs.Add(field+".path", "overlaps the protect.never_enter directory %q", held)
 			}
 		}
 		key := trim.Kind + "\x00" + trim.Path + "\x00" + trim.PathGlob

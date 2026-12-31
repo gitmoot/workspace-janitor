@@ -28,6 +28,15 @@ func heldFixture(t *testing.T) (root, seat, held string) {
 	return root, seat, held
 }
 
+func hasEvidenceDetail(entry core.Entry, signal, detail string) bool {
+	for _, e := range entry.Evidence {
+		if e.Signal == signal && strings.Contains(e.Detail, detail) {
+			return true
+		}
+	}
+	return false
+}
+
 func neverEnterPolicy(paths ...string) *config.Policy {
 	return &config.Policy{Protect: config.Protect{NeverEnter: paths}}
 }
@@ -131,5 +140,73 @@ func TestNeverEnterStopsProjectMarkerProbe(t *testing.T) {
 	}
 	if !hasEvidenceDetail(entries[filepath.Join(seat, "open")], "project_marker", "go.mod") {
 		t.Error("the open sibling was not probed")
+	}
+}
+
+// A root can be a listed directory itself: made at run time, or named in the
+// policy by an alias that validation cannot see through.
+func TestNeverEnterStopsAtTheRootItself(t *testing.T) {
+	root, _, held := heldFixture(t)
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(held, alias); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct{ root, listed string }{
+		"same path":               {held, held},
+		"listed by an alias":      {held, alias},
+		"root reached by an link": {alias, held},
+		"root below it":           {filepath.Join(held, "deep"), held},
+	} {
+		opts := fixtureOptions(c.root)
+		opts.WorktreePolicy = neverEnterPolicy(c.listed)
+		result, err := Run(context.Background(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Entries) != 0 || result.ListingComplete {
+			t.Errorf("%s: listed %d entries under %s, complete %t", name, len(result.Entries), root, result.ListingComplete)
+		}
+	}
+}
+
+// Git reads history wherever the checkout points, so each way into a held
+// directory must stop Git from being asked; the same checkout without a held
+// directory is the control.
+func TestNeverEnterKeepsGitOutOfHeldHistory(t *testing.T) {
+	requireGit(t)
+	home := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := mustMkdir(t, filepath.Join(root, "outside"))
+	repos := mustMkdir(t, filepath.Join(root, "repos"))
+	main := newRepo(t, home, filepath.Join(outside, "main"))
+	linked := filepath.Join(repos, "linked")
+	git(t, home, main, "worktree", "add", linked, "-b", "feature")
+	borrower := filepath.Join(repos, "borrower")
+	git(t, home, root, "clone", "--shared", main, borrower)
+	container := newRepo(t, home, filepath.Join(repos, "container"))
+	inner := mustMkdir(t, filepath.Join(container, "inner"))
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(container, alias); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct{ checkout, listed string }{
+		"gitdir pointer":        {linked, main},
+		"borrowed objects":      {borrower, filepath.Join(main, ".git", "objects")},
+		"symlinked parent":      {container, filepath.Join(alias, "inner")},
+		"objects of its own":    {container, filepath.Join(container, ".git", "objects")},
+		"directory in checkout": {container, inner},
+	} {
+		if entry := entryFor(t, run(t, gitOptions(repos)), c.checkout); entry.Git == nil || entry.Git.Degraded {
+			t.Fatalf("%s: control state = %+v", name, entry.Git)
+		}
+		opts := gitOptions(repos)
+		opts.WorktreePolicy = neverEnterPolicy(c.listed)
+		entry := entryFor(t, run(t, opts), c.checkout)
+		if entry.Git == nil || !strings.Contains(entry.Git.DegradedReason, "Git was not asked") {
+			t.Errorf("%s: Git was asked: %+v", name, entry.Git)
+		}
 	}
 }

@@ -44,7 +44,7 @@ func (s *ScratchDir) chromeSingletonLock(ctx context.Context, name string, patte
 	}
 	same := func(st state) bool { return st.id.Device == s.st.id.Device && st.mountID == s.st.mountID }
 	top, err := statxAt(int(s.dir.Fd()), name, 0)
-	if err != nil || top.kind() != unix.S_IFDIR || !same(top) {
+	if err != nil || top.kind() != unix.S_IFDIR || !same(top) || s.noEntry.Holds(filepath.Join(s.path, name), top.id) {
 		return entry, false
 	}
 	dir, err := openChild(s.dir, name, unix.O_RDONLY|unix.O_DIRECTORY)

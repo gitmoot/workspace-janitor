@@ -588,7 +588,7 @@ func addReclaimEstimate(ctx context.Context, report *cleanupReport, entries []co
 	if len(entries) == 0 {
 		return
 	}
-	estimate, err := action.EstimateReclaim(ctx, entries, policy.Limits.DeepSizeMaxEntries, collect.NewNoEntry(policy.Protect.NeverEnter))
+	estimate, err := action.EstimateReclaim(ctx, entries, policy.Limits.DeepSizeMaxEntries, policy.Protect.Guard())
 	if err != nil {
 		report.EstimateError = err.Error()
 		return
