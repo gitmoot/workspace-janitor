@@ -126,7 +126,8 @@ func (w *gitWalk) gitDir(dir, checkout string) bool {
 	if held || w.guard.contains(dir) {
 		return true
 	}
-	if first, ok := w.first(dir); !first || !ok {
+	// Relative values in its configuration depend on the checkout as well.
+	if first, ok := w.first(dir + "\x00" + checkout); !first || !ok {
 		return !ok
 	}
 	common := dir
@@ -235,7 +236,7 @@ func (w *gitWalk) config(path string, in gitConfig) bool {
 		switch key {
 		case "path": // [include] and [includeIf]
 			included := under(path[:strings.LastIndexByte(path, '/')], value)
-			if first, ok := w.first(included); !ok || first && w.config(included, in) {
+			if first, ok := w.first(included + "\x00" + in.gitDir + "\x00" + in.checkout); !ok || first && w.config(included, in) {
 				return true
 			}
 			continue

@@ -373,6 +373,22 @@ func TestNeverEnterKeepsGitOutOfSubmodulesAndSpellings(t *testing.T) {
 	git(t, home, super, "worktree", "add", linked, "-b", "linked")
 	git(t, home, linked, append(allow, "submodule", "update", "--init", "--reference", library, "lib")...)
 
+	// Relative values in a submodule's configuration start at its working tree.
+	ignored := mustMkdir(t, filepath.Join(outside, "ignored"))
+	mustWrite(t, filepath.Join(ignored, "ignore"), "x\n")
+	git(t, home, filepath.Join(linked, "lib"), "config", "core.excludesFile", "../../../outside/ignored/ignore")
+
+	depths := newIn("depths")
+	deeper := mustMkdir(t, filepath.Join(outside, "deeper"))
+	mustWrite(t, filepath.Join(deeper, "ignore"), "x\n")
+	extra := filepath.Join(root, "extra")
+	mustWrite(t, extra, "[core]\n\texcludesFile = ../../../../outside/deeper/ignore\n")
+	for _, name := range []string{"a", "deep/b"} {
+		git(t, home, depths, append(allow, "submodule", "add", source, name)...)
+		git(t, home, filepath.Join(depths, name), "config", "include.path", extra)
+	}
+	git(t, home, depths, "commit", "-m", "submodules")
+
 	embedded := newIn("embedded")
 	git(t, home, embedded, "clone", "--shared", library, "lib")
 	git(t, home, embedded, "add", "lib")
@@ -403,6 +419,8 @@ func TestNeverEnterKeepsGitOutOfSubmodulesAndSpellings(t *testing.T) {
 
 	for name, c := range map[string]struct{ checkout, listed string }{
 		"submodule of a linked worktree": {linked, filepath.Join(library, ".git", "objects")},
+		"value relative to a submodule":  {linked, ignored},
+		"include shared by submodules":   {depths, deeper},
 		"embedded submodule":             {embedded, filepath.Join(library, ".git", "objects")},
 		"submodule that is a worktree":   {pointed, library},
 		"include without a slash":        {included, conf},
