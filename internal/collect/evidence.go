@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
 )
 
@@ -12,10 +13,10 @@ import (
 // The filesystem, process and service collectors must have run; Git may be
 // partial (an entry's own unknown Git state is blocked by the safety
 // engine); Gitmoot must have run or found no Gitmoot home; herdr must have
-// run or been skipped (not configured, or no session root reached);
-// registered-agent evidence counts only when agentSources are configured.
+// run or been skipped (not configured); registered-agent evidence counts
+// only when agentSources are configured.
 func EvidenceGap(reports []core.CollectorReport, agentSources bool) error {
-	return evidenceGap(reports, agentSources, nil)
+	return evidenceGap(reports, agentSources, true, nil)
 }
 
 // ObservedEvidenceGap is EvidenceGap for one path observed by walking its
@@ -23,9 +24,18 @@ func EvidenceGap(reports []core.CollectorReport, agentSources bool) error {
 // but could not fully observe some entries, the partial filesystem report
 // counts against path only through path's own entry: a sibling that could
 // not be read, such as a dangling symlink beside it, says nothing about it,
-// and with the listing complete, path's absence is observed too. Every other
-// gap counts as in EvidenceGap.
-func ObservedEvidenceGap(result Result, path string, agentSources bool) error {
+// and with the listing complete, path's absence is observed too. An
+// unanswered herdr counts unless neither the object at path nor the one
+// recorded there (recorded, empty when none is) needs its answer
+// (config.HerdrCollector.NeedsAnswer). Every other gap counts as in
+// EvidenceGap.
+func ObservedEvidenceGap(result Result, path string, recorded core.EntryKind, herdr *config.HerdrCollector, agentSources bool) error {
+	known, needsHerdr := recorded != "", recorded != "" && herdr.NeedsAnswer(path, recorded)
+	for _, entry := range result.Entries {
+		if entry.Path == path {
+			known, needsHerdr = true, needsHerdr || herdr.NeedsAnswer(path, entry.Kind)
+		}
+	}
 	var scoped func(core.CollectorReport) error
 	if result.ListingComplete {
 		scoped = func(report core.CollectorReport) error {
@@ -40,12 +50,13 @@ func ObservedEvidenceGap(result Result, path string, agentSources bool) error {
 			return nil
 		}
 	}
-	return evidenceGap(result.Reports, agentSources, scoped)
+	return evidenceGap(result.Reports, agentSources, needsHerdr || !known, scoped)
 }
 
-// evidenceGap is EvidenceGap; partialFilesystem, when set, decides a
-// partial filesystem report instead of refusing it.
-func evidenceGap(reports []core.CollectorReport, agentSources bool, partialFilesystem func(core.CollectorReport) error) error {
+// evidenceGap is EvidenceGap; without needsHerdr, herdr's report does not
+// count, and partialFilesystem, when set, decides a partial filesystem report
+// instead of refusing it.
+func evidenceGap(reports []core.CollectorReport, agentSources, needsHerdr bool, partialFilesystem func(core.CollectorReport) error) error {
 	for _, report := range reports {
 		switch report.Name {
 		case CollectorFilesystem, CollectorProcesses, CollectorServices:
@@ -67,7 +78,7 @@ func evidenceGap(reports []core.CollectorReport, agentSources bool, partialFiles
 				return fmt.Errorf("Gitmoot evidence incomplete: %s", report.Detail)
 			}
 		case CollectorHerdr:
-			if err := HerdrGap([]core.CollectorReport{report}); err != nil {
+			if err := HerdrGap([]core.CollectorReport{report}); needsHerdr && err != nil {
 				return err
 			}
 		case CollectorAgents:

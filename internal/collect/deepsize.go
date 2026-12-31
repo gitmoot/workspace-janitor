@@ -26,7 +26,16 @@ func collectDeepSize(ctx context.Context, opts *Options, entries []core.Entry, n
 	// Each root gets its own budget, so one enormous tree cannot leave every
 	// later root unsized. With DeepSizePerEntry each directory entry gets its
 	// own budget instead, so one enormous entry cannot leave its siblings
-	// unsized either.
+	// unsized either. So does a cache with a max_bytes limit, always: a limit
+	// on a cache that is never measured never acts.
+	limited := map[string]bool{}
+	if opts.WorktreePolicy != nil {
+		for _, cache := range opts.WorktreePolicy.Caches {
+			if cache.MaxBytes > 0 {
+				limited[cache.Path] = true
+			}
+		}
+	}
 	budgets := make(map[string]int, len(opts.Roots))
 	rootsByPath := make(map[string]RootSpec, len(opts.Roots))
 	for _, root := range opts.Roots {
@@ -64,7 +73,8 @@ func collectDeepSize(ctx context.Context, opts *Options, entries []core.Entry, n
 		}
 		root := rootsByPath[entry.Root]
 		budget, seen := budgets[entry.Root]
-		if !seen || opts.DeepSizePerEntry {
+		own := opts.DeepSizePerEntry || limited[entry.Path]
+		if !seen || own {
 			budget = opts.Limits.DeepSizeMaxEntries
 		}
 		var rd rootDevice
@@ -102,7 +112,9 @@ func collectDeepSize(ctx context.Context, opts *Options, entries []core.Entry, n
 		default:
 			sum.walk(ctx, entry.Path, 1)
 		}
-		budgets[entry.Root] = sum.budget
+		if !own {
+			budgets[entry.Root] = sum.budget
+		}
 		report.Visited += sum.visited
 		report.Recorded++
 

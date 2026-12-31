@@ -233,7 +233,7 @@ func (w *metadataWalk) entryFor(path string, dirBounded bool) (core.Entry, bool)
 
 	mode := info.Mode()
 	stat := statOf(info)
-	entry.Kind = entryKind(mode)
+	entry.Kind = KindOf(mode)
 	entry.SizeBytes = info.Size()
 	entry.ModifiedAt = info.ModTime().UTC()
 	entry.FilesystemID = core.FilesystemID{Device: stat.Device, Inode: stat.Inode}
@@ -372,7 +372,8 @@ func (w *metadataWalk) resolveSymlink(entry *core.Entry) {
 	})
 }
 
-func entryKind(mode fs.FileMode) core.EntryKind {
+// KindOf is the entry kind of a file with the given mode.
+func KindOf(mode fs.FileMode) core.EntryKind {
 	switch {
 	case mode&fs.ModeSymlink != 0:
 		return core.EntryKindSymlink

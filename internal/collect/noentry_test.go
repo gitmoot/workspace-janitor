@@ -400,6 +400,12 @@ func TestNeverEnterKeepsGitOutOfSubmodulesAndSpellings(t *testing.T) {
 	mustWrite(t, filepath.Join(names, "mailmap"), "")
 	git(t, home, stored, append(allow, "submodule", "add", source, "lib")...)
 	git(t, home, stored, "commit", "-m", "submodule")
+	// Git reads the mailmap only for a commit it can name: HEAD is also a file
+	// in the store, a packed stash is not.
+	mustWrite(t, filepath.Join(stored, "lib", "stashed"), "x\n")
+	git(t, home, filepath.Join(stored, "lib"), "add", "stashed")
+	git(t, home, filepath.Join(stored, "lib"), "stash")
+	git(t, home, filepath.Join(stored, "lib"), "pack-refs", "--all")
 	git(t, home, stored, "submodule", "deinit", "-f", "lib")
 	store := filepath.Join(stored, ".git", "modules", "lib", "config")
 	git(t, home, stored, "config", "-f", store, "core.worktree", stored)

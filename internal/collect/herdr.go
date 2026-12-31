@@ -67,13 +67,8 @@ func ListHerdrSessions(ctx context.Context, cfg *config.HerdrCollector, timeout 
 		var resumed string
 		if session := agent.session; session != nil && session.Kind == "path" {
 			// An "id" session (Claude) names no file.
-			if !filepath.IsAbs(session.Value) {
-				return nil, fmt.Errorf("herdr agent %s names a non-absolute session path %q", agent.label(), session.Value)
-			}
-			// Cleaning "dir/link/../x" lexically names another file than the
-			// filesystem resolves; an unclean path is malformed evidence.
-			if session.Value != filepath.Clean(session.Value) {
-				return nil, fmt.Errorf("herdr agent %s names an unclean session path %q", agent.label(), session.Value)
+			if fault := herdrPathFault(session.Value); fault != "" {
+				return nil, fmt.Errorf("herdr agent %s names %s session path %q", agent.label(), fault, session.Value)
 			}
 			resumed = session.Value
 			if path, ok := storeSession(cfg, session.Value); ok {
@@ -172,16 +167,16 @@ func (h *HerdrSessions) Lists(path string) string {
 
 // herdrView is how one collection reaches directories and session stores:
 // each directory it observes through (its roots and the directories holding
-// its entries), by its spelling, resolved; and the observed entries moving
-// which could move a session (config.HerdrCollector.Reaches: in a store, or
-// a real directory holding one). It is computed once, before herdr runs.
+// its entries), by its spelling, resolved; and the observed entries that
+// need herdr's answer (config.HerdrCollector.NeedsAnswer). It is computed
+// once, before herdr runs.
 type herdrView struct {
-	dirs    map[string]string
-	reached map[string]bool
+	dirs  map[string]string
+	needs map[string]bool
 }
 
 func newHerdrView(opts *Options, entries []core.Entry) herdrView {
-	view := herdrView{dirs: map[string]string{}, reached: map[string]bool{}}
+	view := herdrView{dirs: map[string]string{}, needs: map[string]bool{}}
 	if opts.Herdr == nil {
 		return view
 	}
@@ -198,10 +193,8 @@ func newHerdrView(opts *Options, entries []core.Entry) herdrView {
 	}
 	for _, entry := range entries {
 		real := filepath.Join(resolve(filepath.Dir(entry.Path)), filepath.Base(entry.Path))
-		// A symlink entry moves only itself; a real directory moves the
-		// stores inside it.
-		if opts.Herdr.ReachesReal(real, entry.Kind == core.EntryKindDirectory) {
-			view.reached[entry.Path] = true
+		if opts.Herdr.NeedsAnswerReal(real, entry.Kind) {
+			view.needs[entry.Path] = true
 		}
 	}
 	return view
@@ -376,14 +369,10 @@ func parseHerdrTopics(agent herdrAgent) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("herdr agent %s has a malformed topic session %s: %w", agent.label(), bytes.TrimSpace(raw), err)
 		}
-		switch {
-		case topic == "":
-			return nil, fmt.Errorf("herdr agent %s names an empty topic session path", agent.label())
-		case !filepath.IsAbs(topic):
-			return nil, fmt.Errorf("herdr agent %s names a non-absolute topic session path %q", agent.label(), topic)
-		case topic != filepath.Clean(topic):
-			return nil, fmt.Errorf("herdr agent %s names an unclean topic session path %q", agent.label(), topic)
-		case !strings.HasSuffix(topic, herdrSessionLog):
+		if fault := herdrPathFault(topic); fault != "" {
+			return nil, fmt.Errorf("herdr agent %s names %s topic session path %q", agent.label(), fault, topic)
+		}
+		if !strings.HasSuffix(topic, herdrSessionLog) {
 			return nil, fmt.Errorf("herdr agent %s names a topic session path %q that is not a %s transcript", agent.label(), topic, herdrSessionLog)
 		}
 		topics = append(topics, topic)
@@ -654,15 +643,25 @@ func parseHerdrCwd(agent herdrAgent) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("herdr agent %s has a malformed cwd: %w", agent.label(), err)
 	}
-	switch {
-	case cwd == "":
-		return "", fmt.Errorf("herdr agent %s names an empty cwd", agent.label())
-	case !filepath.IsAbs(cwd):
-		return "", fmt.Errorf("herdr agent %s names a non-absolute cwd %q", agent.label(), cwd)
-	case cwd != filepath.Clean(cwd):
-		return "", fmt.Errorf("herdr agent %s names an unclean cwd %q", agent.label(), cwd)
+	if fault := herdrPathFault(cwd); fault != "" {
+		return "", fmt.Errorf("herdr agent %s names %s cwd %q", agent.label(), fault, cwd)
 	}
 	return cwd, nil
+}
+
+// herdrPathFault is what makes path no usable herdr path, or "". Cleaning
+// "dir/link/../x" lexically names another file than the filesystem resolves,
+// so an unclean path is malformed evidence too.
+func herdrPathFault(path string) string {
+	switch {
+	case path == "":
+		return "an empty"
+	case !filepath.IsAbs(path):
+		return "a non-absolute"
+	case path != filepath.Clean(path):
+		return "an unclean"
+	}
+	return ""
 }
 
 // parseHerdrSession decodes an agent's non-null agent_session: an object
@@ -754,15 +753,13 @@ func gatherHerdrReferences(ctx context.Context, opts *Options, view herdrView) (
 }
 
 // attachHerdrUnknowns fails closed: when herdr was asked but did not
-// answer, every entry in a session store, every observed real directory
-// holding one, and every observed directory or symlink (which could be or
-// hold a configured seat's working directory) is unknown.
+// answer, every entry that needs its answer is unknown.
 func attachHerdrUnknowns(entries []core.Entry, opts *Options, view herdrView, report *core.CollectorReport, now time.Time) {
 	if report.Status == core.CollectorRan || report.Status == core.CollectorSkipped {
 		return
 	}
 	for i := range entries {
-		if view.reached[entries[i].Path] || entries[i].Kind == core.EntryKindDirectory || entries[i].Kind == core.EntryKindSymlink {
+		if view.needs[entries[i].Path] {
 			addUnknown(&entries[i], core.SourceJob, core.ProtectCollectorFailure, CollectorHerdr,
 				"herdr agent directories and sessions are unknown: "+report.Detail, now)
 			report.Recorded++

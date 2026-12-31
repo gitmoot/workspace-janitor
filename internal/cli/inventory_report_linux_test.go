@@ -4,8 +4,11 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -29,6 +32,7 @@ type inventoryStatusDocument struct {
 				Before              *uint64 `json:"available_before_bytes"`
 				After               *uint64 `json:"available_after_bytes"`
 			} `json:"activities"`
+			Unresolved []string `json:"unresolved_decisions"`
 		} `json:"inventory_report"`
 	} `json:"data"`
 }
@@ -76,6 +80,43 @@ func TestInventoryGrowthKeepsDeepBaselineAcrossMetadataScans(t *testing.T) {
 		}
 	}
 	t.Fatal("grown project missing")
+}
+
+// A limit on a cache whose size stays unknown never acts, so the report
+// says so; once the walk is complete it says nothing.
+func TestInventoryReportsACacheLimitThatCannotAct(t *testing.T) {
+	for name, tc := range map[string]struct {
+		depth int
+		want  bool
+	}{"cut short": {1, true}, "complete": {8, false}} {
+		t.Run(name, func(t *testing.T) {
+			f := newScanFixture(t)
+			cache := filepath.Join(f.root, "project")
+			f.writePolicy(t, fmt.Sprintf(`roots:
+  - path: %s
+    max_depth: 1
+collectors:
+  git: false
+  processes: false
+  services: false
+limits:
+  deep_size_max_depth: %d
+caches:
+  - name: fixture-build
+    path: %s
+    action: quarantine
+    retention: 7d
+    max_bytes: 1048576
+`, f.root, tc.depth, cache))
+			f.scanJSON(t, "--deep-size")
+			unresolved := scanInventoryStatus(t, f).Data.Inventory.Unresolved
+			if got := slices.ContainsFunc(unresolved, func(line string) bool {
+				return strings.HasPrefix(line, cache+": its size could not be measured")
+			}); got != tc.want {
+				t.Fatalf("limit reported as unable to act: %t, want %t (%q)", got, tc.want, unresolved)
+			}
+		})
+	}
 }
 
 func TestInventoryGrowthDoesNotTurnIncompleteTreesIntoZero(t *testing.T) {

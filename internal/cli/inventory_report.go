@@ -284,6 +284,9 @@ func buildInventoryReport(ctx context.Context, tx *store.Tx, policy config.Polic
 			row.Reasons = append(row.Reasons, "automatic recovery disabled")
 		}
 		if entry := current[rule.Path]; entry != nil {
+			if rule.MaxBytes > 0 && entry.SizeIsDeep && entry.SizeIsLowerBound && entry.SizeBytes <= rule.MaxBytes {
+				report.Unresolved = append(report.Unresolved, fmt.Sprintf("%s: its size could not be measured (at least %d bytes), so max_bytes %d does not act", rule.Path, entry.SizeBytes, rule.MaxBytes))
+			}
 			for _, protection := range entry.Protections {
 				if protection.Blocking {
 					row.Reasons = append(row.Reasons, "inventory protection: "+protection.Reason)
