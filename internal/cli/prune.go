@@ -95,7 +95,7 @@ func runOfficialPrune(ctx context.Context, e *env, format output.Format, stateDi
 	if err := engine.PreflightOfficial(ctx, entry, selected); err != nil {
 		return err
 	}
-	estimate, estimateErr := action.EstimateReclaim(ctx, []core.Entry{entry}, policy.Limits.DeepSizeMaxEntries, collect.NewNoEntry(policy.Protect.NeverEnter))
+	estimate, estimateErr := action.EstimateReclaim(ctx, []core.Entry{entry}, policy.Limits.DeepSizeMaxEntries, policy.Protect.Guard())
 	if opts.pruneLimitBytes > 0 {
 		if estimateErr != nil {
 			return fmt.Errorf("recovery budget measurement: %w", estimateErr)
@@ -131,7 +131,7 @@ func runOfficialPrune(ctx context.Context, e *env, format output.Format, stateDi
 	monitor.activity.Attempted = 1
 	runErr := executeOfficialPrune(ctx, argv, policy.Limits.CommandTimeout.Duration())
 	report.Timestamp = time.Now().UTC()
-	afterEstimate, afterErr := action.EstimateReclaim(ctx, []core.Entry{entry}, policy.Limits.DeepSizeMaxEntries, collect.NewNoEntry(policy.Protect.NeverEnter))
+	afterEstimate, afterErr := action.EstimateReclaim(ctx, []core.Entry{entry}, policy.Limits.DeepSizeMaxEntries, policy.Protect.Guard())
 	if afterErr != nil || afterEstimate.SharedInodes != 0 || afterEstimate.Bytes < 0 {
 		monitor.activity.MeasurementError = "post-prune store accounting is incomplete or shared"
 	} else {
