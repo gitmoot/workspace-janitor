@@ -550,7 +550,7 @@ directly. Reporting never approves cleanup or releases a job-admission hold.
 | `new_entries` | Present only when a root sets `report_new_entries: true`; see [New root entries](#new-root-entries). |
 | `store_budgets` | Declared logical-size thresholds, allocated prune caps, export-file caps, retention, owners and approval gaps. These have different units/scopes and must not be added or substituted for each other. |
 | `activities` | Recent quarantine, expiry, official prune, verified archive/restore and recovery-decision outcomes. Fresh completions and replayed receipts have separate counts. |
-| `unresolved_decisions` | Missing owners, approvals and other declared-policy decisions. Existing recovery reports and activity `skipped` rows identify why actions stopped and who owns each decision. |
+| `unresolved_decisions` | Missing owners, approvals and other declared-policy decisions, and caches whose `max_bytes` cannot act because their size could not be measured. Existing recovery reports and activity `skipped` rows identify why actions stopped and who owns each decision. |
 
 Metadata-only scans do not displace the latest deep observation. A growth
 baseline needs the same roots, traversal settings, limits and sizing version,
@@ -1203,8 +1203,8 @@ the quarantined copy) changes the fingerprint and refuses the move or the
 expiry; `janitor restore` remains available. While both the planned and the
 fresh observation carry the same binding, a deep size that is a lower bound on
 either side (an inventory scan shares one `limits.deep_size_max_entries`
-budget per root, so an entry sized after its siblings can be measured at zero
-entries) is not compared: the binding has just matched every member of the
+budget per root, apart from caches with `max_bytes`, so an entry sized after
+its siblings can be measured at zero entries) is not compared: the binding has just matched every member of the
 local tree, which a lower bound cannot, so an unchanged tree past the scan's
 budget is still moved and a changed one still refuses. Without a binding,
 lower-bound sizes are compared as recorded. Ancestor directories of a
@@ -1282,7 +1282,8 @@ be a directory directly inside a category root. It is refused by any of these:
   `limits.deep_size_max_entries` and `limits.deep_size_max_depth` budget, so a
   large sibling cannot leave the rest of a root unmeasured; an item whose own
   walk reaches the bound stays partial and is refused. Dot-named entries are
-  not walked. Inventory scans still share one deep-size budget per root.
+  not walked. Inventory scans still share one deep-size budget per root,
+  except that a cache with `max_bytes` always has its own.
 - every archive-time refusal: secret-like names, mount crossings, external
   gitdir, alternates or symlink dependents, unsupported file types, and the
   destination mount expectations (dependents are checked against the run's
@@ -1461,9 +1462,9 @@ identity: links are resolved component by component as the kernel does, a
 relative target against the already resolved directory holding the link,
 so a dangling link still names its store. A root that cannot be read that
 way (`..` after an absent component, a link loop) has no known store, and
-then every path needs herdr's answer. The same rule (in a store, or a
-real directory holding one) decides when a herdr failure fails a category
-item rather than refusing it. Restores
+then every path needs herdr's answer. A herdr failure fails a category item,
+rather than refusing it, exactly when the item needs herdr's answer: a
+directory, a symlink, or anything in a session store. Restores
 never replace an existing path (`RENAME_NOREPLACE`), so a session folder or
 transcript an agent recreated meanwhile is never overwritten; such a restore
 is refused and the unit stays in quarantine.
@@ -1483,7 +1484,9 @@ whether live or hibernated and whether or not it has a session) also
 protects that directory and every observed parent holding it as
 `registered_agent` (`herdr_seat_directory`), including across symlinked
 spellings; a `cwd` such as `/root` or `/` never blocks unrelated entries
-below it. Seats retired from `herdr agent list` protect nothing.
+below it. Every seat herdr lists protects its directory. Herdr still lists
+archived seats, so those protect theirs too, which errs on the safe side;
+only a seat that has left `herdr agent list` protects nothing.
 
 Herdr configured but failing, timing out, printing more than the bound or
 printing anything but a well-formed agent list (its error document, any `id`
@@ -1494,9 +1497,10 @@ value, an unclean session path) leaves every entry under the session roots
 and every observed directory or symlink unknown (`collector_failure`): no
 directory category item or `omp_sessions` unit is archived, moved or
 expired, and the run reports a failure, not a refusal (`janitor cycle` exits
-non-zero). Whenever `collectors.herdr` is configured, every collection asks
-herdr, and category archive preflights ask herdr again before copying and
-before publication. `binary` must be an absolute path; each `session_roots`
+non-zero). Plain files outside the session roots, such as Gitmoot job logs,
+need no answer and go on. Whenever `collectors.herdr` is configured, every
+collection asks herdr, and category archive preflights ask herdr again before
+copying and before publication. `binary` must be an absolute path; each `session_roots`
 entry must be an exact `.../.omp/agent/sessions` store. Without
 `collectors.herdr` nothing changes.
 

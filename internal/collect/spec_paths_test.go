@@ -1023,71 +1023,82 @@ func TestInlineProgramBacktickPathsThatWordsMiss(t *testing.T) {
 func TestInlineProgramBacktickUsageText(t *testing.T) {
 	t.Setenv("HOME", "/opt")
 	for span, want := range map[string][]string{
-		"/opt/run.sh [--force]":                        {"/opt/run.sh"},
-		"/opt/run.sh [-f] [--dry-run]":                 {"/opt/run.sh"},
-		"/opt/run.sh [-1] FILE":                        {"/opt/run.sh"},
-		"/opt/run.sh [--force] FILE":                   {"/opt/run.sh"},
-		"/opt/run.sh [--force] /x/y":                   {"/opt/run.sh", "/x/y"},
-		"/opt/run.sh [--force] ~/x/y":                  {"/opt/run.sh", "/opt/x/y"},
-		"/opt/run.sh [--force] --out=/x/y":             {"/opt/run.sh", "/x/y"},
-		"/opt/run.sh [-a] subcmd [--force]":            {"/opt/run.sh"},
-		"/opt/run.sh [-a] /x/y [--b=/z]":               {"/opt/run.sh", "/x/y", "/z"},
-		"/opt/run.sh [-a] /x/my y":                     {"/opt/run.sh", "/x/my y"},
-		"/opt/run.sh [-a] /x/my y [--b]":               {"/opt/run.sh", "/x/my y"},
-		"/opt/run.sh [-a] --out=/x/my y":               {"/opt/run.sh", "/x/my y"},
-		"/opt/run.sh [-a] ~/my y":                      {"/opt/run.sh", "/opt/my y"},
-		"/opt/run.sh [-a] /x/my y FILE":                {"/opt/run.sh", "/x/my y"},
-		"/opt/run.sh [-a] /x/my y /z/q":                {"/opt/run.sh", "/x/my y", "/z/q"},
-		"/opt/run.sh [-a] /x/my y --out=/z/q":          {"/opt/run.sh", "/x/my y", "/z/q"},
-		"/opt/run.sh [-a] /x/Run [-b] y":               {"/opt/run.sh", "/x/Run", "/x/Run [-b]"},
-		"/opt/run.sh [-a] --out=/x/Run [-b]":           {"/opt/run.sh", "/x/Run", "/x/Run [-b]"},
-		"/opt/run.sh [--in /x/my y --out /z]":          {"/opt/run.sh", "/x/my y", "/z"},
-		"/opt/run.sh [--file\u00a0/x/y]":               {"/opt/run.sh", "/x/y"},
-		"/data/Run [-a] x":                             {"/data/Run", "/data/Run [-a]", "/data/Run [-a] x"},
-		"/data/Run [-a] FILE [-b]":                     {"/data/Run", "/data/Run [-a]"},
-		"/opt/run.sh [--file=/x/y]":                    {"/opt/run.sh", "/x/y"},
-		"/opt/run.sh [--file=/x/my y]":                 {"/opt/run.sh", "/x/my y"},
-		"/opt/run.sh [--file F]":                       {"/opt/run.sh"},
-		"/opt/run.sh [--file /x/y]":                    {"/opt/run.sh", "/x/y"},
-		"/opt/run.sh [--file /x/my y]":                 {"/opt/run.sh", "/x/my y"},
-		"/opt/run.sh [-c | --config /x/my y]":          {"/opt/run.sh", "/x/my y"},
-		"/opt/run.sh [-a --file /x/my y]":              {"/opt/run.sh", "/x/my y"},
-		"/opt/run.sh [-c | --config ~/my y]":           {"/opt/run.sh", "/opt/my y"},
-		"/opt/run.sh [-c ~ approx]":                    {"/opt/run.sh", "/opt"},
-		"/opt/run.sh [-a /x] [--b=/y]":                 {"/opt/run.sh", "/x", "/y"},
-		"/opt/run.sh --in=/x/y [--force]":              {"/opt/run.sh", "/x/y"},
-		"/opt/my tool [--force]":                       {"/opt/my tool", "/opt/my tool [--force]"},
-		"/opt/my tool [--force] FILE":                  {"/opt/my tool", "/opt/my tool [--force] FILE"},
-		"/opt/my tool [--force] /x/y":                  {"/opt/my tool", "/x/y", "/opt/my tool [--force] /x/y"},
-		"~/run.sh [--force]":                           {"/opt/run.sh"},
-		"~/run.sh [--file=~/x]":                        {"/opt/run.sh", "/opt/x"},
-		"~/my tool [--force]":                          {"/opt/my tool"},
-		"~/my tool [--force] FILE":                     {"/opt/my tool", "/opt/my tool [--force] FILE"},
-		"~ approx":                                     {"/opt"},
-		"/opt/run.sh {start":                           nil,
-		"/opt/run.sh /in/*.json":                       nil,
-		"/opt/run.sh /in/*.json [--force]":             nil,
-		"/opt/run.sh [--force] /in/*.json":             nil,
-		"/opt/run.sh [--force] ~nosuchuser/x":          nil,
-		"/opt/run.sh [--force] --out=~nosuchuser/x":    nil,
-		"/opt/run.sh [--force] --out=/in/*.json":       nil,
-		"/opt/run.sh [--file=/in/*.json]":              nil,
-		"/opt/run.sh [-c | --config ~nosuchuser/my y]": nil,
-		"/opt/run.sh --f=~nosuchuser/x":                nil,
-		"/opt/run.sh [--f=~nosuchuser/]":               nil,
-		"/data/Run [1-3]/in.json":                      nil,
-		"/data/Run [1-3]":                              nil,
-		"/data/Run [-1]/in.json":                       nil,
-		"/data/Run [-a] x/in.json":                     nil,
-		"/data/my dir*/in.json":                        nil,
-		"/data/my dir*":                                nil,
-		"/opt/my dir/*.json":                           nil,
-		"/opt/*.json":                                  nil,
-		"~/my dir*/run.sh":                             nil,
-		"~/*.json [--force]":                           nil,
-		"~nosuchuser/x":                                nil,
-		"~nosuchuser/x [--force]":                      nil,
-		"~nosuchuser x":                                nil,
+		"/opt/run.sh [--force]":                          {"/opt/run.sh"},
+		"/opt/run.sh [-f] [--dry-run]":                   {"/opt/run.sh"},
+		"/opt/run.sh [-1] FILE":                          {"/opt/run.sh"},
+		"/opt/run.sh [--force] FILE":                     {"/opt/run.sh"},
+		"/opt/run.sh [--force] /x/y":                     {"/opt/run.sh", "/x/y"},
+		"/opt/run.sh [--force] ~/x/y":                    {"/opt/run.sh", "/opt/x/y"},
+		"/opt/run.sh [--force] --out=/x/y":               {"/opt/run.sh", "/x/y"},
+		"/opt/run.sh [-a] subcmd [--force]":              {"/opt/run.sh"},
+		"/opt/run.sh [-a] /x/y [--b=/z]":                 {"/opt/run.sh", "/x/y", "/z"},
+		"/opt/run.sh [-a] /x/my y":                       {"/opt/run.sh", "/x/my y"},
+		"/opt/run.sh [-a] /x/my y [--b]":                 {"/opt/run.sh", "/x/my y"},
+		"/opt/run.sh [-a] --out=/x/my y":                 {"/opt/run.sh", "/x/my y"},
+		"/opt/run.sh [-a] ~/my y":                        {"/opt/run.sh", "/opt/my y"},
+		"/opt/run.sh [-a] /x/my y FILE":                  {"/opt/run.sh", "/x/my y"},
+		"/opt/run.sh [-a] /x/my y /z/q":                  {"/opt/run.sh", "/x/my y", "/z/q"},
+		"/opt/run.sh [-a] /x/my y --out=/z/q":            {"/opt/run.sh", "/x/my y", "/z/q"},
+		"/opt/run.sh [-a] /x/Run [-b] y":                 {"/opt/run.sh", "/x/Run", "/x/Run [-b]"},
+		"/opt/run.sh [-a] --out=/x/Run [-b]":             {"/opt/run.sh", "/x/Run", "/x/Run [-b]"},
+		"/opt/run.sh /x/my y [-a] /z/q":                  {"/opt/run.sh", "/x/my y", "/z/q"},
+		"/opt/run.sh /x/my y [-a] --out=/z/q":            {"/opt/run.sh", "/x/my y", "/z/q"},
+		"/opt/run.sh /x/my y [-a] FILE [-b]":             {"/opt/run.sh", "/x/my y"},
+		"/opt/run.sh ~/my y [-a] /z/q":                   {"/opt/run.sh", "/opt/my y", "/z/q"},
+		"/opt/run.sh /x/Run [-a] /z/q":                   {"/opt/run.sh", "/x/Run", "/x/Run [-a]", "/z/q"},
+		"/opt/run.sh [-a] --env=K=/x/Run [-b]":           {"/opt/run.sh", "/x/Run", "/x/Run [-b]"},
+		"/opt/run.sh [-a] --out=/a:/x/Run [-b]":          {"/opt/run.sh", "/a", "/x/Run", "/x/Run [-b]"},
+		"/opt/run.sh [--out=/x/my dir_1:/z]":             {"/opt/run.sh", "/x/my dir_1", "/z"},
+		"/opt/run.sh [-a] --in=file:///x/Run [-b]":       {"/opt/run.sh", "/x/Run", "/x/Run [-b]"},
+		"/opt/run.sh [-a] /x/f=g [-b]":                   {"/opt/run.sh", "/x/f=g", "/x/f=g [-b]"},
+		"/opt/run.sh [-a]" + strings.Repeat(" word", 60): {"/opt/run.sh"},
+		"/opt/run.sh [--in /x/my y --out /z]":            {"/opt/run.sh", "/x/my y", "/z"},
+		"/opt/run.sh [--file\u00a0/x/y]":                 {"/opt/run.sh", "/x/y"},
+		"/data/Run [-a] x":                               {"/data/Run", "/data/Run [-a]", "/data/Run [-a] x"},
+		"/data/Run [-a] FILE [-b]":                       {"/data/Run", "/data/Run [-a]"},
+		"/opt/run.sh [--file=/x/y]":                      {"/opt/run.sh", "/x/y"},
+		"/opt/run.sh [--file=/x/my y]":                   {"/opt/run.sh", "/x/my y"},
+		"/opt/run.sh [--file F]":                         {"/opt/run.sh"},
+		"/opt/run.sh [--file /x/y]":                      {"/opt/run.sh", "/x/y"},
+		"/opt/run.sh [--file /x/my y]":                   {"/opt/run.sh", "/x/my y"},
+		"/opt/run.sh [-c | --config /x/my y]":            {"/opt/run.sh", "/x/my y"},
+		"/opt/run.sh [-a --file /x/my y]":                {"/opt/run.sh", "/x/my y"},
+		"/opt/run.sh [-c | --config ~/my y]":             {"/opt/run.sh", "/opt/my y"},
+		"/opt/run.sh [-c ~ approx]":                      {"/opt/run.sh", "/opt"},
+		"/opt/run.sh [-a /x] [--b=/y]":                   {"/opt/run.sh", "/x", "/y"},
+		"/opt/run.sh --in=/x/y [--force]":                {"/opt/run.sh", "/x/y"},
+		"/opt/my tool [--force]":                         {"/opt/my tool", "/opt/my tool [--force]"},
+		"/opt/my tool [--force] FILE":                    {"/opt/my tool", "/opt/my tool [--force] FILE"},
+		"/opt/my tool [--force] /x/y":                    {"/opt/my tool", "/x/y", "/opt/my tool [--force] /x/y"},
+		"~/run.sh [--force]":                             {"/opt/run.sh"},
+		"~/run.sh [--file=~/x]":                          {"/opt/run.sh", "/opt/x"},
+		"~/my tool [--force]":                            {"/opt/my tool"},
+		"~/my tool [--force] FILE":                       {"/opt/my tool", "/opt/my tool [--force] FILE"},
+		"~ approx":                                       {"/opt"},
+		"/opt/run.sh {start":                             nil,
+		"/opt/run.sh /in/*.json":                         nil,
+		"/opt/run.sh /in/*.json [--force]":               nil,
+		"/opt/run.sh [--force] /in/*.json":               nil,
+		"/opt/run.sh [--force] ~nosuchuser/x":            nil,
+		"/opt/run.sh [--force] --out=~nosuchuser/x":      nil,
+		"/opt/run.sh [--force] --out=/in/*.json":         nil,
+		"/opt/run.sh [--file=/in/*.json]":                nil,
+		"/opt/run.sh [-c | --config ~nosuchuser/my y]":   nil,
+		"/opt/run.sh --f=~nosuchuser/x":                  nil,
+		"/opt/run.sh [--f=~nosuchuser/]":                 nil,
+		"/data/Run [1-3]/in.json":                        nil,
+		"/data/Run [1-3]":                                nil,
+		"/data/Run [-1]/in.json":                         nil,
+		"/data/Run [-a] x/in.json":                       nil,
+		"/data/my dir*/in.json":                          nil,
+		"/data/my dir*":                                  nil,
+		"/opt/my dir/*.json":                             nil,
+		"/opt/*.json":                                    nil,
+		"~/my dir*/run.sh":                               nil,
+		"~/*.json [--force]":                             nil,
+		"~nosuchuser/x":                                  nil,
+		"~nosuchuser/x [--force]":                        nil,
+		"~nosuchuser x":                                  nil,
 	} {
 		cmd := "python3 -c '\n\"\"\"Usage: `" + span + "`.\"\"\"\n'"
 		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields, noentry.Guard{})
@@ -1108,15 +1119,21 @@ func TestInlineProgramBacktickUsageText(t *testing.T) {
 // Wherever a path stands in usage text, and whatever follows it, it is found
 // or the line stays unresolved: a silent miss would let it be removed.
 func TestInlineProgramUsageTextNeverMissesAPath(t *testing.T) {
-	paths := []string{"/x/a", "/x/my b", "/x/c d e", "/x/Run [-q]", "/x/f=g"}
+	paths := []string{"/x/a", "/x/my b", "/x/c d e", "/x/Run [-q]", "/x/f=g", "/x/f=g [-z]"}
 	words := []string{"FILE", "-v", ">", "--n=1", "|", "~", "a=b", "[-z]", "[--k V]"}
 	rng := rand.New(rand.NewPCG(406, 1))
 	for range 500 {
-		span := "/opt/my tool [-a]"
+		span := "/opt/my tool"
 		want := []string{"/opt/my tool"}
+		if rng.IntN(2) == 0 {
+			path := paths[rng.IntN(len(paths))]
+			span += []string{" ", " --in="}[rng.IntN(2)] + path
+			want = append(want, path)
+		}
+		span += " [-a]"
 		for range 1 + rng.IntN(6) {
 			path := paths[rng.IntN(len(paths))]
-			switch form := rng.IntN(6); {
+			switch form := rng.IntN(9); {
 			case form == 0:
 				span += " " + path
 			case form == 1:
@@ -1125,6 +1142,12 @@ func TestInlineProgramUsageTextNeverMissesAPath(t *testing.T) {
 				span += " [--in " + path + " -v]"
 			case form == 3 && !strings.Contains(path, "["):
 				span += " [-i | --in=" + path + "]"
+			case form == 6:
+				span += " --env=K=" + path
+			case form == 7:
+				span += " --out=/a:" + path
+			case form == 8:
+				span += " --in=file://" + path
 			default:
 				span += " " + words[rng.IntN(len(words))]
 				continue

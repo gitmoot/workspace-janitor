@@ -270,7 +270,10 @@ func (w *gitWalk) config(path string, in gitConfig) bool {
 		case "objectformat":
 			w.sha256[in.gitDir] = strings.EqualFold(value, "sha256")
 		case "worktree":
-			w.trees[in.gitDir] = append(w.trees[in.gitDir], under(in.gitDir, value))
+			// The configuration is read once for each checkout.
+			if tree := under(in.gitDir, value); !slices.Contains(w.trees[in.gitDir], tree) {
+				w.trees[in.gitDir] = append(w.trees[in.gitDir], tree)
+			}
 		}
 		if w.guard.Overlaps(under(in.gitDir, value)) || in.checkout != "" && w.guard.Overlaps(under(in.checkout, value)) {
 			return true

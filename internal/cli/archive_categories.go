@@ -658,7 +658,7 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 			continue
 		}
 		item.Category, item.Kind = category.Name, string(category.Kind)
-		if herdrGap != nil && (entry.Kind == core.EntryKindDirectory || policy.Collectors.Herdr.Reaches(entry.Path, false)) {
+		if herdrGap != nil && policy.Collectors.Herdr.NeedsAnswer(entry.Path, entry.Kind) {
 			item.Status, item.Reasons = categoryFailed, []string{herdrGap.Error()}
 			failures = append(failures, fmt.Errorf("%s: %w", item.Path, herdrGap))
 			report.Items = append(report.Items, item)
@@ -797,11 +797,6 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 			}
 			rule := categoryRule(category, name, item.Path, owner, release)
 			scope := workspacearchive.BindingScope(ctx, policy, rule, policy.Collectors.ProcRoot, &dependents)
-			if err := dependents.Err(); err != nil {
-				// Certain to be refused: do not scan the tree first.
-				item.Reasons = []string{"archive inspection refused: " + err.Error()}
-				continue
-			}
 			inspection, err := workspacearchive.Inspect(ctx, rule, scope)
 			item.PublishedNameMatches = inspection.PublishedNameMatches
 			if len(inspection.PublishedSecrets) > 0 {
@@ -910,7 +905,8 @@ func createCategoryArchive(ctx context.Context, db *store.Store, paths config.Pa
 }
 
 // herdrRecheck asks herdr afresh at each archive preflight (before the
-// copy and before publication) for directories and session-store units;
+// copy and before publication) for paths that need its answer
+// (config.HerdrCollector.NeedsAnswer);
 // one answer takes about 30 ms and a run archives at most
 // max_items_per_cycle items per category. Nil (herdr not configured)
 // checks nothing.
@@ -938,32 +934,29 @@ func (r *herdrRefusal) Error() string {
 }
 
 // check returns a *herdrRefusal when a live herdr agent resumes a session
-// that archiving path would cover (config.HerdrCollector.Reaches) or when
-// a configured herdr seat's working directory lies at or inside path, and
-// a plain error (a failure) when herdr gave no answer.
+// that archiving path would cover or when a configured herdr seat's working
+// directory lies at or inside path, and a plain error (a failure) when
+// herdr gave no answer about a path that needs it.
 func (h *herdrRecheck) check(ctx context.Context, path string) error {
 	if h == nil {
 		return nil
 	}
-	info, err := os.Lstat(path)
-	isDir := err == nil && info.IsDir()
-	reachesSession := h.cfg.Reaches(path, isDir)
-	if !isDir && !reachesSession {
+	var kind core.EntryKind
+	if info, err := os.Lstat(path); err == nil {
+		kind = collect.KindOf(info.Mode())
+	}
+	if !h.cfg.NeedsAnswer(path, kind) {
 		return nil
 	}
 	sessions, err := collect.ListHerdrSessions(ctx, h.cfg, h.timeout)
 	if err != nil {
 		return fmt.Errorf("herdr agent list is unknown, so %s is not archived: %w", path, err)
 	}
-	if reachesSession {
-		if live := sessions.Holds(path); live != "" {
-			return &herdrRefusal{kind: core.ProtectLiveAgentSession, reason: live}
-		}
+	if live := sessions.Holds(path); live != "" {
+		return &herdrRefusal{kind: core.ProtectLiveAgentSession, reason: live}
 	}
-	if isDir {
-		if seat := sessions.HoldsSeat(path); seat != "" {
-			return &herdrRefusal{kind: core.ProtectRegisteredAgent, reason: seat}
-		}
+	if seat := sessions.HoldsSeat(path); seat != "" {
+		return &herdrRefusal{kind: core.ProtectRegisteredAgent, reason: seat}
 	}
 	return nil
 }

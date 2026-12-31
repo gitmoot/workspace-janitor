@@ -96,7 +96,7 @@ func (e *Engine) recollectMoved(ctx context.Context, item core.CleanupItem) (cor
 // collect.ErrArchiveVerifyDeferred along with the entry, which stays
 // protected.
 func (e *Engine) observeEntry(ctx context.Context, path string, deep, full bool) (core.Entry, error) {
-	result, err := e.observeAround(ctx, path, deep, full)
+	result, err := e.observeAround(ctx, path, "", deep, full)
 	if err != nil {
 		return core.Entry{}, err
 	}
@@ -115,9 +115,10 @@ func (e *Engine) observeEntry(ctx context.Context, path string, deep, full bool)
 // result whose reference collectors did not all complete. A sibling the
 // walk could not read counts against neither path nor its absence
 // (collect.ObservedEvidenceGap): live 2026-12-09, a dangling symlink in /root
-// refused every quarantine of a /root child. With full, path's workspace
-// archive is verified in full, under its own budget.
-func (e *Engine) observeAround(ctx context.Context, path string, deep, full bool) (collect.Result, error) {
+// refused every quarantine of a /root child. recorded is the kind of the
+// object a receipt moved from path, empty when path is no original. With
+// full, path's workspace archive is verified in full, under its own budget.
+func (e *Engine) observeAround(ctx context.Context, path string, recorded core.EntryKind, deep, full bool) (collect.Result, error) {
 	opts := e.Collect
 	opts.DeepSize = deep
 	opts.VerifyArchiveContents = full
@@ -132,13 +133,14 @@ func (e *Engine) observeAround(ctx context.Context, path string, deep, full bool
 	if err != nil {
 		return collect.Result{}, err
 	}
-	if err := collect.ObservedEvidenceGap(result, path, len(opts.AgentSources) != 0); err != nil {
+	if err := collect.ObservedEvidenceGap(result, path, recorded, opts.Herdr, len(opts.AgentSources) != 0); err != nil {
 		return collect.Result{}, fmt.Errorf("%s %w", path, err)
 	}
 	return result, nil
 }
 
-// originalReferences re-checks the original pathname, because services or
+// originalReferences re-checks the original pathname of an object of the
+// given kind, because services or
 // jobs can begin referring to it after the quarantine move. Only references
 // at or under the source count: its siblings say nothing about this item,
 // and a home directory's parent always has some live reference.
@@ -148,10 +150,10 @@ func (e *Engine) observeAround(ctx context.Context, path string, deep, full bool
 // one and expiry never touches it, so occupancy alone does not block; a
 // reference into it still does, because it may be waiting for the
 // original content.
-func (e *Engine) originalReferences(ctx context.Context, source string) error {
+func (e *Engine) originalReferences(ctx context.Context, source string, kind core.EntryKind) error {
 	// Only references are read here, and no archive binding affects them,
 	// so the source's archive is not re-read.
-	result, err := e.observeAround(ctx, source, false, false)
+	result, err := e.observeAround(ctx, source, kind, false, false)
 	if err != nil {
 		return err
 	}
@@ -206,7 +208,7 @@ func (e *Engine) eligible(ctx context.Context, item core.CleanupItem, original b
 		return err
 	}
 	if original {
-		if err := e.originalReferences(ctx, item.Source); err != nil {
+		if err := e.originalReferences(ctx, item.Source, item.Entry.Kind); err != nil {
 			return err
 		}
 	}
@@ -354,7 +356,7 @@ func (e *Engine) eligibleCompanion(ctx context.Context, item core.CleanupItem) e
 	if suffix == "" {
 		return nil
 	}
-	if err := e.originalReferences(ctx, item.Source+suffix); err != nil {
+	if err := e.originalReferences(ctx, item.Source+suffix, core.EntryKindFile); err != nil {
 		return fmt.Errorf("companion: %w", err)
 	}
 	path := item.Destination + suffix
@@ -393,12 +395,13 @@ func (e *Engine) receiptPolicy() safety.Policy {
 
 // liveSessionFootprint holds a receipt to herdr by its original footprint,
 // not by inventory: once quarantined, its original pathname is gone, so no
-// collection of the original's parent observes it or runs herdr. When the
+// collection of the original's parent observes it. When the
 // recorded original path could move a live session (config.HerdrCollector
 // .Reaches: it lies in a session store, or was a real directory holding
 // one), herdr is asked; a live session there refuses (live_agent_session),
-// and herdr not answering is a failure, not a refusal. Session artifacts
-// are exempt (owner decision, 2026-11-09).
+// and herdr not answering is a failure, not a refusal. A seat's working
+// directory is found by originalReferences instead. Session artifacts are
+// exempt (owner decision, 2026-11-09).
 func (e *Engine) liveSessionFootprint(ctx context.Context, item core.CleanupItem) error {
 	cfg := e.Collect.Herdr
 	if !cfg.Reaches(item.Source, item.Entry.Kind == core.EntryKindDirectory) {
@@ -447,7 +450,7 @@ func (e *Engine) eligibleLeftoverCompanion(ctx context.Context, item core.Cleanu
 	if err := e.liveSessionFootprint(ctx, item); err != nil {
 		return err
 	}
-	if err := e.originalReferences(ctx, source); err != nil {
+	if err := e.originalReferences(ctx, source, core.EntryKindFile); err != nil {
 		return err
 	}
 	rule, err := e.boundRule(item)

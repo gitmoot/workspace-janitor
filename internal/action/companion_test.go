@@ -16,6 +16,62 @@ import (
 	"github.com/gitmoot/workspace-janitor/internal/workspacearchive"
 )
 
+// While herdr gives no answer, a directory (it may hold a seat's working
+// directory) is neither quarantined nor deleted; a plain file outside every
+// session store, such as a Gitmoot job log, is both.
+func TestHerdrOutageHoldsDirectoriesNotPlainFiles(t *testing.T) {
+	outage := func(t *testing.T, e *Engine) {
+		t.Helper()
+		binary := filepath.Join(t.TempDir(), "herdr")
+		if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.Collect.Herdr = &config.HerdrCollector{Binary: binary, SessionRoots: []string{filepath.Join(t.TempDir(), ".omp", "agent", "sessions")}}
+	}
+	for name, directory := range map[string]bool{"plain file": false, "directory": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			prepared := func() (*Engine, core.CleanupItem, *time.Time) {
+				e, root, clock := fixtureEngine(t)
+				source := filepath.Join(root, "job.log")
+				var err error
+				if directory {
+					err = os.Mkdir(source, 0o700)
+				} else {
+					err = os.WriteFile(source, []byte("log"), 0o600)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				return e, prepareFixture(t, e, source, core.Retention30Days), clock
+			}
+			check := func(step string, item core.CleanupItem, err error, done core.CleanupState) {
+				t.Helper()
+				if directory {
+					if err == nil || item.State == done || !strings.Contains(err.Error(), "herdr") {
+						t.Fatalf("%s without herdr's answer: %s %v, want it held", step, item.State, err)
+					}
+				} else if err != nil || item.State != done {
+					t.Fatalf("%s: %s %v, want %s", step, item.State, err, done)
+				}
+			}
+			e, item, _ := prepared()
+			outage(t, e)
+			item, err := e.Quarantine(ctx, item)
+			check("quarantine", item, err, core.CleanupQuarantined)
+
+			e, item, clock := prepared()
+			if item, err = e.Quarantine(ctx, item); err != nil {
+				t.Fatal(err)
+			}
+			*clock = clock.Add(31 * 24 * time.Hour)
+			outage(t, e)
+			item, err = e.Delete(ctx, item)
+			check("deletion", item, err, core.CleanupDeleted)
+		})
+	}
+}
+
 // companionFixture prepares an OMP-session-like unit: a directory whose
 // "<name>.jsonl" sibling is bound with it as its companion.
 func companionFixture(t *testing.T) (*Engine, core.CleanupItem, *time.Time) {

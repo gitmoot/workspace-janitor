@@ -274,9 +274,10 @@ type Collectors struct {
 	// mount sources are blocking service references. Empty disables it.
 	DockerSocket string `yaml:"docker_socket" json:"docker_socket"`
 	// Herdr, when set, asks herdr which OMP session each live agent resumes
-	// (owner, 2026-11-18): a session under SessionRoots that one names is
-	// never archived, quarantined or expired. Herdr configured but not
-	// answering leaves every entry under SessionRoots unknown.
+	// (owner, 2026-11-18) and which directory each seat works in: neither is
+	// ever archived, quarantined or expired. Herdr configured but not
+	// answering leaves every path that HerdrCollector.NeedsAnswer names
+	// unknown.
 	Herdr *HerdrCollector `yaml:"herdr" json:"herdr,omitempty"`
 }
 
@@ -360,6 +361,22 @@ func (h *HerdrCollector) ReachesReal(real string, realDir bool) bool {
 	return unknown || h.CoversReal(real) || realDir && slices.ContainsFunc(stores, func(store string) bool {
 		return store != real && core.PathWithin(store, real)
 	})
+}
+
+// NeedsAnswer is the one rule for whether path, of the given kind, may be
+// archived, moved or deleted only once herdr has answered: a directory or a
+// symlink may be or hold a configured seat's working directory, and anything
+// in a session store may be a live session. A regular or special file
+// elsewhere is neither, and any other kind needs the answer. A nil collector
+// needs none.
+func (h *HerdrCollector) NeedsAnswer(path string, kind core.EntryKind) bool {
+	return h != nil && h.NeedsAnswerReal(RealParent(path), kind)
+}
+
+// NeedsAnswerReal is NeedsAnswer for real, a path already resolved
+// (RealParent).
+func (h *HerdrCollector) NeedsAnswerReal(real string, kind core.EntryKind) bool {
+	return kind != core.EntryKindFile && kind != core.EntryKindSpecial || h.ReachesReal(real, false)
 }
 
 // maxRealPathLinks bounds how many symlinks ResolvePath follows.

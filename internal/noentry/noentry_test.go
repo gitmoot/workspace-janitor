@@ -215,6 +215,25 @@ func TestLeadsGitFollowsMetadata(t *testing.T) {
 	}
 }
 
+// A configuration read again for each checkout it names adds none twice:
+// otherwise every reading multiplies the checkouts still to visit.
+func TestGitWalkRecordsEachWorktreeOnce(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "repo")
+	if out, err := exec.Command("git", "init", "-q", repo).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	gitDir := filepath.Join(repo, ".git")
+	config := filepath.Join(gitDir, "config")
+	write(t, config, "[core]\n\tworktree = /x/a\n\tworktree = /x/b\n\tworktree = /x/a\n")
+	w := newGitWalk(New([]string{"/x/held"}))
+	for range 2 {
+		w.config(config, gitConfig{gitDir: gitDir})
+	}
+	if got := w.trees[gitDir]; !slices.Equal(got, []string{"/x/a", "/x/b"}) {
+		t.Fatalf("recorded worktrees %q", got)
+	}
+}
+
 func write(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

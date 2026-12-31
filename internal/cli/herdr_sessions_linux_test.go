@@ -560,6 +560,48 @@ exec /bin/cat %[1]s/idle.json`, dir, liveFrom))
 	}
 }
 
+// A directory that becomes a seat's working directory between the run's
+// observation and the copy or the publication is refused as well, and an
+// item kept back like that uses none of the max_items_per_cycle places.
+func TestHerdrSeatIsAskedAgainBeforeCopyAndPublication(t *testing.T) {
+	for name, seatFrom := range map[string]int{"before the copy": 2, "before publication": 3} {
+		t.Run(name, func(t *testing.T) {
+			x := newCategoryFixture(t)
+			x.maxItems = 1
+			x.write(t)
+			dir := t.TempDir()
+			// The oldest candidate comes first, so calls 2 and 3 are its own.
+			seat := x.scratch(t, "seat", map[string]string{"notes.txt": "data\n"})
+			next := x.scratch(t, "next", map[string]string{"notes.txt": "data\n"})
+			backdate(t, seat, 3*categoryIdleAge)
+			backdate(t, next, 2*categoryIdleAge)
+			writeHerdrAnswer(t, filepath.Join(dir, "free.json"), herdrSeatsJSON(t, []map[string]any{}))
+			writeHerdrAnswer(t, filepath.Join(dir, "seat.json"), herdrSeatsJSON(t, []map[string]any{
+				{"agent": "omp", "name": "newcomer", "pane_id": "", "hibernated": true, "cwd": seat},
+			}))
+			attachHerdrScript(t, x, fmt.Sprintf(`n=$(/bin/cat %[1]s/count 2>/dev/null || echo 0); n=$((n+1)); echo $n > %[1]s/count
+if [ $n -ge %[2]d ]; then exec /bin/cat %[1]s/seat.json; fi
+exec /bin/cat %[1]s/free.json`, dir, seatFrom))
+
+			report := x.categories(t, false)
+			if item := categoryItem(t, report, seat); item.Status != categoryRefused ||
+				!reasonsContain(item, string(core.ProtectRegisteredAgent)) || !reasonsContain(item, `"newcomer"`) || report.Failed != 0 {
+				t.Fatalf("directory that became a seat's %s not refused: %+v (report %+v)", name, item, report)
+			}
+			records, err := store.ReadCategoryArchives(context.Background(), x.paths(t).DatabaseFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(records) != 1 || records[0].Path != next {
+				t.Fatalf("recorded archives %+v, want only the next candidate", records)
+			}
+			if item := categoryItem(t, report, next); item.Status != categoryArchived {
+				t.Fatalf("the item kept back used the only place: %+v", item)
+			}
+		})
+	}
+}
+
 // A restore never replaces a session path that exists again: the
 // recreated folder or transcript is left as it is, and the quarantined unit
 // stays in quarantine.
@@ -856,8 +898,15 @@ func attachFakeHerdr(t *testing.T, x *categoryFixture) string {
 	t.Helper()
 	answer := filepath.Join(t.TempDir(), "herdr-answer.json")
 	writeHerdrAnswer(t, answer, `{"id":"cli:agent:list","result":{"type":"agent_list","agents":[]}}`)
+	attachHerdrScript(t, x, "exec /bin/cat "+answer)
+	return answer
+}
+
+// attachHerdrScript configures x's herdr as a shell script with this body.
+func attachHerdrScript(t *testing.T, x *categoryFixture, body string) {
+	t.Helper()
 	binary := filepath.Join(t.TempDir(), "herdr")
-	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexec /bin/cat "+answer+"\n"), 0o755); err != nil {
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	sessionsRoot := filepath.Join(x.home, ".omp", "agent", "sessions")
@@ -867,7 +916,6 @@ func attachFakeHerdr(t *testing.T, x *categoryFixture) string {
 	}
 	x.writePolicy(t, strings.Replace(string(raw), "collectors:\n",
 		"collectors:\n  herdr:\n    binary: "+binary+"\n    session_roots: ["+sessionsRoot+"]\n", 1))
-	return answer
 }
 
 func herdrSeatsJSON(t *testing.T, seats []map[string]any) string {

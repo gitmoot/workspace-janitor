@@ -1532,45 +1532,74 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 		}
 		program, rest := usage[1], usage[2]
 		considerExpanded(program, dotted)
-		// The text does not say where a name with spaces or brackets ends, so
-		// a name is read up to every later word end. literals does that where
-		// brackets follow: there they are part of the name, not a pattern.
-		literals := func(head, tail string) {
-			if paths, ok := expandPathname(head); ok {
-				for _, path := range paths {
-					for _, word := range wordSpans(tail) {
-						emit(path + tail[:word[1]])
+		// readFrom returns the paths that text, which begins at a path start,
+		// names as one path.
+		readFrom := func(text string) []string {
+			if hasFileScheme(text) {
+				kind, local := classifyURL(text)
+				if kind == localFileURL {
+					return []string{local}
+				}
+				unresolved = append(unresolved, text)
+				return nil
+			}
+			paths, ok := expandPathname(text)
+			if !ok {
+				unresolved = append(unresolved, text)
+				return nil
+			}
+			return paths
+		}
+		// readSpan reads each word of text by itself. The text does not say
+		// where a name with spaces or brackets ends, so it also reads each
+		// path start up to every later word end, on into tail: the brackets
+		// there are part of the name, not a pattern.
+		readSpan := func(text, tail string) {
+			words := wordSpans(text)
+			if len(words) == 0 {
+				return
+			}
+			tail = text[words[len(words)-1][1]:] + tail
+			tailWords := wordSpans(tail)
+			for i, word := range words {
+				field := text[word[0]:word[1]]
+				considerExpanded(field, dotted)
+				for _, at := range pathStarts(field) {
+					start := word[0] + at
+					if colon := strings.IndexByte(text[start:], ':'); colon > 0 {
+						// The name may also end in a path list.
+						for _, path := range readFrom(text[start : start+colon]) {
+							emit(path)
+						}
+					}
+					var paths []string
+					for _, last := range words[i:] {
+						paths = slices.DeleteFunc(readFrom(text[start:last[1]]), nameTooLong)
+						if len(paths) == 0 {
+							break
+						}
+						for _, path := range paths {
+							emit(path)
+						}
+					}
+					for _, path := range paths {
+						for _, last := range tailWords {
+							name := path + tail[:last[1]]
+							if nameTooLong(name) {
+								break
+							}
+							emit(name)
+						}
 					}
 				}
 			}
 		}
-		literals(program, rest)
+		readSpan(program, rest)
 		for _, part := range usagePart.FindAllStringSubmatchIndex(rest, -1) {
-			start, end, option := part[0], part[1], part[2] >= 0
-			if option {
-				start, end = part[2], part[3]
-			}
-			text := rest[start:end]
-			words := wordSpans(text)
-			for i, word := range words {
-				field := text[word[0]:word[1]]
-				considerExpanded(field, dotted)
-				// "~ approx" is two words: no user name holds a space.
-				if !strings.HasPrefix(field, "/") && !strings.Contains(field, "=") && !hasFileScheme(field) &&
-					!(strings.HasPrefix(field, "~") && strings.Contains(field, "/")) {
-					continue
-				}
-				for _, last := range words[i+1:] {
-					considerExpanded(text[word[0]:last[1]], dotted)
-				}
-				if !option {
-					_, value, ok := strings.Cut(field, "=")
-					if !ok {
-						value = field
-					}
-					nameEnd := words[len(words)-1][1]
-					literals(text[word[1]-len(value):nameEnd], rest[start+nameEnd:])
-				}
+			if part[2] >= 0 {
+				readSpan(rest[part[2]:part[3]], "")
+			} else {
+				readSpan(rest[part[0]:part[1]], rest[part[1]:])
 			}
 		}
 	}
@@ -1855,6 +1884,45 @@ func classifyURL(s string) (urlKind, string) {
 		return ambiguousFileURL, ""
 	}
 	return localFileURL, decoded
+}
+
+// pathStarts returns where in word a path may begin: at its start, after an
+// "=" and after a ":". A path list may have begun in an earlier word, so a
+// ":" counts without an "=" before it.
+func pathStarts(word string) []int {
+	var starts []int
+	add := func(at int) {
+		rest := word[at:]
+		// "~ approx" is two words: no user name holds a space.
+		if (strings.HasPrefix(rest, "/") || hasFileScheme(rest) || strings.HasPrefix(rest, "~") && strings.Contains(rest, "/")) &&
+			!slices.Contains(starts, at) {
+			starts = append(starts, at)
+		}
+	}
+	at, name := 0, ""
+	for {
+		add(at)
+		seg := word[at:]
+		if kind, _ := classifyURL(seg); kind != notURL && !isPathListName(name) {
+			return starts
+		}
+		for i := range len(seg) {
+			if seg[i] == ':' {
+				add(at + i + 1)
+			}
+		}
+		var ok bool
+		if name, _, ok = strings.Cut(seg, "="); !ok {
+			return starts
+		}
+		at += len(name) + 1
+	}
+}
+
+// nameTooLong reports whether the last name in path is longer than a file
+// name can be. Text added to such a path never makes it one that exists.
+func nameTooLong(path string) bool {
+	return len(path)-strings.LastIndexByte(path, '/')-1 > 255
 }
 
 // hasFileScheme reports whether s starts with the file: scheme.

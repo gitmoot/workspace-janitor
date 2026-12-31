@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
 )
 
@@ -434,6 +435,24 @@ func TestDeepSizeSharesOneBudgetPerRootByDefault(t *testing.T) {
 	}
 	if entry := entryFor(t, result, hidden); !entry.SizeIsDeep || hasSignal(entry, "deep_size_skipped") {
 		t.Fatalf("inventory scans must still deep-size dot-named entries: %+v", entry)
+	}
+}
+
+// A cache with a max_bytes limit has its own budget in an inventory scan: an
+// earlier sibling cannot leave it unmeasured, and it takes nothing from the
+// siblings after it.
+func TestDeepSizeMeasuresALimitedCacheOnItsOwnBudget(t *testing.T) {
+	for _, limited := range []string{"b-small", "a-big"} {
+		t.Run(limited, func(t *testing.T) {
+			root, _, small, _ := budgetFixture(t)
+			opts := fixtureOptions(root)
+			opts.DeepSize = true
+			opts.Limits.DeepSizeMaxEntries = 10
+			opts.WorktreePolicy = &config.Policy{Caches: []config.CacheRule{{Path: filepath.Join(root, limited), MaxBytes: 1}}}
+			if entry := entryFor(t, run(t, opts), small); !entry.SizeIsDeep || entry.SizeIsLowerBound || entry.SizeBytes < 2 {
+				t.Fatalf("small entry not measured: %+v", entry)
+			}
+		})
 	}
 }
 

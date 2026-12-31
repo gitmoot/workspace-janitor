@@ -178,6 +178,16 @@ func TestDependentIndexOverItsBoundRefusesEveryTree(t *testing.T) {
 	}
 }
 
+// The refusal is certain, so it comes before anything of the tree is read:
+// here the tree is not even there.
+func TestInspectRefusesAFailedIndexBeforeTheTree(t *testing.T) {
+	f := newFixture(t)
+	f.scope.Dependents = BuildDependentIndex(context.Background(), f.scope.SearchRoots, 1, noentry.Guard{})
+	if _, err := Inspect(context.Background(), f.rule, f.scope); err == nil || !strings.Contains(err.Error(), "dependent index") {
+		t.Fatalf("failed index did not refuse first: %v", err)
+	}
+}
+
 // An unresolvable symlink outside a tree may reach it, so it refuses every
 // tree it lies outside, exactly like the per-tree walk.
 func TestDependentIndexRefusesUnresolvableLinks(t *testing.T) {

@@ -117,6 +117,10 @@ func inspect(ctx context.Context, rule config.WorkspaceArchiveRule, scope Scope)
 	if len(scope.SearchRoots) == 0 {
 		return nil, errors.New("external dependent scan requires at least one search root")
 	}
+	if scope.Dependents != nil && scope.Dependents.Err() != nil {
+		// Certain to be refused: do not scan the tree first.
+		return nil, scope.Dependents.Err()
+	}
 	in := &inspected{}
 	ok := false
 	defer func() {
