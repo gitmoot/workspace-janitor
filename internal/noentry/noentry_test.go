@@ -167,6 +167,17 @@ func TestLeadsGitFollowsMetadata(t *testing.T) {
 			link(t, open, filepath.Join(repo, ".git", "refs"))
 			return repo
 		},
+		// Behind the link, ".." is the parent of the directory linked to.
+		"relative alternate of a linked store": func(t *testing.T, repo, held string) string {
+			open := filepath.Join(filepath.Dir(repo), "open")
+			write(t, filepath.Join(open, "deep", "objects", "info", "alternates"), "../../lib/objects\n")
+			write(t, filepath.Join(open, "lib", "objects", "info", "alternates"), filepath.Join(held, "objects")+"\n")
+			if err := os.RemoveAll(filepath.Join(repo, ".git", "objects")); err != nil {
+				t.Fatal(err)
+			}
+			link(t, filepath.Join(open, "deep", "objects"), filepath.Join(repo, ".git", "objects"))
+			return repo
+		},
 		// No index names the submodule: only the store itself shows it.
 		"submodule store of a linked worktree": func(t *testing.T, repo, held string) string {
 			linked := filepath.Join(filepath.Dir(repo), "linked")
@@ -195,7 +206,9 @@ func TestLeadsGitFollowsMetadata(t *testing.T) {
 			if New([]string{other}).LeadsGit(checkout) {
 				t.Fatal("control: refused although nothing leads into the listed directory")
 			}
-			if !New([]string{held}).LeadsGit(checkout) {
+			// Asked twice: the second answer comes from what the scan shares.
+			leads := New([]string{held}).GitChecker()
+			if !leads(checkout) || !leads(checkout) {
 				t.Error("the way into the held directory was not seen")
 			}
 		})
@@ -216,5 +229,25 @@ func link(t *testing.T, target, path string) {
 	t.Helper()
 	if err := os.Symlink(target, path); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The alternate spells the held directory but leads elsewhere, because ".."
+// follows a link. Only a walk that enters the held one finds the link in it.
+func TestLeadsGitWalksOnlyResolvedPaths(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, held := filepath.Join(root, "repo"), filepath.Join(root, "held")
+	write(t, filepath.Join(root, "open", "deep", "er", "file"), "")
+	write(t, filepath.Join(root, "open", "deep", "held", "objects", "ab", "file"), "")
+	link(t, filepath.Join(root, "open", "deep", "er"), filepath.Join(root, "hop"))
+	write(t, filepath.Join(held, "objects", "ab", "file"), "")
+	link(t, held, filepath.Join(held, "objects", "ab", "back"))
+	write(t, filepath.Join(repo, ".git", "HEAD"), "ref: refs/heads/main\n")
+	write(t, filepath.Join(repo, ".git", "objects", "info", "alternates"), root+"/hop/../held/objects\n")
+	if New([]string{held}).LeadsGit(repo) {
+		t.Error("the check entered the held directory")
 	}
 }

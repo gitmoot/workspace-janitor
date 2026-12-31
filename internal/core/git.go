@@ -24,5 +24,6 @@ func GitIsolationEnv() []string {
 // GitCeilingEnv keeps Git in the directory it is run in. Without it a .git
 // that is no repository, such as an empty one, sends Git up to the enclosing
 // repository. The parent is named through the working directory, so it also
-// holds after -C, in a submodule and for a path with a colon.
+// holds after -C, in a submodule and for a path with a colon. It needs /proc:
+// elsewhere Git ignores it, so this holds on Linux only.
 const GitCeilingEnv = "GIT_CEILING_DIRECTORIES=/proc/self/cwd/.."

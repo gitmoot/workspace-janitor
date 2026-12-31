@@ -27,12 +27,20 @@ const (
 // either. A nested checkout that is no submodule is not looked for: finding it
 // takes a walk of the whole checkout. docs/policy-reference.md names this
 // limit.
-func (g Guard) LeadsGit(dir string) bool {
+func (g Guard) LeadsGit(dir string) bool { return g.GitChecker()(dir) }
+
+// GitChecker returns LeadsGit for the checkouts of one scan. It examines what
+// they share, the common directory with its objects, once per repository.
+func (g Guard) GitChecker() func(dir string) bool {
 	if g.Empty() {
-		return false
+		return func(string) bool { return false }
 	}
-	w := gitWalk{guard: g, seen: map[string]bool{}, trees: map[string][]string{}, sha256: map[string]bool{}}
-	return w.checkout(dir)
+	shared := map[string]bool{}
+	return func(dir string) bool {
+		w := newGitWalk(g)
+		w.shared = shared
+		return w.checkout(dir)
+	}
 }
 
 // gitWalk follows every path of one repository's metadata. Its methods report
@@ -45,6 +53,13 @@ type gitWalk struct {
 	// object names have 32 bytes.
 	trees  map[string][]string
 	sha256 map[string]bool
+	// shared holds the finished verdict on each common directory; nil in the
+	// walk that finds one.
+	shared map[string]bool
+}
+
+func newGitWalk(g Guard) *gitWalk {
+	return &gitWalk{guard: g, seen: map[string]bool{}, trees: map[string][]string{}, sha256: map[string]bool{}}
 }
 
 // first reports whether path was not visited yet; ok is false over the bound.
@@ -59,6 +74,10 @@ func (w *gitWalk) first(path string) (first, ok bool) {
 // checkout checks the repository of the working tree at dir and, through its
 // index, every submodule Git would look into.
 func (w *gitWalk) checkout(dir string) bool {
+	dir, held := w.guard.follow(dir)
+	if held {
+		return true
+	}
 	marker := filepath.Join(dir, ".git")
 	if first, ok := w.first(marker + "/"); !first || !ok {
 		return !ok
@@ -81,7 +100,7 @@ func (w *gitWalk) checkout(dir string) bool {
 		}
 		marker = under(dir, marker)
 	}
-	if w.gitDir(marker, dir) {
+	if marker, held = w.guard.follow(marker); held || w.gitDir(marker, dir) {
 		return true
 	}
 	submodules, ok := w.gitlinks(filepath.Join(marker, "index"), w.sha256[marker])
@@ -89,7 +108,7 @@ func (w *gitWalk) checkout(dir string) bool {
 		return true
 	}
 	for _, tree := range append([]string{dir}, w.trees[marker]...) {
-		if w.guard.Leads(filepath.Join(tree, ".gitmodules")) {
+		if tree, held = w.guard.follow(tree); held || w.guard.Leads(filepath.Join(tree, ".gitmodules")) {
 			return true
 		}
 		for _, submodule := range submodules {
@@ -103,11 +122,12 @@ func (w *gitWalk) checkout(dir string) bool {
 
 // gitDir checks one Git directory; checkout is its working tree when known.
 func (w *gitWalk) gitDir(dir, checkout string) bool {
+	dir, held := w.guard.follow(dir)
+	if held || w.guard.contains(dir) {
+		return true
+	}
 	if first, ok := w.first(dir); !first || !ok {
 		return !ok
-	}
-	if w.guard.Overlaps(dir) {
-		return true
 	}
 	common := dir
 	lines, ok := w.lines(filepath.Join(dir, "commondir"))
@@ -115,28 +135,46 @@ func (w *gitWalk) gitDir(dir, checkout string) bool {
 		return true
 	}
 	if len(lines) != 0 {
-		common = under(dir, lines[0])
-	}
-	// Object stores, submodules and worktrees are followed on their own below.
-	apart := []string{"objects", "modules", "worktrees"}
-	if w.links(dir, apart...) || common != dir && w.links(common, apart...) {
-		return true
+		if common, held = w.guard.follow(under(dir, lines[0])); held {
+			return true
+		}
 	}
 	config := gitConfig{gitDir: dir, checkout: checkout}
-	return w.config(filepath.Join(common, "config"), config) || w.config(filepath.Join(dir, "config.worktree"), config) ||
-		w.objects(filepath.Join(common, "objects")) || w.worktrees(filepath.Join(common, "worktrees")) ||
-		w.modules(filepath.Join(common, "modules")) || w.modules(filepath.Join(dir, "modules"))
+	return common != dir && (w.links(dir, followedApart...) || w.modules(filepath.Join(dir, "modules"))) ||
+		w.config(filepath.Join(common, "config"), config) || w.config(filepath.Join(dir, "config.worktree"), config) ||
+		w.common(common)
+}
+
+// followedApart names what links leaves to objects, modules and worktrees.
+var followedApart = []string{"objects", "modules", "worktrees"}
+
+// common checks what all checkouts of the repository at dir share, except
+// its configuration, whose relative paths depend on the checkout.
+func (w *gitWalk) common(dir string) bool {
+	if w.shared == nil {
+		return w.links(dir, followedApart...) || w.objects(filepath.Join(dir, "objects")) ||
+			w.worktrees(filepath.Join(dir, "worktrees")) || w.modules(filepath.Join(dir, "modules"))
+	}
+	leads, known := w.shared[dir]
+	if !known {
+		// A walk of its own, so that the verdict does not depend on what this
+		// checkout visited before.
+		leads = newGitWalk(w.guard).common(dir)
+		w.shared[dir] = leads
+	}
+	return leads
 }
 
 // links reports whether dir is, contains or, through a link at any depth,
 // leads into a listed directory. Entries of dir named in skip are left out.
 func (w *gitWalk) links(dir string, skip ...string) bool {
-	return w.guard.Overlaps(dir) || w.linksIn(dir, false, skip...)
+	dir, held := w.guard.follow(dir)
+	return held || w.guard.contains(dir) || w.linksIn(dir, false, skip...)
 }
 
-// linksIn walks dir, which contains no listed directory, and every directory
-// linked from it. linked is set behind a link: such a directory may lie
-// anywhere, so each counts against the bound.
+// linksIn walks dir, which is resolved and contains no listed directory, and
+// every directory linked from it. linked is set behind a link: such a
+// directory may lie anywhere, so each counts against the bound.
 func (w *gitWalk) linksIn(dir string, linked bool, skip ...string) bool {
 	if linked {
 		if first, ok := w.first(dir + "//"); !first || !ok {
@@ -196,7 +234,7 @@ func (w *gitWalk) config(path string, in gitConfig) bool {
 		value = strings.TrimPrefix(value, "file://")
 		switch key {
 		case "path": // [include] and [includeIf]
-			included := under(filepath.Dir(path), value)
+			included := under(path[:strings.LastIndexByte(path, '/')], value)
 			if first, ok := w.first(included); !ok || first && w.config(included, in) {
 				return true
 			}
@@ -257,6 +295,10 @@ scan:
 }
 
 func (w *gitWalk) objects(store string) bool {
+	store, held := w.guard.follow(store)
+	if held {
+		return true
+	}
 	if first, ok := w.first(store); !first || !ok {
 		return !ok
 	}
@@ -433,7 +475,9 @@ func (w *gitWalk) dirs(dir string) (names []string, ok bool) {
 	return names, true
 }
 
-// under is path, read against base when it is relative.
+// under is path, read against base when it is relative. It keeps "..", which
+// means another directory behind a link: only the guard's follow resolves the
+// result, and nothing may be joined to it before that.
 func under(base, path string) string {
 	if filepath.IsAbs(path) {
 		return path

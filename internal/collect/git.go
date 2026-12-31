@@ -139,6 +139,7 @@ func (b *limitedGitOutput) String() string { return b.buffer.String() }
 func collectGit(ctx context.Context, opts *Options, entries []core.Entry, now time.Time) core.CollectorReport {
 	report := core.CollectorReport{Name: CollectorGit, Status: core.CollectorRan}
 	runner := newGitRunner(opts)
+	leadsGit := opts.noEntry.GitChecker()
 
 	for i := range entries {
 		entry := &entries[i]
@@ -149,7 +150,7 @@ func collectGit(ctx context.Context, opts *Options, entries []core.Entry, now ti
 			continue
 		}
 		// Asked before gitMarker, which stats a gitdir pointer's target.
-		held := opts.noEntry.LeadsGit(entry.Path)
+		held := leadsGit(entry.Path)
 		var marker string
 		var kind gitMarkerKind
 		var err error
@@ -161,7 +162,7 @@ func collectGit(ctx context.Context, opts *Options, entries []core.Entry, now ti
 			// stay out of one, and Git reads its history wherever the
 			// checkout points. The gap is this entry's alone.
 			report.Visited++
-			detail := "Git was not asked: the checkout contains, or keeps its history in, a directory that protect.never_enter keeps every scan out of"
+			detail := "Git was not asked: it could not be ruled out that Git would open a directory that protect.never_enter keeps every scan out of"
 			entry.Git = &core.GitState{RepoRoot: entry.Path, Degraded: true, DegradedReason: detail}
 			addUnknown(entry, core.SourceGit, core.ProtectPolicyProtected, "git_not_inspected", detail, now)
 			continue

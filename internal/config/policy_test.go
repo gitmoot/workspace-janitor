@@ -1012,6 +1012,14 @@ func TestParsePolicyRefusesWriteDirectoriesInNeverEnter(t *testing.T) {
 			t.Errorf("%s: err = %v", name, err)
 		}
 	}
+	archive := filepath.Join(root, "alias", "archive")
+	for _, c := range [][2]string{
+		{"workspace_archives", "workspace_archives:\n" + strings.ReplaceAll(workspaceArchiveEntry("app", "/repos/app"), "/srv/archive", archive)},
+		{"evidence_exports", "evidence_exports:\n  - path: /repos/export.tar\n    archive:\n      directory: " + archive + "\n"},
+	} {
+		_, err := parse(t, paths, head+filepath.Join(root, "held")+"]\n"+c[1])
+		requireFieldError(t, err, c[0]+"[0].archive.directory", "lies in a protect.never_enter directory")
+	}
 	if _, err := parse(t, paths, head+filepath.Join(root, "held")+"]\n"); err != nil {
 		t.Errorf("control: %v", err)
 	}

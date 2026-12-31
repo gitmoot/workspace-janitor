@@ -1005,8 +1005,10 @@ destinations may not lie in one, also not through a symlink.
   borrowed objects, a path in the repository's configuration (`core.worktree`,
   includes), another worktree, or a submodule in its index. A configuration value
   with an escape and a split index are not interpreted and count as reaching one.
-  That checkout stays protected as uninspected. Git runs without a home and
-  never looks for a repository above the directory it is run in. Not
+  So does metadata with links into more than 4096 other directories.
+  That checkout stays protected as uninspected. Git runs without a home and, on
+  Linux, never looks for a repository above the directory it is run in; on macOS
+  an empty `.git` still leads it to the enclosing repository. Not
   recognised: an untracked checkout nested inside an open one whose own history
   lies in a listed directory; Git then reads that history's `HEAD` and
   `commondir`.

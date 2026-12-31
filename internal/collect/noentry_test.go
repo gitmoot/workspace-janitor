@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -435,6 +436,9 @@ func TestGitDoesNotUseCheckoutAsHome(t *testing.T) {
 // An empty .git is no repository; Git must not go on to the enclosing one,
 // whose status lists the held directory.
 func TestGitDoesNotClimbFromEmptyGitDirectory(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("core.GitCeilingEnv needs /proc")
+	}
 	requireGit(t)
 	workspace := newRepo(t, t.TempDir(), filepath.Join(t.TempDir(), "workspace"))
 	held := mustMkdir(t, filepath.Join(workspace, "held"))
