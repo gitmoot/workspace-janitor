@@ -145,7 +145,7 @@ func runCacheTrims(ctx context.Context, policy config.Policy, trims []config.Cac
 			}
 		}
 		refusal := archiveOnlyTrimRefusal(ctx, &policy, trim)
-		if trim.Path != "" && (noEntry.Overlaps(trim.Path) || noEntry.Leads(trim.Path)) {
+		if trim.Path != "" && noEntry.Overlaps(trim.Path) {
 			// Validation compares the paths as written; this also sees a
 			// symlink or a bind mount.
 			refusal = "it would enter a directory: " + noentry.Reason

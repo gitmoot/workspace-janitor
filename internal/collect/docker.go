@@ -16,6 +16,7 @@ import (
 
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 )
 
 // maxDockerResponseBytes bounds the Docker Engine container listing.
@@ -103,7 +104,10 @@ func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorRepo
 					Signal: signal, Detail: detail, Subtree: subtree})
 			}
 			emit(path, detail)
-			resolved, ok := config.ResolvePath(path)
+			resolved, ok := path, true
+			if !opts.noEntry.Leads(path) {
+				resolved, ok = config.ResolvePath(path)
+			}
 			if !ok {
 				noteUnreadable(report, fmt.Sprintf("could not resolve the %s %q of docker container %s", label, path, name))
 				return
@@ -129,7 +133,7 @@ func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorRepo
 			{composeConfigFilesLabel, "docker_compose_file", "compose config file"},
 			{composeEnvFileLabel, "docker_compose_env_file", "compose environment file"},
 		} {
-			paths, err := composePaths(container.Labels[list.label])
+			paths, err := composePaths(container.Labels[list.label], opts.noEntry)
 			if err != nil {
 				noteUnreadable(report, fmt.Sprintf("could not read label %s of docker container %s: %v", list.label, name, err))
 			}
@@ -160,7 +164,7 @@ func gatherDocker(ctx context.Context, opts *Options, report *core.CollectorRepo
 // error. Otherwise the paths of the split reading are returned, and an
 // error too when a split is not certain: the caller references them but
 // the evidence is incomplete. Each fragment costs at most one check.
-func composePaths(label string) ([]string, error) {
+func composePaths(label string, noEntry noentry.Guard) ([]string, error) {
 	if label == "" {
 		return nil, nil
 	}
@@ -177,7 +181,7 @@ func composePaths(label string) ([]string, error) {
 			continue
 		}
 		if ambiguous == nil {
-			if err := commaSplitCertain(paths[last]); err != nil {
+			if err := commaSplitCertain(paths[last], noEntry); err != nil {
 				ambiguous = fmt.Errorf("%q is ambiguous before %q: %w", label, fragment, err)
 			}
 		}
@@ -195,8 +199,11 @@ func composePaths(label string) ([]string, error) {
 // else (a directory that cannot be resolved, an entry that exists as
 // anything at all, any other error) is returned as the reason the split is
 // not certain.
-func commaSplitCertain(prev string) error {
+func commaSplitCertain(prev string, noEntry noentry.Guard) error {
 	entry := prev + ","
+	if noEntry.Leads(filepath.Dir(entry)) {
+		return fmt.Errorf("%q was not looked up: %s", entry, noentry.Reason)
+	}
 	parent, ok := config.ResolvePath(filepath.Dir(entry))
 	if !ok {
 		return fmt.Errorf("the directory holding %q cannot be resolved", entry)

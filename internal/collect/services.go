@@ -95,6 +95,9 @@ func gatherSystemd(ctx context.Context, opts *Options, report *core.CollectorRep
 		if ctx.Err() != nil {
 			return nil
 		}
+		if opts.closedSource(report, dir) {
+			continue
+		}
 		root, err := os.OpenRoot(dir)
 		if err != nil {
 			if !os.IsNotExist(err) {
@@ -167,6 +170,9 @@ func gatherSystemd(ctx context.Context, opts *Options, report *core.CollectorRep
 		}
 		source := sources[link.directory]
 		target, err := source.root.Readlink(link.name)
+		if err == nil && filepath.IsAbs(target) && opts.closedSource(report, target) {
+			continue
+		}
 		if _, kind := systemdAliasTarget(link, target, sources); err == nil && kind == aliasLinksOutside {
 			content, err := readLinkedUnit(source.root, link.name, target, aliasInfos[link])
 			if err != nil {
@@ -537,6 +543,9 @@ func gatherCron(ctx context.Context, opts *Options, report *core.CollectorReport
 		if ctx.Err() != nil {
 			return refs
 		}
+		if opts.closedSource(report, target) {
+			continue
+		}
 		info, err := os.Stat(target)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -563,6 +572,9 @@ func gatherCron(ctx context.Context, opts *Options, report *core.CollectorReport
 		for _, file := range files {
 			if ctx.Err() != nil {
 				return refs
+			}
+			if opts.closedSource(report, file) {
+				continue
 			}
 			content, err := readFileBounded(file, maxCronFileBytes)
 			if err != nil {
@@ -637,6 +649,9 @@ func gatherPM2(ctx context.Context, opts *Options, report *core.CollectorReport)
 		if ctx.Err() != nil {
 			return refs
 		}
+		if opts.closedSource(report, dump) {
+			continue
+		}
 		content, err := readFileBounded(dump, maxPM2DumpBytes)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -687,6 +702,9 @@ func gatherConfigFiles(ctx context.Context, opts *Options, report *core.Collecto
 	for _, file := range opts.ServiceSources.ConfigFiles {
 		if ctx.Err() != nil {
 			return refs
+		}
+		if opts.closedSource(report, file) {
+			continue
 		}
 		content, err := readFileBounded(file, maxPM2DumpBytes)
 		if err != nil {
@@ -758,7 +776,7 @@ func gatherConfigFiles(ctx context.Context, opts *Options, report *core.Collecto
 // unknown, which refuses removals.
 func gatherGitmootPipelines(ctx context.Context, opts *Options, report *core.CollectorReport) []Reference {
 	path := opts.ServiceSources.GitmootPipelines
-	if path == "" {
+	if path == "" || opts.closedSource(report, path) {
 		return nil
 	}
 	if _, err := os.Stat(path); err != nil {
@@ -799,7 +817,7 @@ func gatherGitmootPipelines(ctx context.Context, opts *Options, report *core.Col
 			return refs
 		}
 		report.Visited++
-		found, unresolved, err := specPathReferences(spec, "gitmoot_pipeline_path", "used by enabled Gitmoot pipeline "+name, nil, nil)
+		found, unresolved, err := specPathReferences(spec, "gitmoot_pipeline_path", "used by enabled Gitmoot pipeline "+name, nil, nil, opts.noEntry)
 		if err != nil {
 			noteUnreadable(report, fmt.Sprintf("could not parse Gitmoot pipeline %s: %v", name, err))
 			continue
@@ -846,6 +864,9 @@ func gatherStagehand(ctx context.Context, opts *Options, report *core.CollectorR
 		if ctx.Err() != nil {
 			return refs
 		}
+		if opts.closedSource(report, dir) {
+			continue
+		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -860,6 +881,9 @@ func gatherStagehand(ctx context.Context, opts *Options, report *core.CollectorR
 				continue
 			}
 			file := filepath.Join(dir, entry.Name())
+			if opts.closedSource(report, file) {
+				continue
+			}
 			content, err := readFileBounded(file, maxPM2DumpBytes)
 			if err != nil {
 				noteUnreadable(report, fmt.Sprintf("could not read %s: %v", file, err))
@@ -888,6 +912,9 @@ func gatherStagehandDatabase(ctx context.Context, opts *Options, report *core.Co
 		return nil
 	}
 	path := filepath.Join(state, "stagehand.db")
+	if opts.closedSource(report, path) {
+		return nil
+	}
 	if _, err := os.Stat(path); err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -1027,7 +1054,11 @@ func stagehandSpecRefs(spec, detail string, runtime map[string]string, runsDir, 
 		}
 		refs = append(refs, Reference{Path: filepath.Join(source, value), Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: "stagehand_path", Detail: detail + " (" + key + ")"})
 	})
-	found, unresolved, err := specPathReferences(spec, "stagehand_path", detail, runtime, stagehandFields)
+	var noEntry noentry.Guard
+	if prefixes != nil {
+		noEntry = prefixes.noEntry
+	}
+	found, unresolved, err := specPathReferences(spec, "stagehand_path", detail, runtime, stagehandFields, noEntry)
 	if err != nil {
 		noteUnreadable(report, fmt.Sprintf("could not parse %s: %v", label, err))
 		return refs
@@ -1199,6 +1230,9 @@ func (s *stagehandPrefixes) prove(prefix string) string {
 	if s.broad(prefix) {
 		return "its static prefix " + prefix + " is an inventory root or an ancestor of one"
 	}
+	if s.noEntry.Overlaps(prefix) {
+		return "checking " + prefix + " for symlinks would enter a protect.never_enter directory"
+	}
 	info, err := os.Lstat(prefix)
 	if os.IsNotExist(err) {
 		existing := filepath.Dir(prefix)
@@ -1234,9 +1268,6 @@ func (s *stagehandPrefixes) prove(prefix string) string {
 // and depth budgets and the command timeout. Running out of any budget, or
 // any read error, is not proof.
 func (s *stagehandPrefixes) walk(dir string) string {
-	if s.noEntry.Overlaps(dir) {
-		return "checking " + dir + " for symlinks would enter a protect.never_enter directory"
-	}
 	budget, maxDepth := s.limits.DeepSizeMaxEntries, s.limits.DeepSizeMaxDepth
 	if budget <= 0 || maxDepth <= 0 {
 		return "no walk budget is configured to prove " + dir + " holds no symlink"
@@ -1344,7 +1375,7 @@ func readDirBudgeted(ctx context.Context, dir string, budget *int, visit func(os
 // fields names fields that are not shell text: specLiteral fields the
 // caller resolves itself, literally, and specProse fields, which are not
 // read at all.
-func specPathReferences(spec, signal, detail string, runtime map[string]string, fields map[string]specField) ([]Reference, []string, error) {
+func specPathReferences(spec, signal, detail string, runtime map[string]string, fields map[string]specField, noEntry noentry.Guard) ([]Reference, []string, error) {
 	var docs []any
 	decoder := yaml.NewDecoder(strings.NewReader(spec))
 	var err error
@@ -1420,6 +1451,11 @@ func specPathReferences(spec, signal, detail string, runtime map[string]string, 
 		// The program opens the spelled path, so the kernel follows its
 		// symlinks: protect where it really lands too. Where that cannot
 		// be established, the spec may reach anything: unresolved.
+		// A path that enters a protect.never_enter directory is protected as
+		// spelled; a symlink inside that directory is not looked for.
+		if noEntry.Leads(path) {
+			return
+		}
 		real, ok := realSpelledPath(path)
 		if !ok {
 			unresolved = append(unresolved, path)
@@ -2390,6 +2426,16 @@ func readFileBounded(path string, limit int64) (string, error) {
 		return "", fmt.Errorf("%s exceeds the %d byte bound", path, limit)
 	}
 	return string(data), nil
+}
+
+// closedSource reports whether reading path would enter a
+// protect.never_enter directory, and records the source as unread.
+func (o *Options) closedSource(report *core.CollectorReport, path string) bool {
+	if !o.noEntry.Leads(path) {
+		return false
+	}
+	noteUnreadable(report, fmt.Sprintf("did not read %s: %s", path, noentry.Reason))
+	return true
 }
 
 // noteUnreadable records something the service collectors could not read.

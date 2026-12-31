@@ -117,7 +117,7 @@ type Scope struct {
 // NoEntry holds.
 func (s Scope) closed(paths ...string) error {
 	for _, path := range paths {
-		if s.NoEntry.Overlaps(path) || s.NoEntry.Leads(path) || s.NoEntry.LeadsGit(path) {
+		if s.NoEntry.Overlaps(path) || s.NoEntry.LeadsGit(path) {
 			return fmt.Errorf("%s cannot be read whole: %s", path, noentry.Reason)
 		}
 	}

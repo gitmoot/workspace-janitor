@@ -139,7 +139,7 @@ func (e *Engine) supersedingOriginal(ctx context.Context, item core.CleanupItem)
 		}
 	}
 	if policy := e.Collect.WorktreePolicy; policy != nil {
-		if guard := policy.Protect.Guard(); guard.Overlaps(item.Source) || guard.Leads(item.Source) {
+		if policy.Protect.Guard().Overlaps(item.Source) {
 			return nil
 		}
 	}

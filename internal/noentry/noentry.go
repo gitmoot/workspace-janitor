@@ -73,28 +73,40 @@ func (g Guard) Holds(path string, id core.FilesystemID) bool {
 	return false
 }
 
-// Below reports whether a listed directory lies inside dir.
-func (g Guard) Below(dir string) bool {
-	for _, held := range g.paths {
-		if held != dir && core.PathWithin(held, dir) {
-			return true
-		}
-	}
-	return false
-}
+// Paths returns every path of the listed directories: as listed, with
+// symlinks resolved, and where a bind mount shows them.
+func (g Guard) Paths() []string { return slices.Clone(g.paths) }
 
-// Overlaps reports whether walking dir could reach a listed directory.
-func (g Guard) Overlaps(dir string) bool {
-	return g.Holds(dir, core.FilesystemID{}) || g.Below(dir)
-}
-
-// Leads reports whether opening path, with symlinks followed as the kernel
-// would, reaches a listed directory. It examines one component at a time and
-// stops at the listed directory, so asking never enters it.
-func (g Guard) Leads(path string) bool {
-	if len(g.paths) == 0 {
+// Overlaps reports whether opening or walking path could reach a listed
+// directory: path is one, lies inside one, leads into one through a symlink,
+// or contains one.
+func (g Guard) Overlaps(path string) bool {
+	if g.Empty() {
 		return false
 	}
+	real, held := g.follow(path)
+	return held || g.contains(filepath.Clean(path)) || g.contains(real)
+}
+
+// Leads reports whether opening path reaches a listed directory. Unlike
+// Overlaps it is false for a parent of one.
+func (g Guard) Leads(path string) bool {
+	if g.Empty() {
+		return false
+	}
+	_, held := g.follow(path)
+	return held
+}
+
+func (g Guard) contains(dir string) bool {
+	return slices.ContainsFunc(g.paths, func(held string) bool { return core.PathWithin(held, dir) })
+}
+
+// follow opens path the way the kernel would, one component at a time, and
+// stops at a listed directory, so asking never enters it. real is where path
+// lands; from the first component that cannot be examined on, the rest is
+// kept as spelled.
+func (g Guard) follow(path string) (real string, held bool) {
 	dir, pending, hops := "/", path, 0
 	for pending != "" {
 		var part string
@@ -108,33 +120,30 @@ func (g Guard) Leads(path string) bool {
 		}
 		next := filepath.Join(dir, part)
 		if g.Holds(next, core.FilesystemID{}) {
-			return true
+			return next, true
 		}
 		info, err := os.Lstat(next)
 		if err != nil {
 			// The caller's own access ends here too.
-			return false
+			return filepath.Join(next, pending), false
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
 			if id, ok := identity(info); ok && g.Holds(next, id) {
-				return true
+				return next, true
 			}
 			dir = next
 			continue
 		}
-		if hops++; hops > maxLinkHops {
-			return false
-		}
 		target, err := os.Readlink(next)
-		if err != nil {
-			return false
+		if hops++; err != nil || hops > maxLinkHops {
+			return filepath.Join(next, pending), false
 		}
 		if filepath.IsAbs(target) {
 			dir = "/"
 		}
 		pending = target + "/" + pending
 	}
-	return false
+	return dir, false
 }
 
 type mount struct{ device, root, point string }

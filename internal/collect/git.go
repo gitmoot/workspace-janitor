@@ -155,7 +155,7 @@ func collectGit(ctx context.Context, opts *Options, entries []core.Entry, now ti
 		if !held {
 			marker, kind, err = gitMarker(entry.Path)
 		}
-		if held || (err != nil || kind != gitMarkerNone) && opts.noEntry.Below(entry.Path) {
+		if held || (err != nil || kind != gitMarkerNone) && opts.noEntry.Overlaps(entry.Path) {
 			// git status lists untracked directories and cannot be told to
 			// stay out of one, and Git reads its history wherever the
 			// checkout points. The gap is this entry's alone.

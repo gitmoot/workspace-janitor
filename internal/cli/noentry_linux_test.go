@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/workspace-janitor/internal/config"
+	"github.com/gitmoot/workspace-janitor/internal/core"
 	"github.com/gitmoot/workspace-janitor/internal/noentry"
 )
 
@@ -129,5 +130,79 @@ func TestCategorySpecsLeaveOutHeldProjects(t *testing.T) {
 	policy.Protect.NeverEnter = []string{root}
 	if _, err := categorySpecs(policy, false); err == nil {
 		t.Error("a held sessions root was listed")
+	}
+}
+
+// Listed through a symlinked parent, the held directory's real parent is a
+// cache that the cycle would move away and expire, content and all.
+func TestCycleKeepsParentOfHeldDirectoryListedThroughLink(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("held=%t", held), func(t *testing.T) {
+			f := newFixture(t)
+			root, proc := filepath.Join(f.home, "workspace"), filepath.Join(f.home, "empty-proc")
+			evidence := filepath.Join(root, "cache", "held", "evidence")
+			writeFile(t, evidence, strings.Repeat("x", 4096))
+			if err := os.MkdirAll(proc, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(root, filepath.Join(f.home, "alias")); err != nil {
+				t.Fatal(err)
+			}
+			backdate(t, root, 48*time.Hour)
+			protect := ""
+			if held {
+				protect = "protect:\n  never_enter:\n    - " + filepath.Join(f.home, "alias", "cache", "held") + "\n"
+			}
+			f.writePolicy(t, "roots:\n  - path: "+root+"\n"+protect+"collectors:\n  git: false\n  processes: false\n  services: false\n  proc_root: "+proc+
+				"\ncaches:\n  - name: c\n    path: "+filepath.Join(root, "cache")+"\n    action: quarantine\n    retention: none\nretention:\n  delete_enabled: true\nprevention:\n  auto_quarantine: true\n  auto_expire: true\n  min_free_percent: 0\n")
+			out, stderr, code := f.run(t, "cycle")
+			if exists(t, evidence) != held {
+				t.Fatalf("evidence in place = %t, want %t (exit %d)\n%s\n%s", !held, held, code, out, stderr)
+			}
+		})
+	}
+}
+
+// The provider empties the cache itself, so no walk of ours can stop at the
+// held directory: an approved prune must not start.
+func TestPruneRefusesStoreWithHeldDirectoryListedThroughLink(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("held=%t", held), func(t *testing.T) {
+			r := newRecoveryFixture(t)
+			if err := os.Symlink(r.root, filepath.Join(r.home, "alias")); err != nil {
+				t.Fatal(err)
+			}
+			protect := ""
+			if held {
+				protect = "protect:\n  never_enter:\n    - " + filepath.Join(r.home, "alias", ".cache", "go-build", "00") + "\n"
+			}
+			// Without a size limit no measurement stops the plan first.
+			r.writePolicy(t, "roots:\n  - path: "+r.root+"\n    max_depth: 2\n"+protect+"collectors:\n  git: false\n  processes: false\n  services: false\n  proc_root: "+r.proc+
+				"\ncaches:\n  - name: retired-build\n    path: "+r.cache+"\n    action: delete_candidate\n    dedicated: true\n    official_binary: "+r.binary+"\n")
+			if _, stderr, code := r.run(t, "scan"); code != ExitOK {
+				t.Fatalf("scan: %s", stderr)
+			}
+			out, stderr, code := r.run(t, "--format", "json", "plan", "--no-jev")
+			var doc struct {
+				Data struct {
+					Plan core.Plan `json:"plan"`
+				} `json:"data"`
+			}
+			if code != ExitOK || json.Unmarshal([]byte(out), &doc) != nil {
+				t.Fatalf("plan: %d %s %s", code, stderr, out)
+			}
+			for _, action := range doc.Data.Plan.Actions {
+				if action.Path != r.cache || action.Kind != core.ActionDeleteCandidate {
+					continue
+				}
+				if _, stderr, code := r.run(t, "plan", "--plan", doc.Data.Plan.ID, "--approve", action.ID, "--no-jev"); code != ExitOK {
+					t.Fatalf("approve: %s", stderr)
+				}
+				out, stderr, _ = r.run(t, "apply", "--prune", "--action", action.ID, "--confirm", "--dry-run=false")
+			}
+			if exists(t, r.payload) != held {
+				t.Fatalf("payload in place = %t, want %t: %s %s", !held, held, out, stderr)
+			}
+		})
 	}
 }

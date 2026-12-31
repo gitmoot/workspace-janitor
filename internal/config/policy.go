@@ -98,11 +98,19 @@ type Protect struct {
 	// (the default) blocks; "allow" records the match as evidence instead.
 	// Untracked, ignored, modified or unpublished matches always block.
 	PublishedNameMatches string `yaml:"published_name_matches,omitempty" json:"published_name_matches,omitempty"`
+
+	// guard is NeverEnter resolved when the policy was loaded, so that every
+	// part of one run holds the same directories.
+	guard *noentry.Guard
 }
 
-// Guard resolves NeverEnter for one run; every walker asks it before it opens
-// a directory.
-func (p Protect) Guard() noentry.Guard { return noentry.New(p.NeverEnter) }
+// Guard is what every walker asks before it opens a directory.
+func (p Protect) Guard() noentry.Guard {
+	if p.guard != nil {
+		return *p.guard
+	}
+	return noentry.New(p.NeverEnter)
+}
 
 // Values of protect.published_name_matches.
 const (
@@ -1115,6 +1123,11 @@ func (p *Policy) normalize(paths Paths, defaults Policy) core.FieldErrors {
 	p.Protect.Paths = mergeUnique(p.Protect.Paths, defaults.Protect.Paths)
 	p.Protect.NamePatterns = mergeUnique(p.Protect.NamePatterns, defaults.Protect.NamePatterns)
 	p.Protect.Paths = mergeUnique(p.Protect.Paths, p.Protect.NeverEnter)
+	// Everything that compares protected paths compares them as spelled, so a
+	// directory listed through a symlink is protected at its real path too.
+	guard := noentry.New(p.Protect.NeverEnter)
+	p.Protect.guard = &guard
+	p.Protect.Paths = mergeUnique(p.Protect.Paths, guard.Paths())
 	// A relocated quarantine directory is still a mutation boundary. The
 	// default protections only cover the default location, so protect
 	// whatever location the document actually configured.
@@ -1229,6 +1242,9 @@ func (p *Policy) Validate() core.FieldErrors {
 			if core.PathWithin(root.Path, path) {
 				errs.Add(field, "contains the discovery root %q, which would list it", root.Path)
 			}
+		}
+		if p.Gitmoot.Database != "" && core.PathWithin(p.Gitmoot.Database, path) {
+			errs.Add(field, "contains gitmoot.database %q, which every scan reads", p.Gitmoot.Database)
 		}
 	}
 	for i, pattern := range p.Protect.NamePatterns {

@@ -938,3 +938,36 @@ func TestParsePolicyRefusesCacheTrimOverNeverEnter(t *testing.T) {
 		}
 	}
 }
+
+// Every reader of protect.paths compares paths as spelled, so the real path of
+// a directory listed through a symlink must be in it.
+func TestParsePolicyProtectsRealPathOfNeverEnter(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := filepath.Join(root, "real", "held")
+	if err := os.MkdirAll(held, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	listed := filepath.Join(root, "alias", "held")
+	policy, err := parse(t, fixturePaths(t), "version: 1\nroots:\n  - path: /repos\nprotect:\n  never_enter: ["+listed+"]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{listed, held} {
+		if !slices.Contains(policy.Protect.Paths, path) {
+			t.Errorf("%s is not a protected path", path)
+		}
+	}
+}
+
+func TestParsePolicyRefusesNeverEnterOverGitmootDatabase(t *testing.T) {
+	_, err := parse(t, fixturePaths(t), "version: 1\nroots:\n  - path: /repos\ngitmoot:\n  home: /srv/gitmoot\n  database: /srv/gitmoot/db.sqlite\nprotect:\n  never_enter: [/srv/gitmoot]\n")
+	if err == nil || !strings.Contains(err.Error(), "gitmoot.database") {
+		t.Fatalf("err = %v, want a gitmoot.database refusal", err)
+	}
+}

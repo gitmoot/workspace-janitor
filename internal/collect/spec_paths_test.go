@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 	"math/rand/v2"
 	"net/url"
 	"os"
@@ -33,7 +34,7 @@ stages:
   - cmd: cat "$PIPE_HOME/conf"
     description: "Prose that isn't a path: don't match it"
 `
-	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, nil)
+	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, nil, noentry.Guard{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +71,7 @@ func TestSpecPathReferencesOnlyShellTextAndEnvKeysSetVariables(t *testing.T) {
 		"env: WORKSPACE=staging\nstages:\n  - cmd: bash \"$WORKSPACE/run.sh\"\n",
 		"env:\n  - BUILD_FLAGS=--define WORKSPACE=staging\nstages:\n  - cmd: bash \"$WORKSPACE/run.sh\"\n",
 	} {
-		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -84,7 +85,7 @@ func TestSpecPathReferencesOnlyShellTextAndEnvKeysSetVariables(t *testing.T) {
 // included: the shell never splits it.
 func TestSpecPathReferencesEnvListItemKeepsWholeValue(t *testing.T) {
 	spec := "env:\n  - WORKSPACE=/work/actual script folder\nstages:\n  - cmd: bash \"$WORKSPACE/run.sh\"\n"
-	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{})
 	if err != nil || len(unresolved) != 0 {
 		t.Fatalf("unresolved = %q, err = %v", unresolved, err)
 	}
@@ -106,7 +107,7 @@ func TestSpecPathReferencesEnvListItemKeepsWholeValue(t *testing.T) {
 // items stopped being shell-split.
 func TestSpecPathReferencesEnvListPathProtectsEachDirectory(t *testing.T) {
 	spec := "env:\n  - PATH=/usr/bin:/work/workspace-bin\nstages:\n  - cmd: nightly\n"
-	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{})
 	if err != nil || len(unresolved) != 0 {
 		t.Fatalf("unresolved = %q, err = %v", unresolved, err)
 	}
@@ -129,7 +130,7 @@ func TestSpecPathReferencesURLValuesAreNotPathLists(t *testing.T) {
 		"stages:\n  - cmd: curl --url=https://example.invalid/v1?pattern=/assets/*.js\n",
 		"stages:\n  - cmd: curl --url=https://example.invalid/?redirect=/work/workspace-bin/nightly\n",
 	} {
-		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{})
 		if err != nil || len(unresolved) != 0 || len(refs) != 0 {
 			t.Errorf("%q: refs = %+v, unresolved = %q, err = %v; want none", spec, refs, unresolved, err)
 		}
@@ -146,7 +147,7 @@ func TestSpecPathReferencesFileURLsAndPathListsProtect(t *testing.T) {
 		"env:\n  MODEL_PATH: 'file://localhost/work/workspace-bin/model'\nstages:\n  - cmd: nightly\n",
 		"stages:\n  - cmd: nightly file:///\n  - cmd: curl file:///work/workspace-bin/x\n",
 	} {
-		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{})
 		if err != nil || len(unresolved) != 0 {
 			t.Fatalf("%q: unresolved = %q, err = %v", spec, unresolved, err)
 		}
@@ -174,7 +175,7 @@ func TestSpecPathReferencesEnvMapValues(t *testing.T) {
 		"env:\n  - API_URL=https://example.invalid/v1?format=json&pattern=/assets/*.js\nstages:\n  - cmd: nightly\n":        "",
 		"env:\n  API_URL: \"\\thttps://example.invalid/v1?pattern=/assets/*.js\"\nstages:\n  - cmd: nightly\n":              "",
 	} {
-		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{})
 		if err != nil || len(unresolved) != 0 {
 			t.Fatalf("%q: unresolved = %q, err = %v", spec, unresolved, err)
 		}
@@ -193,7 +194,7 @@ func TestSpecPathReferencesLocalFileURLForms(t *testing.T) {
 		"stages:\n  - cmd: curl file:///work/workspace-bin/a%3Fb\n":             "/work/workspace-bin/a?b",
 		"env:\n  PATH: 'bin://work/workspace-bin'\nstages:\n  - cmd: nightly\n": "/work/workspace-bin",
 	} {
-		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{})
 		if err != nil || len(unresolved) != 0 {
 			t.Errorf("%q: unresolved = %q, err = %v", spec, unresolved, err)
 			continue
@@ -233,7 +234,7 @@ func TestSpecPathReferencesFollowSymlinks(t *testing.T) {
 		"stages:\n  - cmd: curl " + fileURL(outside+"/current") + "/%2e%2e/input\n",
 		fmt.Sprintf("stages:\n  - cmd: %q\n", "cat '"+outside+"/alias/input'"),
 	} {
-		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{})
 		if strings.Contains(spec, "%2e") {
 			// Readers remove dot segments in their own order: unknown.
 			if err != nil || len(unresolved) == 0 {
@@ -253,7 +254,7 @@ func TestSpecPathReferencesFollowSymlinks(t *testing.T) {
 	// different readers (curl drops "x//.." on the encoded path): unknown.
 	for _, suffix := range []string{"/current/%2e%2e/../input", "/alias//../input", "/current/./input"} {
 		spec := "stages:\n  - cmd: curl " + fileURL(outside) + suffix + "\n"
-		if _, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields); err != nil || len(unresolved) == 0 {
+		if _, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{}); err != nil || len(unresolved) == 0 {
 			t.Errorf("%q: unresolved = %q, err = %v; want unresolved", spec, unresolved, err)
 		}
 	}
@@ -274,7 +275,7 @@ func TestSpecPathReferencesFollowSymlinks(t *testing.T) {
 		t.Fatalf("fixture spelling %s cleans to %s, want /", spelled, filepath.Clean(spelled))
 	}
 	spec := fmt.Sprintf("stages:\n  - cmd: %q\n", "cd -P '"+spelled+"' && ./run.sh")
-	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{})
 	if err != nil || len(unresolved) != 0 {
 		t.Fatalf("%q: unresolved = %q, err = %v", spec, unresolved, err)
 	}
@@ -327,7 +328,7 @@ func TestSpecPathReferencesURLProperty(t *testing.T) {
 		} else {
 			spec = fmt.Sprintf("stages:\n  - cmd: %q\n", "curl --url='"+remote+"' && env '"+local+"' nightly")
 		}
-		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{})
 		if err != nil || len(unresolved) != 0 {
 			t.Fatalf("%q: unresolved = %q, err = %v", spec, unresolved, err)
 		}
@@ -367,7 +368,7 @@ func TestSpecPathReferencesUnknownURLIsUnresolved(t *testing.T) {
 		"env:\n  - CURL_ARGS=file:///work/model name file:///input\nstages:\n  - cmd: fetch-all\n",
 		"env:\n  CURL_ARGS: 'file:///tmp/source file:///tmp/source2'\nstages:\n  - cmd: fetch-all\n",
 	} {
-		if _, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields); err != nil || len(unresolved) == 0 {
+		if _, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{}); err != nil || len(unresolved) == 0 {
 			t.Errorf("%q: unresolved = %q, err = %v; want unresolved", spec, unresolved, err)
 		}
 	}
@@ -427,7 +428,7 @@ func TestSpecPathReferencesNeverHideAWorkspace(t *testing.T) {
 		default:
 			spec = fmt.Sprintf("stages:\n  - cmd: %q\n", pick(noise)+`sh -c "cat '`+path+`'"`)
 		}
-		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+		refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{})
 		if err != nil {
 			t.Fatalf("%q: %v", spec, err)
 		}
@@ -463,7 +464,7 @@ func TestSpecPathReferencesIgnoresStagehandProse(t *testing.T) {
 		"      OUT=/work/from-prose isn't a variable; neither is $(date)/x or `hook`/y.\n" +
 		"      Compare with \"/work/prose-quoted/rules.md\" and /work/prose-bare/rules.md.\n" +
 		"description: /work/from-description\n"
-	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -483,7 +484,7 @@ func TestSpecPathReferencesIgnoresStagehandProse(t *testing.T) {
 // like a prose field still sets the variable a command uses.
 func TestSpecPathReferencesEnvEntryNamedLikeProseIsAVariable(t *testing.T) {
 	spec := "env:\n  description: /work/env-desc\nstages:\n  - cmd: bash \"$description/run.sh\"\n"
-	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields)
+	refs, unresolved, err := specPathReferences(spec, "s", "d", nil, stagehandFields, noentry.Guard{})
 	if err != nil || len(unresolved) != 0 {
 		t.Fatalf("unresolved = %q, err = %v", unresolved, err)
 	}
@@ -504,7 +505,7 @@ func TestSpecPathReferencesReportsUnresolvablePaths(t *testing.T) {
 		`cmd: ls /work/runs/$(date +%F)/out`,
 		`cmd: bash "/work/$UNSET/../../pipelines/run.sh"`,
 	} {
-		_, unresolved, err := specPathReferences(spec+"\n", "s", "d", nil, nil)
+		_, unresolved, err := specPathReferences(spec+"\n", "s", "d", nil, nil, noentry.Guard{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -524,7 +525,7 @@ func TestSpecPathReferencesNeverTruncatesExpansions(t *testing.T) {
 		"values":  `cmd: X=1; X=2; X=3; X=4; X=5; X=6; X=7; X=8; X=9; bash "/work/x$X/run.sh"`,
 		"escapes": `cmd: A=a0; A=a1; A=a2; A=a3; B=b0; B=b1; B=b2; B=b3; bash "/work/${A:-fa}-${B:-fb}/../../pipelines/run.sh"`,
 	} {
-		_, unresolved, err := specPathReferences(spec+"\n", "s", "d", nil, nil)
+		_, unresolved, err := specPathReferences(spec+"\n", "s", "d", nil, nil, noentry.Guard{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -551,7 +552,7 @@ func TestSpecPathReferencesExpandsPathnames(t *testing.T) {
 		"bash " + dir + "/work/{pipelines,elsewhere}/run.sh",
 		"bash ~/work/pipelines/run.sh",
 	} {
-		refs, unresolved, err := specPathReferences("cmd: "+cmd+"\n", "s", "d", nil, nil)
+		refs, unresolved, err := specPathReferences("cmd: "+cmd+"\n", "s", "d", nil, nil, noentry.Guard{})
 		if err != nil || len(unresolved) != 0 {
 			t.Fatalf("%s: err=%v unresolved=%q", cmd, err, unresolved)
 		}
@@ -564,13 +565,13 @@ func TestSpecPathReferencesExpandsPathnames(t *testing.T) {
 		}
 	}
 	// Text that is not a path, however brace-rich, is not a candidate.
-	if _, unresolved, err := specPathReferences(`cmd: echo '[{id:1,q:What {id:2}' --flag={x`+"\n", "s", "d", nil, nil); err != nil || len(unresolved) != 0 {
+	if _, unresolved, err := specPathReferences(`cmd: echo '[{id:1,q:What {id:2}' --flag={x`+"\n", "s", "d", nil, nil, noentry.Guard{}); err != nil || len(unresolved) != 0 {
 		t.Errorf("non-path text reported unresolved: err=%v %q", err, unresolved)
 	}
 	// Quoting is gone before expansion, so the literal word must stay a
 	// candidate: a quoted '/work/{a,b}' names that directory itself.
 	literal := filepath.Join(dir, "work", "{a,b}")
-	refs, _, _ := specPathReferences("cmd: bash '"+literal+"/run.sh'\n", "s", "d", nil, nil)
+	refs, _, _ := specPathReferences("cmd: bash '"+literal+"/run.sh'\n", "s", "d", nil, nil, noentry.Guard{})
 	keptLiteral := false
 	for _, ref := range refs {
 		keptLiteral = keptLiteral || ref.Path == filepath.Join(literal, "run.sh")
@@ -596,7 +597,7 @@ func TestSpecPathReferencesExpandsPathnames(t *testing.T) {
 		"bash ~no-such-user-janitor/pipelines/run.sh",
 		"bash ~+/pipelines/run.sh",
 	} {
-		_, unresolved, err := specPathReferences("cmd: "+cmd+"\n", "s", "d", nil, nil)
+		_, unresolved, err := specPathReferences("cmd: "+cmd+"\n", "s", "d", nil, nil, noentry.Guard{})
 		if err != nil || len(unresolved) == 0 {
 			t.Errorf("%s: not reported unresolved (err=%v)", cmd, err)
 		}
@@ -609,7 +610,7 @@ func TestSpecPathReferencesExpandsNamedUserHome(t *testing.T) {
 	if err != nil || !filepath.IsAbs(account.HomeDir) {
 		t.Skip("no current user home")
 	}
-	refs, unresolved, err := specPathReferences("cmd: bash ~"+account.Username+"/pipelines/run.sh\n", "s", "d", nil, nil)
+	refs, unresolved, err := specPathReferences("cmd: bash ~"+account.Username+"/pipelines/run.sh\n", "s", "d", nil, nil, noentry.Guard{})
 	if err != nil || len(unresolved) != 0 {
 		t.Fatalf("err=%v unresolved=%q", err, unresolved)
 	}
@@ -630,18 +631,18 @@ func TestSpecPathReferencesUsesRunnerVariables(t *testing.T) {
 		"STAGEHAND_WORK":   "/state/runs/" + stagehandRunPlaceholder + "/work",
 		"STAGEHAND_RUN_ID": stagehandRunPlaceholder,
 	}
-	refs, unresolved, err := specPathReferences("cmd: tool --out \"$STAGEHAND_WORK/rows.json\"\n", "s", "d", runtime, nil)
+	refs, unresolved, err := specPathReferences("cmd: tool --out \"$STAGEHAND_WORK/rows.json\"\n", "s", "d", runtime, nil, noentry.Guard{})
 	if err != nil || len(unresolved) != 0 {
 		t.Fatalf("err=%v unresolved=%q", err, unresolved)
 	}
 	if len(refs) == 0 || refs[0].Path != "/state/runs/"+stagehandRunPlaceholder+"/work/rows.json" {
 		t.Fatalf("run work path not expanded: %+v", refs)
 	}
-	refs, unresolved, _ = specPathReferences("cmd: tool --run \"$STAGEHAND_RUN_ID\" --log \"/state/runs/$STAGEHAND_RUN_ID/log\"\n", "s", "d", runtime, nil)
+	refs, unresolved, _ = specPathReferences("cmd: tool --run \"$STAGEHAND_RUN_ID\" --log \"/state/runs/$STAGEHAND_RUN_ID/log\"\n", "s", "d", runtime, nil, noentry.Guard{})
 	if len(unresolved) != 0 {
 		t.Fatalf("run id reported unresolved: %q", unresolved)
 	}
-	refs, _, _ = specPathReferences("cmd: cat \"$STAGEHAND_WORK/../../../etc/x\"\n", "s", "d", runtime, nil)
+	refs, _, _ = specPathReferences("cmd: cat \"$STAGEHAND_WORK/../../../etc/x\"\n", "s", "d", runtime, nil, noentry.Guard{})
 	if len(refs) == 0 || refs[0].Path != "/state/etc/x" {
 		t.Fatalf("escape from the run directory not visible after Clean: %+v", refs)
 	}
@@ -931,7 +932,7 @@ func TestStagehandStateDirAloneActivatesServices(t *testing.T) {
 func TestSpecPathReferencesInlineProgramText(t *testing.T) {
 	command := func(cmd string) ([]Reference, []string) {
 		t.Helper()
-		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields)
+		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields, noentry.Guard{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1002,7 +1003,7 @@ func TestInlineProgramBacktickPathsThatWordsMiss(t *testing.T) {
 		"/work/my report/in.json": "python3 -c '\n\"\"\"Reads `/work/my report/in.json`.\"\"\"\n'",
 		"/work/deep/in.json":      `python3 -c '"a \"b (c \\\"d ` + "`/work/deep/in.json`" + ` e\\\")\""'`,
 	} {
-		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields)
+		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields, noentry.Guard{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1089,7 +1090,7 @@ func TestInlineProgramBacktickUsageText(t *testing.T) {
 		"~nosuchuser x":                                nil,
 	} {
 		cmd := "python3 -c '\n\"\"\"Usage: `" + span + "`.\"\"\"\n'"
-		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields)
+		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields, noentry.Guard{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1131,7 +1132,7 @@ func TestInlineProgramUsageTextNeverMissesAPath(t *testing.T) {
 			want = append(want, path)
 		}
 		cmd := "python3 -c '\n\"\"\"Usage: `" + span + "`.\"\"\"\n'"
-		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields)
+		refs, unresolved, err := specPathReferences(fmt.Sprintf("stages:\n  - cmd: %q\n", cmd), "s", "d", nil, stagehandFields, noentry.Guard{})
 		if err != nil {
 			t.Fatal(err)
 		}

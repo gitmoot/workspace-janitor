@@ -550,6 +550,7 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 			return report, err
 		}
 	}
+	noEntry := policy.Protect.Guard()
 	safetyPolicy := enginePolicy(paths, policy)
 	// Herdr configured but not answering leaves every OMP session unknown:
 	// each is a failure of this run, not a refusal (v0.1.20 split).
@@ -664,7 +665,7 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 			continue
 		}
 		if category.Kind == config.CategoryVersionedWork {
-			if reason := versionedRetention(*category, entry.Path, policy.Protect.Guard()); reason != "" {
+			if reason := versionedRetention(*category, entry.Path, noEntry); reason != "" {
 				item.Reasons = []string{reason}
 				report.Items = append(report.Items, item)
 				continue

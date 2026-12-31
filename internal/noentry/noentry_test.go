@@ -53,8 +53,8 @@ func TestLeadsFollowsLinksUpToTheListedDirectory(t *testing.T) {
 			t.Errorf("Leads(%s) = %t, want %t", path, got, want)
 		}
 	}
-	if !guard.Below(filepath.Join(root, "real")) || guard.Below(open) {
-		t.Error("Below does not see the listed directory at its real path")
+	if !guard.Overlaps(filepath.Join(root, "real")) || guard.Overlaps(open) {
+		t.Error("Overlaps does not see the listed directory at its real path")
 	}
 	if (Guard{}).Holds(root, core.FilesystemID{}) || (Guard{}).Leads(held) {
 		t.Error("the zero guard holds something")

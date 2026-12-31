@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 )
 
 // fakeDockerSocket serves handler as the Docker Engine API on a unix socket
@@ -647,7 +648,7 @@ func TestDockerComposeCommaSplitsOnlyWhenCertain(t *testing.T) {
 		// evidence incomplete, but nothing can be named under a file, so
 		// the split is certain.
 		first := filepath.Join(base, "file", "x")
-		if paths, err := composePaths(first + "," + next); err != nil || !slices.Equal(paths, []string{first, next}) {
+		if paths, err := composePaths(first+","+next, noentry.Guard{}); err != nil || !slices.Equal(paths, []string{first, next}) {
 			t.Fatalf("paths = %q, err = %v", paths, err)
 		}
 	})
@@ -655,7 +656,7 @@ func TestDockerComposeCommaSplitsOnlyWhenCertain(t *testing.T) {
 		// The path itself cannot be resolved either, which alone leaves
 		// the evidence incomplete; the split is not certain.
 		first := filepath.Join(base, "cycle", "compose.yml")
-		if paths, err := composePaths(first + "," + next); err == nil || !slices.Equal(paths, []string{first, next}) {
+		if paths, err := composePaths(first+","+next, noentry.Guard{}); err == nil || !slices.Equal(paths, []string{first, next}) {
 			t.Fatalf("paths = %q, err = %v", paths, err)
 		}
 	})
