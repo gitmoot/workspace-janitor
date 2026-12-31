@@ -18,5 +18,11 @@ func GitIsolationArgs() []string {
 // graft file that cannot exist (a path below /dev/null): an existing empty
 // file would still print a deprecation hint on every command.
 func GitIsolationEnv() []string {
-	return []string{"GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE=/dev/null/grafts"}
+	return []string{"GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE=/dev/null/grafts", GitCeilingEnv}
 }
+
+// GitCeilingEnv keeps Git in the directory it is run in. Without it a .git
+// that is no repository, such as an empty one, sends Git up to the enclosing
+// repository. The parent is named through the working directory, so it also
+// holds after -C, in a submodule and for a path with a colon.
+const GitCeilingEnv = "GIT_CEILING_DIRECTORIES=/proc/self/cwd/.."

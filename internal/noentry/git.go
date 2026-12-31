@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -89,6 +89,9 @@ func (w *gitWalk) checkout(dir string) bool {
 		return true
 	}
 	for _, tree := range append([]string{dir}, w.trees[marker]...) {
+		if w.guard.Leads(filepath.Join(tree, ".gitmodules")) {
+			return true
+		}
 		for _, submodule := range submodules {
 			if w.checkout(filepath.Join(tree, submodule)) {
 				return true
@@ -114,13 +117,10 @@ func (w *gitWalk) gitDir(dir, checkout string) bool {
 	if len(lines) != 0 {
 		common = under(dir, lines[0])
 	}
-	if w.guard.Overlaps(common) || w.links(dir) || w.links(common) {
+	// Object stores, submodules and worktrees are followed on their own below.
+	apart := []string{"objects", "modules", "worktrees"}
+	if w.links(dir, apart...) || common != dir && w.links(common, apart...) {
 		return true
-	}
-	for _, name := range []string{"refs", "logs", "info"} {
-		if w.linksBelow(filepath.Join(dir, name)) || w.linksBelow(filepath.Join(common, name)) {
-			return true
-		}
 	}
 	config := gitConfig{gitDir: dir, checkout: checkout}
 	return w.config(filepath.Join(common, "config"), config) || w.config(filepath.Join(dir, "config.worktree"), config) ||
@@ -128,32 +128,48 @@ func (w *gitWalk) gitDir(dir, checkout string) bool {
 		w.modules(filepath.Join(common, "modules")) || w.modules(filepath.Join(dir, "modules"))
 }
 
-// links reports whether a link directly in dir leads into a listed directory.
-func (w *gitWalk) links(dir string) bool {
+// links reports whether dir is, contains or, through a link at any depth,
+// leads into a listed directory. Entries of dir named in skip are left out.
+func (w *gitWalk) links(dir string, skip ...string) bool {
+	return w.guard.Overlaps(dir) || w.linksIn(dir, false, skip...)
+}
+
+// linksIn walks dir, which contains no listed directory, and every directory
+// linked from it. linked is set behind a link: such a directory may lie
+// anywhere, so each counts against the bound.
+func (w *gitWalk) linksIn(dir string, linked bool, skip ...string) bool {
+	if linked {
+		if first, ok := w.first(dir + "//"); !first || !ok {
+			return !ok
+		}
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return !errors.Is(err, os.ErrNotExist)
 	}
 	for _, entry := range entries {
-		if entry.Type()&os.ModeSymlink != 0 && w.guard.Leads(filepath.Join(dir, entry.Name())) {
-			return true
+		path := filepath.Join(dir, entry.Name())
+		switch {
+		case slices.Contains(skip, entry.Name()):
+		case entry.IsDir():
+			if w.linksIn(path, linked) {
+				return true
+			}
+		case entry.Type()&os.ModeSymlink != 0:
+			real, held := w.guard.follow(path)
+			if held {
+				return true
+			}
+			info, err := os.Stat(real)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil || info.IsDir() && (w.guard.contains(real) || w.linksIn(real, true)) {
+				return true
+			}
 		}
 	}
 	return false
-}
-
-// linksBelow is links for dir and every directory in it.
-func (w *gitWalk) linksBelow(dir string) bool {
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err == nil && entry.Type()&os.ModeSymlink != 0 && w.guard.Leads(path) {
-			return errors.New(Reason)
-		}
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	})
-	return err != nil
 }
 
 // gitConfig is what relative paths in a configuration file are read against.
@@ -244,7 +260,7 @@ func (w *gitWalk) objects(store string) bool {
 	if first, ok := w.first(store); !first || !ok {
 		return !ok
 	}
-	if w.guard.Overlaps(store) || w.links(store) || w.links(filepath.Join(store, "info")) || w.links(filepath.Join(store, "pack")) {
+	if w.links(store) {
 		return true
 	}
 	lines, ok := w.lines(filepath.Join(store, "info", "alternates"))

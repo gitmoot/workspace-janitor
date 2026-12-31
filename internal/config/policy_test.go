@@ -990,3 +990,29 @@ func TestParsePolicyRefusesGitmootDatabaseHeldThroughLink(t *testing.T) {
 		}
 	}
 }
+
+func TestParsePolicyRefusesWriteDirectoriesInNeverEnter(t *testing.T) {
+	paths := fixturePaths(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "held"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("held", filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	head := "version: 1\nroots:\n  - path: /repos\nprotect:\n  never_enter: ["
+	for name, c := range map[string]struct{ document, want string }{
+		"state":      {head + filepath.Dir(paths.StateDir) + "]\nretention:\n  quarantine_dir: " + filepath.Join(root, "open") + "\n", "state directory"},
+		"quarantine": {head + filepath.Join(root, "held") + "]\nretention:\n  quarantine_dir: " + filepath.Join(root, "alias", "quarantine") + "\n", "retention.quarantine_dir"},
+	} {
+		if _, err := parse(t, paths, c.document); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	if _, err := parse(t, paths, head+filepath.Join(root, "held")+"]\n"); err != nil {
+		t.Errorf("control: %v", err)
+	}
+}

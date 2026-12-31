@@ -431,3 +431,19 @@ func TestGitDoesNotUseCheckoutAsHome(t *testing.T) {
 		t.Fatalf("Git = %+v, want dirty.txt untracked", entry.Git)
 	}
 }
+
+// An empty .git is no repository; Git must not go on to the enclosing one,
+// whose status lists the held directory.
+func TestGitDoesNotClimbFromEmptyGitDirectory(t *testing.T) {
+	requireGit(t)
+	workspace := newRepo(t, t.TempDir(), filepath.Join(t.TempDir(), "workspace"))
+	held := mustMkdir(t, filepath.Join(workspace, "held"))
+	mustWrite(t, filepath.Join(held, "evidence.txt"), "")
+	tool := mustMkdir(t, filepath.Join(workspace, "tool"))
+	mustMkdir(t, filepath.Join(tool, ".git"))
+	opts := gitOptions(workspace)
+	opts.WorktreePolicy = neverEnterPolicy(held)
+	if entry := entryFor(t, run(t, opts), tool); entry.Git == nil || !entry.Git.Degraded || !strings.Contains(entry.Git.DegradedReason, "not a git repository") {
+		t.Fatalf("Git = %+v, want no repository", entry.Git)
+	}
+}

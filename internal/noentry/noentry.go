@@ -124,8 +124,10 @@ func (g Guard) follow(path string) (real string, held bool) {
 		}
 		info, err := os.Lstat(next)
 		if err != nil {
-			// The caller's own access ends here too.
-			return filepath.Join(next, pending), false
+			// The caller's own access ends here too, unless it creates the
+			// rest: that may be a listed directory that does not exist yet.
+			real = filepath.Join(next, pending)
+			return real, g.Holds(real, core.FilesystemID{})
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
 			if id, ok := identity(info); ok && g.Holds(next, id) {

@@ -1128,6 +1128,9 @@ func (p *Policy) normalize(paths Paths, defaults Policy) core.FieldErrors {
 	guard := noentry.New(p.Protect.NeverEnter)
 	p.Protect.guard = &guard
 	p.Protect.Paths = mergeUnique(p.Protect.Paths, guard.Paths())
+	if paths.StateDir != "" && guard.Leads(paths.StateDir) {
+		errs.Add("protect.never_enter", "holds the state directory %q, which every run writes to", paths.StateDir)
+	}
 	// A relocated quarantine directory is still a mutation boundary. The
 	// default protections only cover the default location, so protect
 	// whatever location the document actually configured.
@@ -1246,6 +1249,9 @@ func (p *Policy) Validate() core.FieldErrors {
 	}
 	if p.Gitmoot.Database != "" && p.Protect.Guard().Leads(p.Gitmoot.Database) {
 		errs.Add("gitmoot.database", "%q lies in a protect.never_enter directory, and every scan reads it", p.Gitmoot.Database)
+	}
+	if dir := p.Retention.QuarantineDir; dir != "" && p.Protect.Guard().Leads(dir) {
+		errs.Add("retention.quarantine_dir", "%q lies in a protect.never_enter directory, and every cleanup writes to it", dir)
 	}
 	for i, pattern := range p.Protect.NamePatterns {
 		if pattern == "" {

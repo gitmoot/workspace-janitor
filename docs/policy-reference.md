@@ -992,18 +992,21 @@ its real path when it is listed through a symlink, and by its identity, which
 covers a bind mount. A parent cannot be moved, expired or pruned with the
 directory inside, however either path is spelled. The listed paths are resolved
 once, when the policy is loaded; one that does not exist yet is held where its
-existing parents lead. A listed directory may not be or contain a discovery root,
-and `gitmoot.database` may not lie in one, also not through a symlink.
+existing parents lead. A listed directory may not be or contain a discovery root.
+`gitmoot.database`, Janitor's state and quarantine directories and archive
+destinations may not lie in one, also not through a symlink.
 
 - **Scans:** the metadata walk stops at it, a deep size of a parent becomes a
   lower bound, and a block estimate that would meet it is not made. A root that
   turns out to be one, for example through a symlink, is not listed.
 - **Git:** not run in a checkout that contains one or from which Git would reach
-  one: `.git`, a `gitdir:` pointer, the common directory, a link in its metadata,
+  one: `.git`, a `gitdir:` pointer, the common directory, a link at any depth in
+  its metadata or object store, a linked `.gitmodules`,
   borrowed objects, a path in the repository's configuration (`core.worktree`,
   includes), another worktree, or a submodule in its index. A configuration value
   with an escape and a split index are not interpreted and count as reaching one.
-  That checkout stays protected as uninspected. Git runs without a home. Not
+  That checkout stays protected as uninspected. Git runs without a home and
+  never looks for a repository above the directory it is run in. Not
   recognised: an untracked checkout nested inside an open one whose own history
   lies in a listed directory; Git then reads that history's `HEAD` and
   `commondir`.

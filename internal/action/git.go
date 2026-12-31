@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/gitmoot/workspace-janitor/internal/core"
 )
 
 const (
@@ -297,6 +299,7 @@ func runLocalGit(ctx context.Context, dir string, args ...string) (string, error
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_ASKPASS=true",
 		"LC_ALL=C",
+		core.GitCeilingEnv,
 	}
 	cmd.WaitDelay = time.Second
 	var stdout, stderr boundedGitOutput

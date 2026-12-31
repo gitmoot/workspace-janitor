@@ -5,7 +5,9 @@
 // this package raises. Three rules hold throughout:
 //
 //   - Deterministic. The same evidence always produces the same typed
-//     verdict, with protections in the same order.
+//     verdict, with protections in the same order. One input is live:
+//     Policy.NoEntry follows the links on disk when the verdict is computed,
+//     and can only add a protection.
 //   - Fail closed. Evidence that is missing, degraded, or unknown protects
 //     the path. Absence of a signal is never read as absence of risk.
 //   - Revalidated. A verdict describes the moment it was computed. Every
@@ -29,7 +31,8 @@ import (
 type Policy struct {
 	ProtectedPaths []string
 	// NoEntry holds protect.never_enter. An entry that is, contains or leads
-	// into a listed directory is refused however either path is spelled.
+	// into a listed directory is refused however either path is spelled. It
+	// reads the links on disk, so Evaluate is no pure function of its Input.
 	NoEntry                  noentry.Guard
 	NamePatterns             []string
 	StateDir                 string

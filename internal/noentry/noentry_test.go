@@ -148,6 +148,25 @@ func TestLeadsGitFollowsMetadata(t *testing.T) {
 			link(t, filepath.Join(held, "main"), filepath.Join(repo, ".git", "refs", "heads", "main"))
 			return repo
 		},
+		"linked .gitmodules": func(t *testing.T, repo, held string) string {
+			link(t, filepath.Join(held, "modules"), filepath.Join(repo, ".gitmodules"))
+			return repo
+		},
+		"linked loose object": func(t *testing.T, repo, held string) string {
+			write(t, filepath.Join(repo, ".git", "objects", "ab", "other"), "")
+			link(t, filepath.Join(held, "object"), filepath.Join(repo, ".git", "objects", "ab", "cdef"))
+			return repo
+		},
+		"link behind a linked refs directory": func(t *testing.T, repo, held string) string {
+			open := filepath.Join(filepath.Dir(repo), "open")
+			write(t, filepath.Join(open, "tags", "v1"), "")
+			link(t, held, filepath.Join(open, "heads"))
+			if err := os.RemoveAll(filepath.Join(repo, ".git", "refs")); err != nil {
+				t.Fatal(err)
+			}
+			link(t, open, filepath.Join(repo, ".git", "refs"))
+			return repo
+		},
 		// No index names the submodule: only the store itself shows it.
 		"submodule store of a linked worktree": func(t *testing.T, repo, held string) string {
 			linked := filepath.Join(filepath.Dir(repo), "linked")
