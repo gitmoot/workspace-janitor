@@ -37,9 +37,9 @@ const (
 	CollectorServices   = "services"
 	CollectorGitmoot    = "gitmoot"
 	CollectorExports    = "evidence_exports"
-	// CollectorHerdr asks herdr which OMP sessions live agents resume; it
-	// runs only when collectors.herdr is set and the collection reaches one
-	// of its session roots.
+	// CollectorHerdr asks herdr for every configured seat's working directory
+	// and the OMP sessions live agents resume; it runs whenever
+	// collectors.herdr is set.
 	CollectorHerdr = "herdr"
 	// CollectorWorkspaceArchives binds released workspaces to their pinned
 	// archives; it runs only when the policy has workspace_archives.
@@ -317,15 +317,16 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		result.References = append(result.References, refs...)
 		result.Reports = append(result.Reports, report)
 	}
-	// Herdr runs once per collection that reaches into a session store, by
-	// identity, after the filesystem pass decided whether one does.
-	// Unanswered, every entry in a store is unknown.
+	// Herdr runs once per collection whenever collectors.herdr is set, so
+	// every configured seat's working directory and every live OMP session
+	// under session_roots is protected. Unanswered, every observed directory,
+	// symlink, or session-store entry is unknown.
 	herdrView := newHerdrView(&opts, entries)
 	herdrRefs, herdrReport := runBounded(ctx, &opts, CollectorHerdr, func(ctx context.Context, opts *Options) ([]Reference, core.CollectorReport) {
 		return gatherHerdrReferences(ctx, opts, herdrView)
 	})
 	herdrReport.Recorded = attachReferences(entries, herdrRefs, now)
-	if herdrView.needed {
+	if opts.Herdr != nil {
 		attachHerdrUnknowns(entries, &opts, herdrView, &herdrReport, now)
 	}
 	result.References = append(result.References, herdrRefs...)

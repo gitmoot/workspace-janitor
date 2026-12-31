@@ -37,9 +37,12 @@ var herdrEnv = []string{"HOME", "PATH", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "H
 // session store that a live agent resumes (its agent_session) or keeps as
 // a topic (its topic_sessions), by its resolved transcript path
 // ("<store>/<project>/<stem>.jsonl", config.RealParent), with the agents
-// that name it and how.
+// that name it and how; and every configured agent's working directory
+// (its cwd, whether live or hibernated), by its reported absolute path,
+// with the agents that occupy it.
 type HerdrSessions struct {
 	sessions map[string]string
+	seats    map[string]string
 }
 
 // ListHerdrSessions runs "<binary> agent list --json" once, without a
@@ -55,8 +58,12 @@ func ListHerdrSessions(ctx context.Context, cfg *config.HerdrCollector, timeout 
 	if err != nil {
 		return nil, err
 	}
-	out := &HerdrSessions{sessions: map[string]string{}}
+	out := &HerdrSessions{
+		sessions: map[string]string{},
+		seats:    map[string]string{},
+	}
 	for _, agent := range agents {
+		out.seats[agent.cwd] = appendDetail(out.seats[agent.cwd], agent.label())
 		var resumed string
 		if session := agent.session; session != nil && session.Kind == "path" {
 			// An "id" session (Claude) names no file.
@@ -106,6 +113,31 @@ func storeSession(cfg *config.HerdrCollector, value string) (string, bool) {
 // Len is the number of distinct live sessions.
 func (h *HerdrSessions) Len() int { return len(h.sessions) }
 
+// SeatCount is the number of distinct configured seat working directories.
+func (h *HerdrSessions) SeatCount() int { return len(h.seats) }
+
+// HoldsSeat reports why a configured herdr seat keeps path (any spelling,
+// resolved, and need not exist): a seat's working directory (as spelled or
+// with symlinks resolved) is path or lies inside path. It is "" when no
+// seat directory lies there; a seat whose cwd is a parent of path (such as
+// /root) does not hold path.
+func (h *HerdrSessions) HoldsSeat(path string) string {
+	clean := filepath.Clean(path)
+	real := config.RealParent(clean)
+	cwds := make([]string, 0, len(h.seats))
+	for cwd := range h.seats {
+		cwds = append(cwds, cwd)
+	}
+	sort.Strings(cwds)
+	for _, cwd := range cwds {
+		realCwd := config.RealPath(cwd)
+		if core.PathWithin(cwd, clean) || core.PathWithin(realCwd, real) {
+			return seatDirectoryDetail(cwd, h.seats[cwd])
+		}
+	}
+	return ""
+}
+
 // Holds is why a live agent keeps what moving path would move (path in any
 // spelling, resolved, and need not exist): a live transcript at or inside
 // it (a session unit, or a directory holding a store), or a live session
@@ -138,16 +170,14 @@ func (h *HerdrSessions) Lists(path string) string {
 	return ""
 }
 
-// herdrView is how one collection reaches the session stores: each
-// directory it observes through (its roots and the directories holding its
-// entries), by its spelling, resolved; the observed entries moving which
-// could move a session (config.HerdrCollector.Reaches: in a store, or a
-// real directory holding one); and whether any root or entry does. It is
-// computed once, before herdr runs.
+// herdrView is how one collection reaches directories and session stores:
+// each directory it observes through (its roots and the directories holding
+// its entries), by its spelling, resolved; and the observed entries moving
+// which could move a session (config.HerdrCollector.Reaches: in a store, or
+// a real directory holding one). It is computed once, before herdr runs.
 type herdrView struct {
 	dirs    map[string]string
 	reached map[string]bool
-	needed  bool
 }
 
 func newHerdrView(opts *Options, entries []core.Entry) herdrView {
@@ -164,14 +194,14 @@ func newHerdrView(opts *Options, entries []core.Entry) herdrView {
 		return real
 	}
 	for _, root := range opts.Roots {
-		view.needed = opts.Herdr.ReachesReal(resolve(root.Path), false) || view.needed
+		resolve(root.Path)
 	}
 	for _, entry := range entries {
 		real := filepath.Join(resolve(filepath.Dir(entry.Path)), filepath.Base(entry.Path))
 		// A symlink entry moves only itself; a real directory moves the
 		// stores inside it.
 		if opts.Herdr.ReachesReal(real, entry.Kind == core.EntryKindDirectory) {
-			view.needed, view.reached[entry.Path] = true, true
+			view.reached[entry.Path] = true
 		}
 	}
 	return view
@@ -237,6 +267,45 @@ func herdrReferences(sessions *HerdrSessions, view herdrView) []Reference {
 			}
 		}
 	}
+	// Every configured seat's working directory (live or hibernated) protects
+	// that folder and every observed parent holding it, never descendants
+	// below it (Subtree is false, matching process_cwd). Both the reported
+	// spelling and its symlink-resolved real path (and projections onto
+	// symlinked observed roots) are emitted so symlinked spellings protect
+	// the real folder and vice versa.
+	cwds := make([]string, 0, len(sessions.seats))
+	for cwd := range sessions.seats {
+		cwds = append(cwds, cwd)
+	}
+	sort.Strings(cwds)
+	for _, cwd := range cwds {
+		detail := seatDirectoryDetail(cwd, sessions.seats[cwd])
+		real := config.RealPath(cwd)
+		added := map[string]bool{}
+		emit := func(path string) {
+			if !core.IsCanonicalPath(path) || added[path] {
+				return
+			}
+			added[path] = true
+			refs = append(refs, Reference{
+				Path:       path,
+				Source:     core.SourceJob,
+				Protection: core.ProtectRegisteredAgent,
+				Signal:     "herdr_seat_directory",
+				Detail:     detail,
+			})
+		}
+		emit(cwd)
+		emit(real)
+		for _, dir := range spellings {
+			dirReal := view.dirs[dir]
+			if core.PathWithin(real, dirReal) {
+				if rel, err := filepath.Rel(dirReal, real); err == nil {
+					emit(filepath.Join(dir, rel))
+				}
+			}
+		}
+	}
 	return refs
 }
 
@@ -244,6 +313,11 @@ func herdrReferences(sessions *HerdrSessions, view herdrView) []Reference {
 // clauses ("<label> resumes", "<label> keeps topic").
 func liveSessionDetail(transcript string, agents string) string {
 	return fmt.Sprintf("live herdr agent %s OMP session %s", agents, filepath.Base(transcript))
+}
+
+// seatDirectoryDetail names the configured herdr seat(s) occupying cwd.
+func seatDirectoryDetail(cwd string, agents string) string {
+	return fmt.Sprintf("herdr seat %s directory %s", agents, cwd)
 }
 
 // herdrAgentListID and herdrAgentListType identify the one document
@@ -264,8 +338,10 @@ type herdrAgent struct {
 	Agent   string
 	Name    string
 	PaneID  string
+	Cwd     json.RawMessage
 	Session json.RawMessage
 	Topics  json.RawMessage
+	cwd     string
 	session *herdrSession
 	topics  []string
 }
@@ -538,12 +614,17 @@ func parseHerdrAgents(data []byte) ([]herdrAgent, error) {
 		}
 		var agent herdrAgent
 		if err := herdrObject(raw, herdrFields{"agent": &agent.Agent, "name": &agent.Name, "pane_id": &agent.PaneID,
-			"agent_session": &agent.Session, "topic_sessions": &agent.Topics}); err != nil {
+			"cwd": &agent.Cwd, "agent_session": &agent.Session, "topic_sessions": &agent.Topics}); err != nil {
 			return nil, fmt.Errorf("herdr agent list entry %d is malformed: %w", i, err)
 		}
 		if agent.Agent == "" {
 			return nil, fmt.Errorf("herdr agent list entry %d names no agent", i)
 		}
+		cwd, err := parseHerdrCwd(agent)
+		if err != nil {
+			return nil, err
+		}
+		agent.cwd = cwd
 		// An absent or null agent_session is an agent with no session.
 		if !isNull(agent.Session) {
 			session, err := parseHerdrSession(agent)
@@ -560,6 +641,28 @@ func parseHerdrAgents(data []byte) ([]herdrAgent, error) {
 		agents = append(agents, agent)
 	}
 	return agents, nil
+}
+
+// parseHerdrCwd decodes an agent's cwd: required (missing or null fails
+// closed, since herdr reports a cwd for every configured seat), lossless
+// UTF-8 string, non-empty, absolute and clean.
+func parseHerdrCwd(agent herdrAgent) (string, error) {
+	if isNull(agent.Cwd) {
+		return "", fmt.Errorf("herdr agent %s has no cwd", agent.label())
+	}
+	cwd, err := herdrPath(agent.Cwd)
+	if err != nil {
+		return "", fmt.Errorf("herdr agent %s has a malformed cwd: %w", agent.label(), err)
+	}
+	switch {
+	case cwd == "":
+		return "", fmt.Errorf("herdr agent %s names an empty cwd", agent.label())
+	case !filepath.IsAbs(cwd):
+		return "", fmt.Errorf("herdr agent %s names a non-absolute cwd %q", agent.label(), cwd)
+	case cwd != filepath.Clean(cwd):
+		return "", fmt.Errorf("herdr agent %s names an unclean cwd %q", agent.label(), cwd)
+	}
+	return cwd, nil
 }
 
 // parseHerdrSession decodes an agent's non-null agent_session: an object
@@ -630,16 +733,13 @@ func runHerdr(ctx context.Context, binary string, timeout time.Duration) ([]byte
 	return stdout.buffer.Bytes(), nil
 }
 
-// gatherHerdrReferences runs herdr once for a collection that reaches into
-// a session store (view.needed); otherwise it is skipped.
+// gatherHerdrReferences runs herdr once per collection whenever herdr is
+// configured, so every configured seat's working directory and every live
+// OMP session under session_roots is protected.
 func gatherHerdrReferences(ctx context.Context, opts *Options, view herdrView) ([]Reference, core.CollectorReport) {
 	report := core.CollectorReport{Name: CollectorHerdr, Status: core.CollectorRan}
-	switch {
-	case opts.Herdr == nil:
+	if opts.Herdr == nil {
 		report.Status, report.Detail = core.CollectorSkipped, "herdr is not configured"
-		return nil, report
-	case !view.needed:
-		report.Status, report.Detail = core.CollectorSkipped, "no observed path lies in or holds a herdr session store"
 		return nil, report
 	}
 	sessions, err := ListHerdrSessions(ctx, opts.Herdr, opts.Limits.CommandTimeout)
@@ -648,21 +748,23 @@ func gatherHerdrReferences(ctx context.Context, opts *Options, view herdrView) (
 		return nil, report
 	}
 	report.Visited = sessions.Len()
-	report.Detail = fmt.Sprintf("live herdr agents hold %d OMP session(s) under %s", sessions.Len(), strings.Join(opts.Herdr.SessionRoots, ", "))
+	report.Detail = fmt.Sprintf("herdr reports %d seat directory(s) and %d live OMP session(s) under %s",
+		sessions.SeatCount(), sessions.Len(), strings.Join(opts.Herdr.SessionRoots, ", "))
 	return herdrReferences(sessions, view), report
 }
 
-// attachHerdrUnknowns fails closed: when herdr was needed but did not
-// answer, every entry in a session store, in any spelling, and every
-// observed real directory holding one is unknown.
+// attachHerdrUnknowns fails closed: when herdr was asked but did not
+// answer, every entry in a session store, every observed real directory
+// holding one, and every observed directory or symlink (which could be or
+// hold a configured seat's working directory) is unknown.
 func attachHerdrUnknowns(entries []core.Entry, opts *Options, view herdrView, report *core.CollectorReport, now time.Time) {
 	if report.Status == core.CollectorRan || report.Status == core.CollectorSkipped {
 		return
 	}
 	for i := range entries {
-		if view.reached[entries[i].Path] {
+		if view.reached[entries[i].Path] || entries[i].Kind == core.EntryKindDirectory || entries[i].Kind == core.EntryKindSymlink {
 			addUnknown(&entries[i], core.SourceJob, core.ProtectCollectorFailure, CollectorHerdr,
-				"herdr agent sessions are unknown: "+report.Detail, now)
+				"herdr agent directories and sessions are unknown: "+report.Detail, now)
 			report.Recorded++
 		}
 	}

@@ -56,8 +56,8 @@ func answerScript(t *testing.T, value string) string {
 	t.Helper()
 	answer := filepath.Join(t.TempDir(), "answer.json")
 	mustWrite(t, answer, `{"id":"cli:agent:list","result":{"type":"agent_list","agents":[`+
-		`{"agent":"claude","name":"c","pane_id":"","agent_session":{"agent":"claude","kind":"id","source":"herdr:claude","value":"d396"}},`+
-		`{"agent":"omp","name":"keephair","pane_id":"w65:p72","agent_session":{"agent":"omp","kind":"path","source":"herdr:omp","value":"`+value+`"}}]}}`)
+		`{"agent":"claude","name":"c","pane_id":"","cwd":"/root","agent_session":{"agent":"claude","kind":"id","source":"herdr:claude","value":"d396"}},`+
+		`{"agent":"omp","name":"keephair","pane_id":"w65:p72","cwd":"/root","agent_session":{"agent":"omp","kind":"path","source":"herdr:omp","value":"`+value+`"}}]}}`)
 	return "exec /bin/cat " + answer
 }
 
@@ -126,8 +126,14 @@ func TestHerdrFailureLeavesEverySessionUnknown(t *testing.T) {
 		"null agent":          `echo '{"id":"cli:agent:list","result":{"type":"agent_list","agents":[null]}}'`,
 		"agent not an object": `echo '{"id":"cli:agent:list","result":{"type":"agent_list","agents":["omp"]}}'`,
 		"ill-typed session":   `echo '{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","agent_session":{"kind":"path","value":5}}]}}'`,
-		"session not object":  `echo '{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","agent_session":"x.jsonl"}]}}'`,
-		"session no value":    `echo '{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","agent_session":{"kind":"path"}}]}}'`,
+		"session not object":  `echo '{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","cwd":"/root","agent_session":"x.jsonl"}]}}'`,
+		"session no value":    `echo '{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","cwd":"/root","agent_session":{"kind":"path"}}]}}'`,
+		"missing cwd":         `echo '{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","name":"s"}]}}'`,
+		"null cwd":            `echo '{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","name":"s","cwd":null}]}}'`,
+		"empty cwd":           `echo '{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","name":"s","cwd":""}]}}'`,
+		"relative cwd":        `echo '{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","name":"s","cwd":"work/seat"}]}}'`,
+		"unclean cwd":         `echo '{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","name":"s","cwd":"/root/a/../b"}]}}'`,
+		"non-string cwd":      `echo '{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","name":"s","cwd":123}]}}'`,
 		"output bound":        `exec /usr/bin/head -c 5000000 /dev/zero`,
 		"timeout":             `exec /bin/sleep 30`,
 	} {
@@ -154,16 +160,22 @@ func TestHerdrFailureLeavesEverySessionUnknown(t *testing.T) {
 	}
 }
 
-// A collection that does not reach into a session root never runs herdr,
-// and without collectors.herdr nothing changes.
-func TestHerdrSkippedOutsideSessionRootsAndWhenUnconfigured(t *testing.T) {
+// Herdr runs whenever collectors.herdr is configured, even outside session
+// roots, so configured seat directories are protected and failures fail
+// closed; without collectors.herdr it is skipped and nothing changes.
+func TestHerdrRunsOutsideSessionRootsAndSkippedWhenUnconfigured(t *testing.T) {
 	x := newHerdrFixture(t, "exit 1")
 	elsewhere := t.TempDir()
-	mustMkdir(t, filepath.Join(elsewhere, "work"))
+	work := filepath.Join(elsewhere, "work")
+	mustMkdir(t, work)
 	opts := x.options(5 * time.Second)
 	opts.Roots = []RootSpec{{Path: elsewhere, MaxDepth: 1}}
-	if report := reportFor(t, run(t, opts), CollectorHerdr); report.Status != core.CollectorSkipped {
-		t.Errorf("herdr ran for a collection outside its session roots: %+v", report)
+	failed := run(t, opts)
+	if report := reportFor(t, failed, CollectorHerdr); report.Status != core.CollectorFailed {
+		t.Errorf("herdr did not fail for a collection outside its session roots: %+v", report)
+	}
+	if protectionReason(entryFor(t, failed, work), core.ProtectCollectorFailure) == "" {
+		t.Errorf("%s not unknown under a failing herdr", work)
 	}
 	opts = x.options(5 * time.Second)
 	opts.Herdr = nil
@@ -175,6 +187,55 @@ func TestHerdrSkippedOutsideSessionRootsAndWhenUnconfigured(t *testing.T) {
 		if len(entry.Protections) != 0 {
 			t.Errorf("%s protected without herdr: %+v", entry.Path, entry.Protections)
 		}
+	}
+}
+
+// Issue #414: every configured seat's cwd (live or hibernated, with or
+// without a session) protects the folder itself and every observed parent,
+// including through symlinked spellings, without blocking unrelated
+// children below a shared parent such as /root.
+func TestHerdrSeatCwdProtectsFolderParentAndSymlinkWithoutBlockingChildren(t *testing.T) {
+	top := t.TempDir()
+	parent := filepath.Join(top, "local-model-workspaces")
+	seatDir := filepath.Join(parent, "mac-qwen-2")
+	unrelated := filepath.Join(top, "unrelated")
+	mustMkdir(t, seatDir)
+	mustMkdir(t, unrelated)
+
+	alias := filepath.Join(t.TempDir(), "seat-link")
+	mustSymlink(t, seatDir, alias)
+
+	for name, seatCwd := range map[string]string{
+		"real path":        seatDir,
+		"symlinked folder": alias,
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newHerdrFixture(t, "")
+			answer := filepath.Join(t.TempDir(), "answer.json")
+			mustWrite(t, answer, `{"id":"cli:agent:list","result":{"type":"agent_list","agents":[`+
+				`{"agent":"omp","name":"mac-qwen-2","pane_id":"","hibernated":true,"cwd":"`+seatCwd+`"},`+
+				`{"agent":"omp","name":"root-seat","pane_id":"","hibernated":true,"cwd":"`+top+`"},`+
+				`{"agent":"omp","name":"sys-root","pane_id":"","hibernated":true,"cwd":"/root"}]}}`)
+			writeHerdrScript(t, x, "exec /bin/cat "+answer)
+
+			// Observing top: parent is protected, unrelated is NOT blocked by cwd=top.
+			opts := x.options(5 * time.Second)
+			opts.Roots = []RootSpec{{Path: top, MaxDepth: 1}}
+			res := run(t, opts)
+			if reason := protectionReason(entryFor(t, res, parent), core.ProtectRegisteredAgent); !strings.Contains(reason, `"mac-qwen-2"`) {
+				t.Errorf("parent %s not protected by hibernated seat: %+v", parent, entryFor(t, res, parent).Protections)
+			}
+			if entry := entryFor(t, res, unrelated); len(entry.Protections) != 0 {
+				t.Errorf("unrelated child %s blocked by parent cwd: %+v", unrelated, entry.Protections)
+			}
+
+			// Observing parent: seatDir itself is protected.
+			opts.Roots = []RootSpec{{Path: parent, MaxDepth: 1}}
+			res = run(t, opts)
+			if reason := protectionReason(entryFor(t, res, seatDir), core.ProtectRegisteredAgent); !strings.Contains(reason, `"mac-qwen-2"`) {
+				t.Errorf("seat folder %s not protected by hibernated seat: %+v", seatDir, entryFor(t, res, seatDir).Protections)
+			}
+		})
 	}
 }
 
@@ -442,14 +503,14 @@ func TestHerdrLossySessionPathFailsClosed(t *testing.T) {
 // malformed: herdr fails, naming where, and every session entry is unknown.
 func TestHerdrDuplicateOrCaseVariantMembersFailClosed(t *testing.T) {
 	const (
-		good  = `{"agent":"omp","name":"keephair","pane_id":"w65:p72","agent_session":{"kind":"path","value":"$S"}}`
+		good  = `{"agent":"omp","name":"keephair","pane_id":"w65:p72","cwd":"/root","agent_session":{"kind":"path","value":"$S"}}`
 		label = `"keephair" (omp, pane w65:p72)`
 	)
 	doc := func(agents string) string {
 		return `{"id":"cli:agent:list","result":{"type":"agent_list","agents":[` + agents + `]}}`
 	}
 	agent := func(members string) string {
-		return doc(`{"agent":"omp","name":"keephair","pane_id":"w65:p72",` + members + `}`)
+		return doc(`{"agent":"omp","name":"keephair","pane_id":"w65:p72","cwd":"/root",` + members + `}`)
 	}
 	session := func(object string) string { return agent(`"agent_session":` + object) }
 	for name, c := range map[string]struct{ doc, want string }{
@@ -461,8 +522,10 @@ func TestHerdrDuplicateOrCaseVariantMembersFailClosed(t *testing.T) {
 		"two agent_session":       {agent(`"agent_session":{"kind":"path","value":"$S"},"agent_session":null`), "entry 0"},
 		"AGENT_SESSION":           {agent(`"AGENT_SESSION":{"kind":"path","value":"$S"}`), "entry 0"},
 		"two topic_sessions":      {agent(`"agent_session":{"kind":"path","value":"$S"},"topic_sessions":["$T"],"topic_sessions":[]`), "entry 0"},
-		"Agent beside agent":      {doc(`{"agent":"omp","Agent":"claude","agent_session":{"kind":"path","value":"$S"}}`), "entry 0"},
-		"PANE_ID":                 {doc(`{"agent":"omp","PANE_ID":"w1:p1","agent_session":{"kind":"path","value":"$S"}}`), "entry 0"},
+		"duplicate cwd":           {doc(`{"agent":"omp","name":"keephair","pane_id":"w65:p72","cwd":"/root","cwd":"/tmp"}`), "entry 0"},
+		"CWD":                     {doc(`{"agent":"omp","name":"keephair","pane_id":"w65:p72","CWD":"/root"}`), "entry 0"},
+		"Agent beside agent":      {doc(`{"agent":"omp","Agent":"claude","cwd":"/root","agent_session":{"kind":"path","value":"$S"}}`), "entry 0"},
+		"PANE_ID":                 {doc(`{"agent":"omp","PANE_ID":"w1:p1","cwd":"/root","agent_session":{"kind":"path","value":"$S"}}`), "entry 0"},
 		"two agents arrays":       {`{"id":"cli:agent:list","result":{"type":"agent_list","agents":[` + good + `],"agents":[]}}`, "agent list"},
 		"two ids":                 {`{"id":"cli:pane:list","id":"cli:agent:list","result":{"type":"agent_list","agents":[` + good + `]}}`, "agent list"},
 		"RESULT":                  {`{"id":"cli:agent:list","RESULT":{"type":"agent_list","agents":[` + good + `]}}`, "agent list"},
@@ -554,8 +617,13 @@ func TestHerdrProtectsAnObservedAncestorOfAStore(t *testing.T) {
 			if protectionReason(entryFor(t, result, s.ancestor), core.ProtectCollectorFailure) == "" {
 				t.Errorf("ancestor %s not unknown under a failing herdr", s.ancestor)
 			}
-			if entry := entryFor(t, result, s.other); len(entry.Protections) != 0 {
-				t.Errorf("sibling %s protected under a failing herdr: %+v", s.other, entry.Protections)
+			other := entryFor(t, result, s.other)
+			if other.Kind == core.EntryKindDirectory {
+				if protectionReason(other, core.ProtectCollectorFailure) == "" {
+					t.Errorf("sibling directory %s not unknown under a failing herdr: %+v", s.other, other.Protections)
+				}
+			} else if len(other.Protections) != 0 {
+				t.Errorf("sibling file %s protected under a failing herdr: %+v", s.other, other.Protections)
 			}
 		})
 	}

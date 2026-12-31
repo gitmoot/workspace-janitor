@@ -648,7 +648,7 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 			continue
 		}
 		item.Category, item.Kind = category.Name, string(category.Kind)
-		if herdrGap != nil && policy.Collectors.Herdr.Reaches(entry.Path, entry.Kind == core.EntryKindDirectory) {
+		if herdrGap != nil && (entry.Kind == core.EntryKindDirectory || policy.Collectors.Herdr.Reaches(entry.Path, false)) {
 			item.Status, item.Reasons = categoryFailed, []string{herdrGap.Error()}
 			failures = append(failures, fmt.Errorf("%s: %w", item.Path, herdrGap))
 			report.Items = append(report.Items, item)
@@ -775,8 +775,9 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 			}
 			// Herdr is asked again before the copy and before publication
 			// for an item that could move a session (a session unit, or a
-			// directory holding a store): a queued item can wait behind
-			// earlier copies long after the run's observation.
+			// directory holding a store) or a seat's working directory: a
+			// queued item can wait behind earlier copies long after the
+			// run's observation.
 			withHerdr := preflight
 			preflight = func() error {
 				if err := withHerdr(); err != nil {
@@ -813,7 +814,7 @@ func archiveCategories(ctx context.Context, e *env, paths config.Paths, policy c
 				continue
 			}
 			binding, err := createCategoryArchive(ctx, db, paths, category, rule, scope, report.RunID, preflight)
-			var live *liveSessionRefusal
+			var live *herdrRefusal
 			if errors.As(err, &live) {
 				item.Reasons = []string{live.Error() + "; original retained"}
 				continue
@@ -898,10 +899,11 @@ func createCategoryArchive(ctx context.Context, db *store.Store, paths config.Pa
 	return binding, nil
 }
 
-// herdrRecheck asks herdr afresh at each omp_sessions archive preflight
-// (before the copy and before publication); one answer takes about 30 ms
-// and a run archives at most max_items_per_cycle sessions. Nil (herdr not
-// configured) checks nothing.
+// herdrRecheck asks herdr afresh at each archive preflight (before the
+// copy and before publication) for directories and session-store units;
+// one answer takes about 30 ms and a run archives at most
+// max_items_per_cycle items per category. Nil (herdr not configured)
+// checks nothing.
 type herdrRecheck struct {
 	cfg     *config.HerdrCollector
 	timeout time.Duration
@@ -914,31 +916,44 @@ func newHerdrRecheck(policy config.Policy) *herdrRecheck {
 	return &herdrRecheck{cfg: policy.Collectors.Herdr, timeout: policy.Limits.CommandTimeout.Duration()}
 }
 
-// liveSessionRefusal is a session a live herdr agent resumes, found at an
+// herdrRefusal is a live session or configured seat directory found at an
 // archive preflight: a refusal, never a failure.
-type liveSessionRefusal struct{ reason string }
-
-func (r *liveSessionRefusal) Error() string {
-	return string(core.ProtectLiveAgentSession) + ": " + r.reason
+type herdrRefusal struct {
+	kind   core.ProtectionKind
+	reason string
 }
 
-// check returns a *liveSessionRefusal when a live herdr agent resumes a
-// session that archiving path would cover (config.HerdrCollector.Reaches),
-// and a plain error (a failure) when herdr gave no answer.
+func (r *herdrRefusal) Error() string {
+	return string(r.kind) + ": " + r.reason
+}
+
+// check returns a *herdrRefusal when a live herdr agent resumes a session
+// that archiving path would cover (config.HerdrCollector.Reaches) or when
+// a configured herdr seat's working directory lies at or inside path, and
+// a plain error (a failure) when herdr gave no answer.
 func (h *herdrRecheck) check(ctx context.Context, path string) error {
 	if h == nil {
 		return nil
 	}
 	info, err := os.Lstat(path)
-	if !h.cfg.Reaches(path, err == nil && info.IsDir()) {
+	isDir := err == nil && info.IsDir()
+	reachesSession := h.cfg.Reaches(path, isDir)
+	if !isDir && !reachesSession {
 		return nil
 	}
 	sessions, err := collect.ListHerdrSessions(ctx, h.cfg, h.timeout)
 	if err != nil {
-		return fmt.Errorf("herdr agent sessions are unknown, so %s is not archived: %w", path, err)
+		return fmt.Errorf("herdr agent list is unknown, so %s is not archived: %w", path, err)
 	}
-	if live := sessions.Holds(path); live != "" {
-		return &liveSessionRefusal{reason: live}
+	if reachesSession {
+		if live := sessions.Holds(path); live != "" {
+			return &herdrRefusal{kind: core.ProtectLiveAgentSession, reason: live}
+		}
+	}
+	if isDir {
+		if seat := sessions.HoldsSeat(path); seat != "" {
+			return &herdrRefusal{kind: core.ProtectRegisteredAgent, reason: seat}
+		}
 	}
 	return nil
 }

@@ -79,12 +79,12 @@ func evidenceGap(reports []core.CollectorReport, agentSources bool, partialFiles
 	return nil
 }
 
-// HerdrGap reports a herdr collector that was needed (collectors.herdr set,
-// a session root reached) but gave no complete answer, or nil.
+// HerdrGap reports a herdr collector that ran (collectors.herdr set) but
+// gave no complete answer, or nil.
 func HerdrGap(reports []core.CollectorReport) error {
 	for _, report := range reports {
 		if report.Name == CollectorHerdr && report.Status != core.CollectorRan && report.Status != core.CollectorSkipped {
-			return fmt.Errorf("herdr agent session evidence incomplete, so no OMP session is touched: %s", report.Detail)
+			return fmt.Errorf("herdr agent evidence incomplete: %s", report.Detail)
 		}
 	}
 	return nil

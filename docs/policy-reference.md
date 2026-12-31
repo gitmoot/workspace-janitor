@@ -1431,18 +1431,25 @@ the folder, nor the folder as a whole, and with `collectors.herdr` it keeps
 what the [herdr rule for session artifacts](#herdr-rule-for-session-artifacts)
 keeps.
 
+Every configured seat's working directory (`cwd` in `herdr agent list`,
+whether live or hibernated and whether or not it has a session) also
+protects that directory and every observed parent holding it as
+`registered_agent` (`herdr_seat_directory`), including across symlinked
+spellings; a `cwd` such as `/root` or `/` never blocks unrelated entries
+below it. Seats retired from `herdr agent list` protect nothing.
+
 Herdr configured but failing, timing out, printing more than the bound or
 printing anything but a well-formed agent list (its error document, any `id`
 other than `cli:agent:list`, a `result.type` other than `agent_list`, a null
-or ill-typed agent record, an `agent_session` without a string kind and
+or ill-typed agent record, a missing, null, non-string, empty, relative or
+unclean `cwd`, an `agent_session` without a string kind and
 value, an unclean session path) leaves every entry under the session roots
-and every observed real directory holding one unknown
-(`collector_failure`): no
-`omp_sessions` unit, nor a directory holding a store, is archived, moved or
+and every observed directory or symlink unknown (`collector_failure`): no
+directory category item or `omp_sessions` unit is archived, moved or
 expired, and the run reports a failure, not a refusal (`janitor cycle` exits
-non-zero). A collection that neither reaches into a session store nor
-observes a directory holding one does not run herdr, and a herdr failure
-does not hold it. `binary` must be an absolute path; each `session_roots`
+non-zero). Whenever `collectors.herdr` is configured, every collection asks
+herdr, and category archive preflights ask herdr again before copying and
+before publication. `binary` must be an absolute path; each `session_roots`
 entry must be an exact `.../.omp/agent/sessions` store. Without
 `collectors.herdr` nothing changes.
 
