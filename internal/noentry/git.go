@@ -126,8 +126,7 @@ func (w *gitWalk) checkout(dir string) bool {
 		return true
 	}
 	for _, tree := range append([]string{dir}, w.trees[marker]...) {
-		// Git changes to core.worktree and reads relative values from there.
-		if tree, held = w.guard.follow(tree); held || w.gitDir(marker, tree) || w.guard.Leads(filepath.Join(tree, ".gitmodules")) {
+		if tree, held = w.guard.follow(tree); held || w.guard.Leads(filepath.Join(tree, ".gitmodules")) {
 			return true
 		}
 		for _, submodule := range submodules {
@@ -160,9 +159,18 @@ func (w *gitWalk) gitDir(dir, checkout string) bool {
 		}
 	}
 	config := gitConfig{gitDir: dir, checkout: checkout}
-	return common != dir && (w.links(dir, followedApart...) || w.modules(filepath.Join(dir, "modules"))) ||
+	if common != dir && (w.links(dir, followedApart...) || w.modules(filepath.Join(dir, "modules"))) ||
 		w.config(filepath.Join(common, "config"), config) || w.config(filepath.Join(dir, "config.worktree"), config) ||
-		w.common(common)
+		w.common(common) {
+		return true
+	}
+	// Git changes to core.worktree and reads relative values from there.
+	for _, tree := range w.trees[dir] {
+		if tree, held = w.guard.follow(tree); held || w.gitDir(dir, tree) {
+			return true
+		}
+	}
+	return false
 }
 
 // followedApart names what links leaves to objects, modules and worktrees.

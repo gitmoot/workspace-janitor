@@ -394,6 +394,17 @@ func TestNeverEnterKeepsGitOutOfSubmodulesAndSpellings(t *testing.T) {
 	git(t, home, lower, "config", "core.excludesFile", "../outside/above/ignore")
 	git(t, home, lower, "config", "core.worktree", repos)
 
+	// Janitor asks Git about a submodule's store even when it has no checkout.
+	stored := newIn("stored")
+	names := mustMkdir(t, filepath.Join(outside, "names"))
+	mustWrite(t, filepath.Join(names, "mailmap"), "")
+	git(t, home, stored, append(allow, "submodule", "add", source, "lib")...)
+	git(t, home, stored, "commit", "-m", "submodule")
+	git(t, home, stored, "submodule", "deinit", "-f", "lib")
+	store := filepath.Join(stored, ".git", "modules", "lib", "config")
+	git(t, home, stored, "config", "-f", store, "core.worktree", stored)
+	git(t, home, stored, "config", "-f", store, "mailmap.file", "../../outside/names/mailmap")
+
 	depths := newIn("depths")
 	deeper := mustMkdir(t, filepath.Join(outside, "deeper"))
 	mustWrite(t, filepath.Join(deeper, "ignore"), "x\n")
@@ -434,16 +445,17 @@ func TestNeverEnterKeepsGitOutOfSubmodulesAndSpellings(t *testing.T) {
 	}
 
 	for name, c := range map[string]struct{ checkout, listed string }{
-		"submodule of a linked worktree":  {linked, filepath.Join(library, ".git", "objects")},
-		"value relative to a submodule":   {linked, ignored},
-		"include shared by submodules":    {depths, deeper},
-		"include of a linked submodule":   {linked, wrapped},
-		"value relative to core.worktree": {lower, above},
-		"embedded submodule":              {embedded, filepath.Join(library, ".git", "objects")},
-		"submodule that is a worktree":    {pointed, library},
-		"include without a slash":         {included, conf},
-		"comment after a semicolon":       {comment("semicolon", ";"), moved},
-		"comment after a hash":            {comment("hash", "#"), moved},
+		"submodule of a linked worktree":     {linked, filepath.Join(library, ".git", "objects")},
+		"value relative to a submodule":      {linked, ignored},
+		"include shared by submodules":       {depths, deeper},
+		"include of a linked submodule":      {linked, wrapped},
+		"submodule store without a checkout": {stored, names},
+		"value relative to core.worktree":    {lower, above},
+		"embedded submodule":                 {embedded, filepath.Join(library, ".git", "objects")},
+		"submodule that is a worktree":       {pointed, library},
+		"include without a slash":            {included, conf},
+		"comment after a semicolon":          {comment("semicolon", ";"), moved},
+		"comment after a hash":               {comment("hash", "#"), moved},
 	} {
 		if entry := entryFor(t, run(t, gitOptions(repos)), c.checkout); entry.Git == nil || strings.Contains(entry.Git.DegradedReason, "Git was not asked") {
 			t.Fatalf("%s: control: %+v", name, entry.Git)
