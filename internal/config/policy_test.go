@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -194,6 +195,22 @@ func TestParsePolicyKeepsBuiltinProtections(t *testing.T) {
 
 // protect.published_name_matches accepts only its documented values, and an
 // omitted value stays omitted (refuse).
+func TestParsePolicyNeverEnter(t *testing.T) {
+	paths := fixturePaths(t)
+	policy, err := parse(t, paths, "version: 1\nroots:\n  - path: /repos\nprotect:\n  never_enter: [/repos/seat/held]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(policy.Protect.Paths, "/repos/seat/held") {
+		t.Errorf("a never_enter directory is not a protected path: %v", policy.Protect.Paths)
+	}
+	for _, bad := range []string{"held", "/repos", "/"} {
+		if _, err := parse(t, paths, "version: 1\nroots:\n  - path: /repos\nprotect:\n  never_enter: ["+bad+"]\n"); err == nil {
+			t.Errorf("never_enter %q was accepted", bad)
+		}
+	}
+}
+
 func TestParsePolicyPublishedNameMatches(t *testing.T) {
 	paths := fixturePaths(t)
 	for _, value := range []string{"", "refuse", "allow"} {

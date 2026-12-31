@@ -982,6 +982,23 @@ protect:
   published_name_matches: allow
 ```
 
+## Directories no scan may enter
+
+`protect.paths` stops every move and deletion, but scans still list and measure
+what lies inside. `protect.never_enter` lists absolute directories that are
+closed to scans as well. Each one is also a protected path. Janitor takes only
+the directory's own metadata: the metadata walk stops at it, a deep size of a
+parent becomes a lower bound, a block estimate that would meet it is not made,
+and Git is not run in a checkout that contains it, which leaves that checkout
+protected as uninspected. A bind mount of a listed directory is recognised by
+its identity. A listed directory may not be or contain a discovery root.
+
+```yaml
+protect:
+  never_enter:
+    - /srv/state/case-files
+```
+
 ## Exact evidence exports
 
 `evidence_exports` is empty by default. Each rule names one completed, inactive,

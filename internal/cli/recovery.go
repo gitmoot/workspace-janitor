@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/workspace-janitor/internal/action"
+	"github.com/gitmoot/workspace-janitor/internal/collect"
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
 	"github.com/gitmoot/workspace-janitor/internal/plan"
@@ -196,7 +197,7 @@ func runCapacityRecovery(ctx context.Context, e *env, paths config.Paths, policy
 			continue
 		}
 		report.ConsideredStores++
-		estimate, err := action.EstimateReclaim(bounded, []core.Entry{*entry}, policy.Limits.DeepSizeMaxEntries)
+		estimate, err := action.EstimateReclaim(bounded, []core.Entry{*entry}, policy.Limits.DeepSizeMaxEntries, collect.NewNoEntry(policy.Protect.NeverEnter))
 		if err != nil || estimate.Bytes <= 0 || estimate.SharedInodes != 0 {
 			skip(rule, "allocated-byte upper bound incomplete or shared; no prune authorized")
 			continue

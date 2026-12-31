@@ -11,6 +11,7 @@ import (
 	"sort"
 	"syscall"
 
+	"github.com/gitmoot/workspace-janitor/internal/collect"
 	"github.com/gitmoot/workspace-janitor/internal/core"
 )
 
@@ -34,7 +35,10 @@ type inodeUse struct {
 // EstimateReclaim returns no estimate on an incomplete traversal, identity
 // change, mount boundary or non-filesystem object. The caller must never turn
 // an error into a claimed zero-byte estimate.
-func EstimateReclaim(ctx context.Context, entries []core.Entry, maxEntries int) (ReclaimEstimate, error) {
+//
+// A directory noEntry holds is never opened: meeting one is an incomplete
+// traversal, so there is no estimate.
+func EstimateReclaim(ctx context.Context, entries []core.Entry, maxEntries int, noEntry collect.NoEntry) (ReclaimEstimate, error) {
 	if maxEntries <= 0 {
 		return ReclaimEstimate{}, fmt.Errorf("estimate entry limit must be positive")
 	}
@@ -72,6 +76,9 @@ func EstimateReclaim(ctx context.Context, entries []core.Entry, maxEntries int) 
 				if st.Ino != entry.FilesystemID.Inode || info.IsDir() != (entry.Kind == core.EntryKindDirectory) {
 					return ReclaimEstimate{}, fmt.Errorf("estimate %s: filesystem identity or kind changed", path)
 				}
+			}
+			if info.IsDir() && noEntry.Holds(path, core.FilesystemID{Device: uint64(st.Dev), Inode: st.Ino}) {
+				return ReclaimEstimate{}, fmt.Errorf("estimate %s: protect.never_enter keeps every scan out of it", path)
 			}
 			result.ObservedEntries++
 			if result.ObservedEntries > maxEntries {

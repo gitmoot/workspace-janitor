@@ -88,6 +88,9 @@ type Root struct {
 type Protect struct {
 	Paths        []string `yaml:"paths" json:"paths"`
 	NamePatterns []string `yaml:"name_patterns" json:"name_patterns"`
+	// NeverEnter lists directories no scan may open, list or measure: only
+	// their own lstat is taken. Each one is also a protected path.
+	NeverEnter []string `yaml:"never_enter,omitempty" json:"never_enter,omitempty"`
 	// PublishedNameMatches decides whether a name_patterns match on a file
 	// that Git tracks, unmodified, at a published HEAD still blocks
 	// whole-worktree quarantine and workspace archiving. Empty or "refuse"
@@ -949,6 +952,7 @@ func (p Policy) clone() Policy {
 	out.Roots = append([]Root(nil), p.Roots...)
 	out.Protect.Paths = append([]string(nil), p.Protect.Paths...)
 	out.Protect.NamePatterns = append([]string(nil), p.Protect.NamePatterns...)
+	out.Protect.NeverEnter = append([]string(nil), p.Protect.NeverEnter...)
 	out.Caches = append([]CacheRule(nil), p.Caches...)
 	out.EvidenceExports = append([]EvidenceExportRule(nil), p.EvidenceExports...)
 	out.WorkspaceArchives = append([]WorkspaceArchiveRule(nil), p.WorkspaceArchives...)
@@ -1023,6 +1027,9 @@ func (p *Policy) normalize(paths Paths, defaults Policy) core.FieldErrors {
 	}
 	for i := range p.Protect.Paths {
 		p.Protect.Paths[i] = expand(fmt.Sprintf("protect.paths[%d]", i), p.Protect.Paths[i])
+	}
+	for i := range p.Protect.NeverEnter {
+		p.Protect.NeverEnter[i] = expand(fmt.Sprintf("protect.never_enter[%d]", i), p.Protect.NeverEnter[i])
 	}
 	for i := range p.Caches {
 		p.Caches[i].Path = expand(fmt.Sprintf("caches[%d].path", i), p.Caches[i].Path)
@@ -1102,6 +1109,7 @@ func (p *Policy) normalize(paths Paths, defaults Policy) core.FieldErrors {
 	// tool protects by default.
 	p.Protect.Paths = mergeUnique(p.Protect.Paths, defaults.Protect.Paths)
 	p.Protect.NamePatterns = mergeUnique(p.Protect.NamePatterns, defaults.Protect.NamePatterns)
+	p.Protect.Paths = mergeUnique(p.Protect.Paths, p.Protect.NeverEnter)
 	// A relocated quarantine directory is still a mutation boundary. The
 	// default protections only cover the default location, so protect
 	// whatever location the document actually configured.
@@ -1204,6 +1212,18 @@ func (p *Policy) Validate() core.FieldErrors {
 	for i, path := range p.Protect.Paths {
 		if !core.IsCanonicalPath(path) {
 			errs.Add(fmt.Sprintf("protect.paths[%d]", i), "must be an absolute path, got %q", path)
+		}
+	}
+	for i, path := range p.Protect.NeverEnter {
+		field := fmt.Sprintf("protect.never_enter[%d]", i)
+		if !core.IsCanonicalPath(path) {
+			errs.Add(field, "must be an absolute path, got %q", path)
+			continue
+		}
+		for _, root := range p.Roots {
+			if core.PathWithin(root.Path, path) {
+				errs.Add(field, "contains the discovery root %q, which would list it", root.Path)
+			}
 		}
 	}
 	for i, pattern := range p.Protect.NamePatterns {

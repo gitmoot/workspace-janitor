@@ -1071,11 +1071,12 @@ type stagehandPrefixes struct {
 	// run or by a policy category (see aliased).
 	observed []string
 	// seen caches each prefix's verdict: "" proven, else why not.
-	seen map[string]string
+	seen    map[string]string
+	noEntry NoEntry
 }
 
 func newStagehandPrefixes(ctx context.Context, opts *Options) *stagehandPrefixes {
-	return &stagehandPrefixes{ctx: ctx, roots: opts.ServiceSources.InventoryRoots, limits: opts.Limits, observed: observedRoots(opts), seen: map[string]string{}}
+	return &stagehandPrefixes{ctx: ctx, roots: opts.ServiceSources.InventoryRoots, limits: opts.Limits, observed: observedRoots(opts), seen: map[string]string{}, noEntry: opts.noEntry}
 }
 
 // observedRoots lists every root entries may be observed through: the
@@ -1232,6 +1233,9 @@ func (s *stagehandPrefixes) prove(prefix string) string {
 // and depth budgets and the command timeout. Running out of any budget, or
 // any read error, is not proof.
 func (s *stagehandPrefixes) walk(dir string) string {
+	if s.noEntry.Overlaps(dir) {
+		return "checking " + dir + " for symlinks would enter a protect.never_enter directory"
+	}
 	budget, maxDepth := s.limits.DeepSizeMaxEntries, s.limits.DeepSizeMaxDepth
 	if budget <= 0 || maxDepth <= 0 {
 		return "no walk budget is configured to prove " + dir + " holds no symlink"

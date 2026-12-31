@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/gitmoot/workspace-janitor/internal/collect"
 	"github.com/gitmoot/workspace-janitor/internal/core"
 )
 
@@ -17,6 +18,6 @@ type ReclaimEstimate struct {
 }
 
 // EstimateReclaim does not claim savings without an allocated-block API.
-func EstimateReclaim(context.Context, []core.Entry, int) (ReclaimEstimate, error) {
+func EstimateReclaim(context.Context, []core.Entry, int, collect.NoEntry) (ReclaimEstimate, error) {
 	return ReclaimEstimate{}, fmt.Errorf("allocated-block estimates are unavailable on this platform")
 }

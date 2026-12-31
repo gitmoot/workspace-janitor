@@ -250,6 +250,11 @@ func (w *metadataWalk) entryFor(path string, dirBounded bool) (core.Entry, bool)
 	if !info.IsDir() {
 		return entry, false
 	}
+	if w.opts.noEntry.Holds(path, entry.FilesystemID) {
+		addEvidence(&entry, core.Evidence{Source: core.SourcePolicy, Signal: "never_entered", Detail: neverEntered, ObservedAt: w.now})
+		addProtection(&entry, core.Protection{Kind: core.ProtectPolicyProtected, Reason: neverEntered, Source: core.SourcePolicy, Blocking: true})
+		return entry, false
+	}
 	w.recordProjectMarkers(&entry)
 
 	// Mount boundary: a different device means a different filesystem, which
