@@ -157,7 +157,7 @@ func reportDiskPressure(ctx context.Context, policy config.Policy, paths config.
 			{"protected", protected, &alert.ProtectedBytes},
 			{"unknown", unknown, &alert.UnknownBytes},
 		} {
-			estimate, err := action.EstimateReclaim(ctx, group.entries, policy.Limits.DeepSizeMaxEntries)
+			estimate, err := action.EstimateReclaim(ctx, group.entries, policy.Limits.DeepSizeMaxEntries, policy.Protect.Guard())
 			if err != nil {
 				alert.UnmeasuredGroups = append(alert.UnmeasuredGroups, group.name)
 				continue

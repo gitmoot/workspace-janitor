@@ -18,6 +18,7 @@ import (
 
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,10 +31,16 @@ type ArtifactRoot struct {
 	path string
 	dir  *os.File
 	st   state
+	// noEntry holds directories no session walk may open.
+	noEntry noentry.Guard
 }
 
-// OpenArtifactRoot opens path without following symlinks on the way.
-func OpenArtifactRoot(path string) (*ArtifactRoot, error) {
+// OpenArtifactRoot opens path without following symlinks on the way. Nothing
+// noEntry holds is opened, now or by the returned root.
+func OpenArtifactRoot(path string, noEntry noentry.Guard) (*ArtifactRoot, error) {
+	if noEntry.Leads(path) {
+		return nil, fmt.Errorf("session artifact root %s: %s", path, noentry.Reason)
+	}
 	dir, err := openDirectory(path)
 	if err != nil {
 		return nil, fmt.Errorf("session artifact root: %w", err)
@@ -43,7 +50,7 @@ func OpenArtifactRoot(path string) (*ArtifactRoot, error) {
 		dir.Close()
 		return nil, err
 	}
-	return &ArtifactRoot{path: path, dir: dir, st: st}, nil
+	return &ArtifactRoot{path: path, dir: dir, st: st, noEntry: noEntry}, nil
 }
 
 // Close releases the root descriptor.
@@ -81,7 +88,8 @@ func (r *ArtifactRoot) Sessions(limit int) ([]string, error) {
 				if st, err = statxAt(int(dir.Fd()), name, 0); err != nil {
 					break
 				}
-				if st.kind() == unix.S_IFDIR && st.id.Device == r.st.id.Device && st.mountID == r.st.mountID {
+				if st.kind() == unix.S_IFDIR && st.id.Device == r.st.id.Device && st.mountID == r.st.mountID &&
+					!r.noEntry.Holds(filepath.Join(r.path, project, name), st.id) {
 					out = append(out, project+"/"+name)
 				}
 			}
@@ -94,8 +102,8 @@ func (r *ArtifactRoot) Sessions(limit int) ([]string, error) {
 	return out, nil
 }
 
-// subdirectory opens name, a child of dir, if it is a real directory on the
-// root's mount.
+// subdirectory opens name, a child of the root dir, if it is a real directory
+// on the root's mount that noEntry does not hold.
 func (r *ArtifactRoot) subdirectory(dir *os.File, name string) (*os.File, bool, error) {
 	st, err := statxAt(int(dir.Fd()), name, 0)
 	if err != nil {
@@ -104,7 +112,8 @@ func (r *ArtifactRoot) subdirectory(dir *os.File, name string) (*os.File, bool, 
 		}
 		return nil, false, err
 	}
-	if st.kind() != unix.S_IFDIR || st.id.Device != r.st.id.Device || st.mountID != r.st.mountID {
+	if st.kind() != unix.S_IFDIR || st.id.Device != r.st.id.Device || st.mountID != r.st.mountID ||
+		r.noEntry.Holds(filepath.Join(r.path, name), st.id) {
 		return nil, false, nil
 	}
 	child, err := openChild(dir, name, unix.O_RDONLY|unix.O_DIRECTORY)
@@ -127,6 +136,9 @@ func (r *ArtifactRoot) subdirectory(dir *os.File, name string) (*os.File, bool, 
 func (r *ArtifactRoot) ObserveSession(ctx context.Context, session string, patterns []string, limit int) ([]ArtifactFile, []ArtifactSkip, error) {
 	if !validMemberPath(session) || strings.Count(session, "/") != 1 {
 		return nil, nil, fmt.Errorf("invalid session folder %q", session)
+	}
+	if r.noEntry.Leads(filepath.Join(r.path, session)) {
+		return nil, nil, fmt.Errorf("%s: %s", session, noentry.Reason)
 	}
 	if limit <= 0 {
 		limit = defaultMaxEntries
@@ -189,6 +201,10 @@ func (o *artifactWalk) walk(dir *os.File, rel string, depth int) error {
 		}
 		switch st.kind() {
 		case unix.S_IFDIR:
+			if o.root.noEntry.Holds(filepath.Join(o.root.path, path), st.id) {
+				o.skip(path, noentry.Reason)
+				continue
+			}
 			child, err := openChild(dir, name, unix.O_RDONLY|unix.O_DIRECTORY)
 			if err != nil {
 				return err
@@ -506,6 +522,9 @@ func CheckArtifacts(ctx context.Context, dest config.WorkspaceArchiveCategoryDes
 func (r *ArtifactRoot) VerifyFile(ctx context.Context, member ArtifactMember) (VerifiedArtifact, error) {
 	if !validMemberPath(member.Path) {
 		return VerifiedArtifact{}, fmt.Errorf("invalid artifact path %q", member.Path)
+	}
+	if r.noEntry.Leads(filepath.Join(r.path, member.Path)) {
+		return VerifiedArtifact{}, fmt.Errorf("%s: %s", member.Path, noentry.Reason)
 	}
 	f, err := openBeneath(r.dir, member.Path, unix.O_PATH|unix.O_NOFOLLOW)
 	if err != nil {

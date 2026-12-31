@@ -25,6 +25,7 @@ import (
 
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 )
 
 // Collector names as they appear in scan reports.
@@ -185,6 +186,9 @@ type Options struct {
 	Prior       []core.Entry
 	PriorScanID string
 
+	// noEntry is WorktreePolicy's protect.never_enter, resolved once by Run.
+	noEntry noentry.Guard
+
 	// Now supplies observation timestamps. Tests inject a fixed clock.
 	Now func() time.Time
 }
@@ -274,6 +278,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		return Result{}, fmt.Errorf("collect: invalid options: %w", err)
 	}
 	now := opts.now()
+	if opts.WorktreePolicy != nil {
+		opts.noEntry = opts.WorktreePolicy.Protect.Guard()
+	}
 
 	entries, fsReports, listed := collectFilesystem(ctx, &opts, now)
 

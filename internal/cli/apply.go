@@ -389,7 +389,7 @@ func runApply(ctx context.Context, e *env, args []string, opts applyOptions) err
 				candidates = append(candidates, item.Entry)
 			}
 		}
-		addReclaimEstimate(ctx, &report, candidates, policy.Limits.DeepSizeMaxEntries)
+		addReclaimEstimate(ctx, &report, candidates, policy)
 	}
 	var activityErr error
 	if monitor != nil {
@@ -497,7 +497,7 @@ func runExpiry(ctx context.Context, out io.Writer, format output.Format, engine 
 				eligible = append(eligible, entry)
 			}
 		}
-		addReclaimEstimate(ctx, &report, eligible, policy.Limits.DeepSizeMaxEntries)
+		addReclaimEstimate(ctx, &report, eligible, policy)
 		if report.Estimate != nil {
 			monitor.activity.EstimatedReclaimBytes = &report.Estimate.Bytes
 		}
@@ -559,7 +559,7 @@ func runExpiry(ctx context.Context, out io.Writer, format output.Format, engine 
 		report.Items = append(report.Items, item)
 	}
 	if opts.dryRun {
-		addReclaimEstimate(ctx, &report, eligible, policy.Limits.DeepSizeMaxEntries)
+		addReclaimEstimate(ctx, &report, eligible, policy)
 	} else {
 		tidy := engine.TidyDeletedReceipts(ctx, opts.cleanupID, action.DefaultTidyLimit)
 		if tidy.Any() {
@@ -584,11 +584,11 @@ func pathContains(parent, child string) bool {
 	return err == nil && rel != ".." && rel != "." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func addReclaimEstimate(ctx context.Context, report *cleanupReport, entries []core.Entry, limit int) {
+func addReclaimEstimate(ctx context.Context, report *cleanupReport, entries []core.Entry, policy config.Policy) {
 	if len(entries) == 0 {
 		return
 	}
-	estimate, err := action.EstimateReclaim(ctx, entries, limit)
+	estimate, err := action.EstimateReclaim(ctx, entries, policy.Limits.DeepSizeMaxEntries, policy.Protect.Guard())
 	if err != nil {
 		report.EstimateError = err.Error()
 		return

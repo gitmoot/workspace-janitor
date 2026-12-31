@@ -982,6 +982,53 @@ protect:
   published_name_matches: allow
 ```
 
+## Directories no scan may enter
+
+`protect.paths` stops every move and deletion, but scans still list and measure
+what lies inside. `protect.never_enter` lists absolute directories that are
+closed to scans as well. Each one is also a protected path. Janitor takes only
+the directory's own metadata. A listed directory is recognised by its path, by
+its real path when it is listed through a symlink, and by its identity, which
+covers a bind mount. A parent cannot be moved, expired or pruned with the
+directory inside, however either path is spelled. The listed paths are resolved
+once, when the policy is loaded; one that does not exist yet is held where its
+existing parents lead. A listed directory may not be or contain a discovery root.
+`gitmoot.database`, Janitor's state and quarantine directories and archive
+destinations may not lie in one, also not through a symlink.
+
+- **Scans:** the metadata walk stops at it, a deep size of a parent becomes a
+  lower bound, and a block estimate that would meet it is not made. A root that
+  turns out to be one, for example through a symlink, is not listed.
+- **Git:** not run in a checkout that contains one or from which Git would reach
+  one: `.git`, a `gitdir:` pointer, the common directory, a link at any depth in
+  its metadata or object store, a linked `.gitmodules`,
+  borrowed objects, a path in the repository's configuration (`core.worktree`,
+  includes), another worktree, or a submodule in its index. A configuration value
+  with an escape and a split index are not interpreted and count as reaching one.
+  So does metadata with links into more than 4096 other directories.
+  That checkout stays protected as uninspected. Git runs without a home and, on
+  Linux, never looks for a repository above the directory it is run in; on macOS
+  an empty `.git` still leads it to the enclosing repository. Not
+  recognised: an untracked checkout nested inside an open one whose own history
+  lies in a listed directory; Git then reads that history's `HEAD` and
+  `commondir`.
+- **Services:** systemd units, cron files, PM2 dumps, configuration files and
+  pipelines that lie in one, or are links into one, are not read; the report
+  records each as unread. A reference that names a path in one is kept as
+  written and not resolved.
+- **Cache trims:** `path` and `path_glob` may not overlap one. A trim that still
+  meets one at run time is refused, in the emergency run too.
+- **Archives, sessions and scratch:** a unit that is, contains or keeps its Git
+  history in one is refused; session projects and artifacts in one are left out.
+- **Dependents:** the search for links into a unit leaves these directories out,
+  so a link that lies inside one is not seen.
+
+```yaml
+protect:
+  never_enter:
+    - /srv/state/case-files
+```
+
 ## Exact evidence exports
 
 `evidence_exports` is empty by default. Each rule names one completed, inactive,

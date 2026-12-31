@@ -196,7 +196,7 @@ func runCapacityRecovery(ctx context.Context, e *env, paths config.Paths, policy
 			continue
 		}
 		report.ConsideredStores++
-		estimate, err := action.EstimateReclaim(bounded, []core.Entry{*entry}, policy.Limits.DeepSizeMaxEntries)
+		estimate, err := action.EstimateReclaim(bounded, []core.Entry{*entry}, policy.Limits.DeepSizeMaxEntries, policy.Protect.Guard())
 		if err != nil || estimate.Bytes <= 0 || estimate.SharedInodes != 0 {
 			skip(rule, "allocated-byte upper bound incomplete or shared; no prune authorized")
 			continue

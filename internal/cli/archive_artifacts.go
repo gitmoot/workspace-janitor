@@ -198,7 +198,7 @@ func observeArtifacts(ctx context.Context, policy config.Policy, category config
 	var roots []*workspacearchive.ArtifactRoot
 	var failures []error
 	for _, rootPath := range category.Roots {
-		root, err := workspacearchive.OpenArtifactRoot(rootPath)
+		root, err := workspacearchive.OpenArtifactRoot(rootPath, policy.Protect.Guard())
 		var sessions []string
 		if err == nil {
 			roots = append(roots, root)
@@ -573,7 +573,7 @@ func quarantineArtifactBatch(ctx context.Context, engine *action.Engine, policy 
 	for _, member := range m.Members {
 		members[m.Root+"/"+member.Path] = member
 	}
-	root, err := workspacearchive.OpenArtifactRoot(batch.Root)
+	root, err := workspacearchive.OpenArtifactRoot(batch.Root, policy.Protect.Guard())
 	if err != nil {
 		return err
 	}

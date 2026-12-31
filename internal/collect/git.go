@@ -80,7 +80,8 @@ func (g gitRunner) runOutput(ctx context.Context, dir string, limit int, args ..
 	cmd.Dir = dir
 	cmd.Env = append([]string{
 		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + dir,
+		// No home: Git would read .config/git below it.
+		"HOME=/nonexistent",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_OPTIONAL_LOCKS=0",
 		"GIT_ASKPASS=true",
@@ -138,13 +139,34 @@ func (b *limitedGitOutput) String() string { return b.buffer.String() }
 func collectGit(ctx context.Context, opts *Options, entries []core.Entry, now time.Time) core.CollectorReport {
 	report := core.CollectorReport{Name: CollectorGit, Status: core.CollectorRan}
 	runner := newGitRunner(opts)
+	leadsGit := opts.noEntry.GitChecker()
 
 	for i := range entries {
 		entry := &entries[i]
 		if entry.Kind != core.EntryKindDirectory {
 			continue
 		}
-		marker, kind, err := gitMarker(entry.Path)
+		if opts.noEntry.Holds(entry.Path, entry.FilesystemID) {
+			continue
+		}
+		// Asked before gitMarker, which stats a gitdir pointer's target.
+		held := leadsGit(entry.Path)
+		var marker string
+		var kind gitMarkerKind
+		var err error
+		if !held {
+			marker, kind, err = gitMarker(entry.Path)
+		}
+		if held || (err != nil || kind != gitMarkerNone) && opts.noEntry.Overlaps(entry.Path) {
+			// git status lists untracked directories and cannot be told to
+			// stay out of one, and Git reads its history wherever the
+			// checkout points. The gap is this entry's alone.
+			report.Visited++
+			detail := "Git was not asked: it could not be ruled out that Git would open a directory that protect.never_enter keeps every scan out of"
+			entry.Git = &core.GitState{RepoRoot: entry.Path, Degraded: true, DegradedReason: detail}
+			addUnknown(entry, core.SourceGit, core.ProtectPolicyProtected, "git_not_inspected", detail, now)
+			continue
+		}
 		switch {
 		case err != nil:
 			report.Visited++

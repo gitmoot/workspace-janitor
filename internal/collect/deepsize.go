@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 )
 
 // collectDeepSize computes recursive sizes for directory entries.
@@ -40,6 +41,11 @@ func collectDeepSize(ctx context.Context, opts *Options, entries []core.Entry, n
 	for i := range entries {
 		entry := &entries[i]
 		if entry.Kind != core.EntryKindDirectory {
+			continue
+		}
+		if opts.noEntry.Holds(entry.Path, entry.FilesystemID) {
+			entry.SizeIsLowerBound = true
+			addEvidence(entry, core.Evidence{Source: core.SourceFilesystem, Signal: "deep_size_skipped", Detail: noentry.Reason, ObservedAt: now})
 			continue
 		}
 		if opts.DeepSizePerEntry && strings.HasPrefix(filepath.Base(entry.Path), ".") {
@@ -76,6 +82,7 @@ func collectDeepSize(ctx context.Context, opts *Options, entries []core.Entry, n
 			maxDepth:        opts.Limits.DeepSizeMaxDepth,
 			budget:          budget,
 			newest:          entry.ModifiedAt,
+			noEntry:         opts.noEntry,
 		}
 		if entry.Kind == core.EntryKindDirectory && isGitDir(entry.Path) {
 			// A Git directory's own mtime moves with every lock file.
@@ -163,11 +170,13 @@ type sizeSum struct {
 	device          uint64
 	maxDepth        int
 	budget          int
+	noEntry         noentry.Guard
 
 	bytes   int64
 	visited int
 	newest  time.Time
-	// limited means the entry or depth budget stopped the count.
+	// limited means the entry or depth budget, or a directory the policy
+	// never lets a scan enter, stopped the count.
 	limited bool
 	// blind means part of the tree could not be observed at all: a
 	// cancelled walk or a mount boundary the root does not cross.
@@ -275,6 +284,12 @@ func (s *sizeSum) walkIn(ctx context.Context, dir string, depth int, gitDir stri
 		}
 		s.budget--
 		s.visited++
+		stat := statOf(info)
+		if info.IsDir() && s.noEntry.Holds(path, core.FilesystemID{Device: stat.Device, Inode: stat.Inode}) {
+			s.limited = true
+			s.note(noentry.Reason)
+			continue
+		}
 		inGit := gitDir
 		switch {
 		case inGit == "" && name == ".git" && info.IsDir():
@@ -296,7 +311,7 @@ func (s *sizeSum) walkIn(ctx context.Context, dir string, depth int, gitDir stri
 		if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
 			continue
 		}
-		if stat := statOf(info); stat.Known && stat.Device != s.device && !s.crossFilesystem {
+		if stat.Known && stat.Device != s.device && !s.crossFilesystem {
 			s.blind = true
 			s.note(fmt.Sprintf("stopped at mount boundary %s", path))
 			continue

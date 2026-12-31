@@ -18,6 +18,7 @@ import (
 	"github.com/gitmoot/workspace-janitor/internal/collect"
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 	"github.com/gitmoot/workspace-janitor/internal/plan"
 	"github.com/gitmoot/workspace-janitor/internal/store"
 )
@@ -126,7 +127,12 @@ func runWatch(ctx context.Context, e *env, args []string) error {
 	}
 	roots := make([]string, 0, len(policy.Roots))
 	seen := make(map[string]bool, len(policy.Roots))
+	noEntry := policy.Protect.Guard()
 	for _, root := range policy.Roots {
+		if noEntry.Leads(root.Path) {
+			fmt.Fprintf(e.stderr, "janitor: watch root %s not watched: %s\n", root.Path, noentry.Reason)
+			continue
+		}
 		if !seen[root.Path] {
 			roots = append(roots, root.Path)
 			seen[root.Path] = true

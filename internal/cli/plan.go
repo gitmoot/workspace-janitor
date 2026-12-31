@@ -491,6 +491,7 @@ func conflictsOf(built core.Plan) []planConflict {
 func enginePolicy(paths config.Paths, policy config.Policy) safety.Policy {
 	return safety.Policy{
 		ProtectedPaths:           policy.Protect.Paths,
+		NoEntry:                  policy.Protect.Guard(),
 		NamePatterns:             policy.Protect.NamePatterns,
 		StateDir:                 paths.StateDir,
 		QuarantineDir:            policy.Retention.QuarantineDir,

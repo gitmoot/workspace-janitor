@@ -6,6 +6,7 @@ import (
 	"context"
 
 	"github.com/gitmoot/workspace-janitor/internal/config"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 )
 
 type scratchInventory struct{}
@@ -13,7 +14,7 @@ type scratchInventory struct{}
 // ScratchDir is unavailable off Linux.
 type ScratchDir struct{}
 
-func OpenScratch(string) (*ScratchDir, error) { return nil, errUnsupported }
+func OpenScratch(string, noentry.Guard) (*ScratchDir, error) { return nil, errUnsupported }
 
 func (s *ScratchDir) Close() {}
 

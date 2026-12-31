@@ -20,6 +20,7 @@ import (
 
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 	"golang.org/x/sys/unix"
 )
 
@@ -93,6 +94,8 @@ type walker struct {
 	// was not.
 	subtree       string
 	subtreeFailed bool
+	// noEntry holds directories the walk and its Git links never open.
+	noEntry noentry.Guard
 }
 
 func (w *walker) refuse(format string, args ...any) {
@@ -170,7 +173,7 @@ func (w *walker) add(m Member, st state) error {
 // regular files; screen applies the refusal screens, which apply to sources
 // and to local trees bound for expiry, not to restores. published applies
 // protect.published_name_matches: allow to the secret-like name screen.
-func scanTree(ctx context.Context, root *os.File, source string, patterns []string, limit int, hash, screen, published bool) (*walker, error) {
+func scanTree(ctx context.Context, root *os.File, source string, patterns []string, limit int, hash, screen, published bool, noEntry noentry.Guard) (*walker, error) {
 	rootState, err := fstate(root)
 	if err != nil {
 		return nil, err
@@ -179,7 +182,7 @@ func scanTree(ctx context.Context, root *os.File, source string, patterns []stri
 	if kind != unix.S_IFDIR && kind != unix.S_IFREG {
 		return nil, errors.New("workspace archive source must be a directory or a regular file")
 	}
-	w := &walker{ctx: ctx, source: source, rootState: rootState, patterns: patterns, max: limit, hash: hash, screen: screen}
+	w := &walker{ctx: ctx, source: source, rootState: rootState, patterns: patterns, max: limit, hash: hash, screen: screen, noEntry: noEntry}
 	if published {
 		w.published = &publishedTree{ctx: ctx, source: source}
 	}
@@ -263,6 +266,10 @@ func (w *walker) visit(dir *os.File, rel, name string, depth int) error {
 	}
 	if st.id.Device != w.rootState.id.Device || st.mountID != w.rootState.mountID {
 		w.refuse("%s: crosses a mount boundary inside the tree", path)
+		return nil
+	}
+	if st.kind() == unix.S_IFDIR && w.noEntry.Holds(filepath.Join(w.source, path), st.id) {
+		w.refuse("%s: %s", path, noentry.Reason)
 		return nil
 	}
 	subtree := false
@@ -476,7 +483,7 @@ func (c *companion) unchanged(parent *os.File) error {
 // the archived tree, so an outbound, dangling, non-directory or unresolvable
 // link refuses.
 func (w *walker) screenGitLink(path, rel, target string) {
-	visited, err := resolveLink(filepath.Join(w.source, rel, ".git"), target)
+	visited, err := resolveLink(filepath.Join(w.source, rel, ".git"), target, w.noEntry)
 	if err != nil {
 		w.refuse("%s: .git symlink to %s cannot be resolved: %v", path, target, err)
 		return
@@ -484,6 +491,8 @@ func (w *walker) screenGitLink(path, rel, target string) {
 	final := visited[len(visited)-1]
 	var st unix.Stat_t
 	switch {
+	case w.noEntry.Holds(final, core.FilesystemID{}):
+		w.refuse("%s: .git symlink to %s: %s", path, target, noentry.Reason)
 	case core.PathWithin(final, w.source):
 		if err := unix.Lstat(final, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
 			w.refuse("%s: .git symlink to %s does not resolve to a directory inside the archived tree", path, target)
@@ -501,8 +510,9 @@ func (w *walker) screenGitLink(path, rel, target string) {
 // symlink-free. It returns every path the resolution reaches, the final
 // location last; a missing component ends resolution with the remainder
 // joined lexically. A loop, a longer chain or a component that cannot be
-// examined is an error, never "resolves nowhere".
-func resolveLink(link, target string) ([]string, error) {
+// examined is an error, never "resolves nowhere". Resolution also ends, with
+// the remainder joined lexically, at a directory noEntry holds.
+func resolveLink(link, target string, noEntry noentry.Guard) ([]string, error) {
 	dir, pending := filepath.Dir(link), target
 	if filepath.IsAbs(target) {
 		dir = "/"
@@ -521,6 +531,9 @@ func resolveLink(link, target string) ([]string, error) {
 		}
 		next := filepath.Join(dir, part)
 		visited = append(visited, next)
+		if noEntry.Holds(next, core.FilesystemID{}) {
+			return append(visited, filepath.Join(next, pending)), nil
+		}
 		var st unix.Stat_t
 		if err := unix.Lstat(next, &st); err != nil {
 			if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
@@ -891,11 +904,11 @@ func mappedFiles(path string) ([]string, error) {
 // and symlinked directories. Each search root is walked to a bounded depth on
 // its own filesystem; an exceeded bound, unreadable directory, oversized
 // pointer file or unresolvable symlink refuses rather than reporting "no
-// dependents".
-func externalDependents(ctx context.Context, source string, roots []string, limit int) error {
+// dependents". Directories noEntry holds are left out.
+func externalDependents(ctx context.Context, source string, roots []string, limit int, noEntry noentry.Guard) error {
 	var hits []string
 	for _, root := range roots {
-		if core.PathWithin(root, source) {
+		if core.PathWithin(root, source) || noEntry.Leads(root) {
 			continue
 		}
 		dir, err := openDirectory(root)
@@ -908,7 +921,7 @@ func externalDependents(ctx context.Context, source string, roots []string, limi
 		rootState, err := fstate(dir)
 		if err == nil {
 			visited := 0
-			err = scanDependents(ctx, dir, root, source, rootState.id.Device, 0, &visited, limit, &hits)
+			err = scanDependents(ctx, dir, root, source, rootState.id.Device, 0, &visited, limit, &hits, noEntry)
 		}
 		dir.Close()
 		if err != nil {
@@ -921,7 +934,7 @@ func externalDependents(ctx context.Context, source string, roots []string, limi
 	return nil
 }
 
-func scanDependents(ctx context.Context, dir *os.File, dirAbs, source string, device uint64, depth int, visited *int, limit int, hits *[]string) error {
+func scanDependents(ctx context.Context, dir *os.File, dirAbs, source string, device uint64, depth int, visited *int, limit int, hits *[]string, noEntry noentry.Guard) error {
 	names, err := readNames(dir, limit)
 	if err != nil {
 		return err
@@ -965,7 +978,7 @@ func scanDependents(ctx context.Context, dir *os.File, dirAbs, source string, de
 			// Every path the chain reaches counts, so a link through source or
 			// a symlinked directory is a dependent; a chain that cannot be
 			// followed to its end may reach source and refuses.
-			reached, err := resolveLink(path, target)
+			reached, err := resolveLink(path, target, noEntry)
 			if err != nil {
 				hit(fmt.Sprintf("symlink %s -> %s cannot be resolved: %v", path, target, err))
 				continue
@@ -997,14 +1010,14 @@ func scanDependents(ctx context.Context, dir *os.File, dirAbs, source string, de
 				record(path, target, "gitdir")
 			}
 		case unix.S_IFDIR:
-			if depth+1 >= dependentDepth || st.id.Device != device {
+			if depth+1 >= dependentDepth || st.id.Device != device || noEntry.Holds(path, st.id) {
 				continue
 			}
 			child, err := openChild(dir, name, unix.O_RDONLY|unix.O_DIRECTORY)
 			if err != nil {
 				return err
 			}
-			err = scanDependents(ctx, child, path, source, device, depth+1, visited, limit, hits)
+			err = scanDependents(ctx, child, path, source, device, depth+1, visited, limit, hits, noEntry)
 			child.Close()
 			if err != nil {
 				return err

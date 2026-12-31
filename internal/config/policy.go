@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 	"gopkg.in/yaml.v3"
 )
 
@@ -88,12 +89,27 @@ type Root struct {
 type Protect struct {
 	Paths        []string `yaml:"paths" json:"paths"`
 	NamePatterns []string `yaml:"name_patterns" json:"name_patterns"`
+	// NeverEnter lists directories no scan may open, list or measure: only
+	// their own lstat is taken. Each one is also a protected path.
+	NeverEnter []string `yaml:"never_enter,omitempty" json:"never_enter,omitempty"`
 	// PublishedNameMatches decides whether a name_patterns match on a file
 	// that Git tracks, unmodified, at a published HEAD still blocks
 	// whole-worktree quarantine and workspace archiving. Empty or "refuse"
 	// (the default) blocks; "allow" records the match as evidence instead.
 	// Untracked, ignored, modified or unpublished matches always block.
 	PublishedNameMatches string `yaml:"published_name_matches,omitempty" json:"published_name_matches,omitempty"`
+
+	// guard is NeverEnter resolved when the policy was loaded, so that every
+	// part of one run holds the same directories.
+	guard *noentry.Guard
+}
+
+// Guard is what every walker asks before it opens a directory.
+func (p Protect) Guard() noentry.Guard {
+	if p.guard != nil {
+		return *p.guard
+	}
+	return noentry.New(p.NeverEnter)
 }
 
 // Values of protect.published_name_matches.
@@ -949,6 +965,7 @@ func (p Policy) clone() Policy {
 	out.Roots = append([]Root(nil), p.Roots...)
 	out.Protect.Paths = append([]string(nil), p.Protect.Paths...)
 	out.Protect.NamePatterns = append([]string(nil), p.Protect.NamePatterns...)
+	out.Protect.NeverEnter = append([]string(nil), p.Protect.NeverEnter...)
 	out.Caches = append([]CacheRule(nil), p.Caches...)
 	out.EvidenceExports = append([]EvidenceExportRule(nil), p.EvidenceExports...)
 	out.WorkspaceArchives = append([]WorkspaceArchiveRule(nil), p.WorkspaceArchives...)
@@ -1023,6 +1040,9 @@ func (p *Policy) normalize(paths Paths, defaults Policy) core.FieldErrors {
 	}
 	for i := range p.Protect.Paths {
 		p.Protect.Paths[i] = expand(fmt.Sprintf("protect.paths[%d]", i), p.Protect.Paths[i])
+	}
+	for i := range p.Protect.NeverEnter {
+		p.Protect.NeverEnter[i] = expand(fmt.Sprintf("protect.never_enter[%d]", i), p.Protect.NeverEnter[i])
 	}
 	for i := range p.Caches {
 		p.Caches[i].Path = expand(fmt.Sprintf("caches[%d].path", i), p.Caches[i].Path)
@@ -1102,6 +1122,15 @@ func (p *Policy) normalize(paths Paths, defaults Policy) core.FieldErrors {
 	// tool protects by default.
 	p.Protect.Paths = mergeUnique(p.Protect.Paths, defaults.Protect.Paths)
 	p.Protect.NamePatterns = mergeUnique(p.Protect.NamePatterns, defaults.Protect.NamePatterns)
+	p.Protect.Paths = mergeUnique(p.Protect.Paths, p.Protect.NeverEnter)
+	// Everything that compares protected paths compares them as spelled, so a
+	// directory listed through a symlink is protected at its real path too.
+	guard := noentry.New(p.Protect.NeverEnter)
+	p.Protect.guard = &guard
+	p.Protect.Paths = mergeUnique(p.Protect.Paths, guard.Paths())
+	if paths.StateDir != "" && guard.Leads(paths.StateDir) {
+		errs.Add("protect.never_enter", "holds the state directory %q, which every run writes to", paths.StateDir)
+	}
 	// A relocated quarantine directory is still a mutation boundary. The
 	// default protections only cover the default location, so protect
 	// whatever location the document actually configured.
@@ -1205,6 +1234,24 @@ func (p *Policy) Validate() core.FieldErrors {
 		if !core.IsCanonicalPath(path) {
 			errs.Add(fmt.Sprintf("protect.paths[%d]", i), "must be an absolute path, got %q", path)
 		}
+	}
+	for i, path := range p.Protect.NeverEnter {
+		field := fmt.Sprintf("protect.never_enter[%d]", i)
+		if !core.IsCanonicalPath(path) {
+			errs.Add(field, "must be an absolute path, got %q", path)
+			continue
+		}
+		for _, root := range p.Roots {
+			if core.PathWithin(root.Path, path) {
+				errs.Add(field, "contains the discovery root %q, which would list it", root.Path)
+			}
+		}
+	}
+	if p.Gitmoot.Database != "" && p.Protect.Guard().Leads(p.Gitmoot.Database) {
+		errs.Add("gitmoot.database", "%q lies in a protect.never_enter directory, and every scan reads it", p.Gitmoot.Database)
+	}
+	if dir := p.Retention.QuarantineDir; dir != "" && p.Protect.Guard().Leads(dir) {
+		errs.Add("retention.quarantine_dir", "%q lies in a protect.never_enter directory, and every cleanup writes to it", dir)
 	}
 	for i, pattern := range p.Protect.NamePatterns {
 		if pattern == "" {
@@ -1417,6 +1464,16 @@ func (p *Policy) Validate() core.FieldErrors {
 				if root.ArchiveOnly && core.PathsOverlap(target, root.Path) {
 					errs.Add(field+".path", "overlaps archive_only root %q; only an archive category may remove data there", root.Path)
 				}
+			}
+		}
+		for _, held := range p.Protect.NeverEnter {
+			switch {
+			case trim.PathGlob != "" && trim.Kind == CacheTrimCargoTarget:
+				if trim.GlobOverlaps(held) {
+					errs.Add(field+".path_glob", "matches or lies inside the protect.never_enter directory %q", held)
+				}
+			case slices.ContainsFunc(targets, func(target string) bool { return core.PathsOverlap(target, held) }):
+				errs.Add(field+".path", "overlaps the protect.never_enter directory %q", held)
 			}
 		}
 		key := trim.Kind + "\x00" + trim.Path + "\x00" + trim.PathGlob

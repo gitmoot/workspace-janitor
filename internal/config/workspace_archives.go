@@ -252,6 +252,9 @@ func (p *Policy) validateArchiveDirectory(errs *core.FieldErrors, field, dir, mo
 	if core.PathsOverlap(dir, p.Retention.QuarantineDir) {
 		errs.Add(field+".directory", "archive cannot share a cleanup receipt container")
 	}
+	if p.Protect.Guard().Leads(dir) {
+		errs.Add(field+".directory", "archive lies in a protect.never_enter directory")
+	}
 	if core.PathsOverlap(dir, p.Gitmoot.Home) {
 		errs.Add(field+".directory", "archive cannot overlap Gitmoot's managed state")
 	}

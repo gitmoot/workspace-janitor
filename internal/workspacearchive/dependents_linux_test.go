@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 	"golang.org/x/sys/unix"
 )
 
@@ -49,10 +50,10 @@ func dependentFixture(t *testing.T) (root string, refused map[string]bool) {
 func TestDependentIndexMatchesPerTreeScan(t *testing.T) {
 	ctx := context.Background()
 	root, refused := dependentFixture(t)
-	index := BuildDependentIndex(ctx, []string{root}, 1000)
+	index := BuildDependentIndex(ctx, []string{root}, 1000, noentry.Guard{})
 	for tree, want := range refused {
 		indexed := index.dependents(tree)
-		walked := externalDependents(ctx, tree, []string{root}, 1000)
+		walked := externalDependents(ctx, tree, []string{root}, 1000, noentry.Guard{})
 		if (indexed != nil) != want {
 			t.Errorf("%s: index verdict %v, want refused=%t", tree, indexed, want)
 		}
@@ -71,10 +72,10 @@ func TestDependentIndexFitsWhereManyPerTreeWalksExceedTheirBound(t *testing.T) {
 	if refused[clean] {
 		t.Fatal("fixture marks the clean tree refused")
 	}
-	if err := externalDependents(ctx, clean, []string{root}, 10); err == nil || !strings.Contains(err.Error(), "bound") {
+	if err := externalDependents(ctx, clean, []string{root}, 10, noentry.Guard{}); err == nil || !strings.Contains(err.Error(), "bound") {
 		t.Fatalf("per-tree walk with a small bound: %v", err)
 	}
-	if err := BuildDependentIndex(ctx, []string{root}, 1000).dependents(clean); err != nil {
+	if err := BuildDependentIndex(ctx, []string{root}, 1000, noentry.Guard{}).dependents(clean); err != nil {
 		t.Fatalf("index refused an unreferenced tree: %v", err)
 	}
 }
@@ -155,7 +156,7 @@ func TestDependentIndexWalksNestedRootsOnce(t *testing.T) {
 	write(t, filepath.Join(deep, "keep"), []byte("x\n"), 0o644)
 	mustSymlink(t, target, filepath.Join(deep, "link"))
 	// 30 entries in all; walking nested twice would visit more than 50.
-	index := BuildDependentIndex(context.Background(), []string{root, nested, root}, 32)
+	index := BuildDependentIndex(context.Background(), []string{root, nested, root}, 32, noentry.Guard{})
 	if index.Err() != nil {
 		t.Fatalf("nested roots were counted more than once: %v", index.Err())
 	}
@@ -169,7 +170,7 @@ func TestDependentIndexWalksNestedRootsOnce(t *testing.T) {
 func TestDependentIndexOverItsBoundRefusesEveryTree(t *testing.T) {
 	root, refused := dependentFixture(t)
 	// The root lists 9 names, so the listing fits and the total walk does not.
-	index := BuildDependentIndex(context.Background(), []string{root}, 12)
+	index := BuildDependentIndex(context.Background(), []string{root}, 12, noentry.Guard{})
 	for tree := range refused {
 		if err := index.dependents(tree); err == nil || !strings.Contains(err.Error(), "dependent index bound") {
 			t.Errorf("%s: over-bound index verdict %v", tree, err)
@@ -184,13 +185,13 @@ func TestDependentIndexRefusesUnresolvableLinks(t *testing.T) {
 	root, refused := dependentFixture(t)
 	loop := filepath.Join(root, "links", "loop")
 	mustSymlink(t, loop, loop)
-	index := BuildDependentIndex(ctx, []string{root}, 1000)
+	index := BuildDependentIndex(ctx, []string{root}, 1000, noentry.Guard{})
 	for tree := range refused {
 		indexed := index.dependents(tree)
 		if indexed == nil || !strings.Contains(indexed.Error(), "cannot be resolved") {
 			t.Errorf("%s: index ignored an unresolvable link: %v", tree, indexed)
 		}
-		if walked := externalDependents(ctx, tree, []string{root}, 1000); walked == nil {
+		if walked := externalDependents(ctx, tree, []string{root}, 1000, noentry.Guard{}); walked == nil {
 			t.Errorf("%s: per-tree walk ignored an unresolvable link", tree)
 		}
 	}

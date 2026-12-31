@@ -8,11 +8,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 )
 
 // ManifestVersion is the only manifest layout Check accepts.
@@ -104,6 +106,22 @@ type Scope struct {
 	// snapshot index built once (BuildDependentIndex) and shared by many
 	// trees. Pointers created after the snapshot are not seen.
 	Dependents *DependentIndex
+	// NoEntry holds the directories nothing here may open (policy
+	// protect.never_enter). A unit that is, contains or keeps its Git history
+	// in one is refused. The dependent search leaves them out: a link inside
+	// one that points at the unit is not seen.
+	NoEntry noentry.Guard
+}
+
+// closed refuses a unit that could not be read without opening a directory
+// NoEntry holds.
+func (s Scope) closed(paths ...string) error {
+	for _, path := range paths {
+		if s.NoEntry.Overlaps(path) || s.NoEntry.LeadsGit(path) {
+			return fmt.Errorf("%s cannot be read whole: %s", path, noentry.Reason)
+		}
+	}
+	return nil
 }
 
 // Inspection is the refusal-free result of the pre-archive checks. Members
@@ -156,7 +174,7 @@ func archiveRule(rule config.WorkspaceArchiveRule) config.WorkspaceArchiveRule {
 func PolicyScope(policy config.Policy, rule config.WorkspaceArchiveRule) Scope {
 	scope := Scope{ProcRoot: policy.Collectors.ProcRoot, SearchRoots: append([]string(nil), rule.DependentRoots...),
 		SensitiveNames: policy.Protect.NamePatterns, PublishedNameMatches: policy.Protect.AllowsPublishedNameMatches(),
-		MaxEntries: policy.Limits.DeepSizeMaxEntries}
+		MaxEntries: policy.Limits.DeepSizeMaxEntries, NoEntry: policy.Protect.Guard()}
 	if len(scope.SearchRoots) == 0 {
 		for _, root := range policy.Roots {
 			scope.SearchRoots = append(scope.SearchRoots, root.Path)
@@ -176,7 +194,7 @@ func BindingScope(ctx context.Context, policy config.Policy, rule config.Workspa
 	scope.ProcRoot = procRoot
 	if strings.HasPrefix(rule.Owner, config.CategoryOwnerPrefix) {
 		if *shared == nil {
-			*shared = BuildDependentIndex(ctx, scope.SearchRoots, policy.Limits.DependentIndexMaxEntries)
+			*shared = BuildDependentIndex(ctx, scope.SearchRoots, policy.Limits.DependentIndexMaxEntries, scope.NoEntry)
 		}
 		scope.Dependents = *shared
 	}

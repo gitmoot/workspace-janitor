@@ -16,6 +16,7 @@ import (
 	"github.com/gitmoot/workspace-janitor/internal/action"
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 	"golang.org/x/sys/unix"
 )
 
@@ -439,12 +440,12 @@ type cargoMatch struct {
 
 // discoverCargoTargets opens parent without following symlinks and lists,
 // in name order, its real directories whose name matches pattern, leaving
-// out the paths in skip. Each is opened through parent's descriptor with
+// out the paths in skip and any noEntry holds. Each is opened through parent's descriptor with
 // O_NOFOLLOW and its identity bound, so a match later replaced (by a
 // symlink or another directory) is refused when its trim opens it. A match
 // that cannot be opened is listed with its error, beside every healthy
 // one; only a parent that cannot be opened or listed is an error.
-func discoverCargoTargets(parent, pattern string, skip map[string]bool) ([]cargoMatch, error) {
+func discoverCargoTargets(parent, pattern string, skip map[string]bool, noEntry noentry.Guard) ([]cargoMatch, error) {
 	dir, err := action.OpenDirNoSymlinks(parent)
 	if err != nil {
 		return nil, err
@@ -458,7 +459,7 @@ func discoverCargoTargets(parent, pattern string, skip map[string]bool) ([]cargo
 	var matches []cargoMatch
 	for _, name := range names {
 		path := filepath.Join(parent, name)
-		if matched, _ := filepath.Match(pattern, name); !matched || skip[path] {
+		if matched, _ := filepath.Match(pattern, name); !matched || skip[path] || noEntry.Holds(path, core.FilesystemID{}) {
 			continue
 		}
 		fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)

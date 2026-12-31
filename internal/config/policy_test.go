@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -189,6 +190,22 @@ func TestParsePolicyKeepsBuiltinProtections(t *testing.T) {
 	}
 	if !contains(policy.Protect.NamePatterns, "*.tar") || !contains(policy.Protect.NamePatterns, "*.pem") {
 		t.Errorf("name patterns = %v, want both declared and built-in entries", policy.Protect.NamePatterns)
+	}
+}
+
+func TestParsePolicyNeverEnter(t *testing.T) {
+	paths := fixturePaths(t)
+	policy, err := parse(t, paths, "version: 1\nroots:\n  - path: /repos\nprotect:\n  never_enter: [/repos/seat/held]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(policy.Protect.Paths, "/repos/seat/held") {
+		t.Errorf("a never_enter directory is not a protected path: %v", policy.Protect.Paths)
+	}
+	for _, bad := range []string{"held", "/repos", "/"} {
+		if _, err := parse(t, paths, "version: 1\nroots:\n  - path: /repos\nprotect:\n  never_enter: ["+bad+"]\n"); err == nil {
+			t.Errorf("never_enter %q was accepted", bad)
+		}
 	}
 }
 
@@ -903,5 +920,107 @@ func TestHerdrUnresolvableStoreFailsClosed(t *testing.T) {
 	h := &HerdrCollector{Binary: "/bin/herdr", SessionRoots: []string{filepath.Join(agent, "sessions")}}
 	if !h.Reaches(filepath.Join(top, "anything"), false) {
 		t.Fatal("a store of unknown identity does not make every path reach it")
+	}
+}
+
+func TestParsePolicyRefusesCacheTrimOverNeverEnter(t *testing.T) {
+	paths := fixturePaths(t)
+	for trim, bad := range map[string]bool{
+		"kind: go-build, path: /cache/go, binary: /usr/bin/go, max_bytes: 1024":  true,
+		"kind: cargo-target, path: /cache/go/held/target, max_bytes: 1024":       true,
+		"kind: cargo-target, path_glob: \"/cache/g*\", max_bytes: 1024":          true,
+		"kind: cargo-target, path_glob: \"/cache/*-target\", max_bytes: 1024":    false,
+		"kind: go-build, path: /cache/go2, binary: /usr/bin/go, max_bytes: 1024": false,
+	} {
+		_, err := parse(t, paths, "version: 1\nroots:\n  - path: /repos\nprotect:\n  never_enter: [/cache/go/held]\nprevention:\n  cache_trims:\n    - {"+trim+"}\n")
+		if refused := err != nil && strings.Contains(err.Error(), "never_enter"); refused != bad {
+			t.Errorf("%s: refused %t (%v), want %t", trim, refused, err, bad)
+		}
+	}
+}
+
+// Every reader of protect.paths compares paths as spelled, so the real path of
+// a directory listed through a symlink must be in it.
+func TestParsePolicyProtectsRealPathOfNeverEnter(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := filepath.Join(root, "real", "held")
+	if err := os.MkdirAll(held, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	listed := filepath.Join(root, "alias", "held")
+	policy, err := parse(t, fixturePaths(t), "version: 1\nroots:\n  - path: /repos\nprotect:\n  never_enter: ["+listed+"]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{listed, held} {
+		if !slices.Contains(policy.Protect.Paths, path) {
+			t.Errorf("%s is not a protected path", path)
+		}
+	}
+}
+
+func TestParsePolicyRefusesNeverEnterOverGitmootDatabase(t *testing.T) {
+	_, err := parse(t, fixturePaths(t), "version: 1\nroots:\n  - path: /repos\ngitmoot:\n  home: /srv/gitmoot\n  database: /srv/gitmoot/db.sqlite\nprotect:\n  never_enter: [/srv/gitmoot]\n")
+	if err == nil || !strings.Contains(err.Error(), "gitmoot.database") {
+		t.Fatalf("err = %v, want a gitmoot.database refusal", err)
+	}
+}
+
+func TestParsePolicyRefusesGitmootDatabaseHeldThroughLink(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "real"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][2]string{{"alias", "real"}, {"real", "alias"}} {
+		_, err := parse(t, fixturePaths(t), "version: 1\nroots:\n  - path: /repos\ngitmoot:\n  home: "+filepath.Join(root, "home")+"\n  database: "+filepath.Join(root, c[1], "db.sqlite")+"\nprotect:\n  never_enter: ["+filepath.Join(root, c[0])+"]\n")
+		if err == nil || !strings.Contains(err.Error(), "gitmoot.database") {
+			t.Errorf("listed %s, database in %s: err = %v", c[0], c[1], err)
+		}
+	}
+}
+
+func TestParsePolicyRefusesWriteDirectoriesInNeverEnter(t *testing.T) {
+	paths := fixturePaths(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "held"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("held", filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	head := "version: 1\nroots:\n  - path: /repos\nprotect:\n  never_enter: ["
+	for name, c := range map[string]struct{ document, want string }{
+		"state":      {head + filepath.Dir(paths.StateDir) + "]\nretention:\n  quarantine_dir: " + filepath.Join(root, "open") + "\n", "state directory"},
+		"quarantine": {head + filepath.Join(root, "held") + "]\nretention:\n  quarantine_dir: " + filepath.Join(root, "alias", "quarantine") + "\n", "retention.quarantine_dir"},
+	} {
+		if _, err := parse(t, paths, c.document); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	archive := filepath.Join(root, "alias", "archive")
+	for _, c := range [][2]string{
+		{"workspace_archives", "workspace_archives:\n" + strings.ReplaceAll(workspaceArchiveEntry("app", "/repos/app"), "/srv/archive", archive)},
+		{"evidence_exports", "evidence_exports:\n  - path: /repos/export.tar\n    archive:\n      directory: " + archive + "\n"},
+	} {
+		_, err := parse(t, paths, head+filepath.Join(root, "held")+"]\n"+c[1])
+		requireFieldError(t, err, c[0]+"[0].archive.directory", "lies in a protect.never_enter directory")
+	}
+	if _, err := parse(t, paths, head+filepath.Join(root, "held")+"]\n"); err != nil {
+		t.Errorf("control: %v", err)
 	}
 }

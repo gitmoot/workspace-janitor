@@ -8,6 +8,7 @@ import (
 
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 )
 
 // trimCargoTarget needs Linux cargo-lock flocks and anchored removal.
@@ -22,6 +23,6 @@ type cargoMatch struct {
 	err  error
 }
 
-func discoverCargoTargets(string, string, map[string]bool) ([]cargoMatch, error) {
+func discoverCargoTargets(string, string, map[string]bool, noentry.Guard) ([]cargoMatch, error) {
 	return nil, errors.New("cargo-target trims require Linux")
 }

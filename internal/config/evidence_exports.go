@@ -91,6 +91,9 @@ func (p *Policy) validateEvidenceExports(errs *core.FieldErrors) {
 		if core.PathsOverlap(rule.Archive.Directory, p.Retention.QuarantineDir) {
 			errs.Add(field+".archive.directory", "archive cannot share a cleanup receipt container")
 		}
+		if p.Protect.Guard().Leads(rule.Archive.Directory) {
+			errs.Add(field+".archive.directory", "archive lies in a protect.never_enter directory")
+		}
 		for _, cache := range p.Caches {
 			if core.PathsOverlap(rule.Archive.Directory, cache.Path) {
 				errs.Add(field+".archive.directory", "archive overlaps a cache cleanup scope")

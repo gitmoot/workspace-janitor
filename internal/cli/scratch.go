@@ -229,7 +229,7 @@ func scratchCleanup(ctx context.Context, paths config.Paths, policy config.Polic
 		}
 		defer unlock()
 	}
-	dir, err := workspacearchive.OpenScratch(scratch.Path)
+	dir, err := workspacearchive.OpenScratch(scratch.Path, policy.Protect.Guard())
 	if err != nil {
 		return fail(err)
 	}
