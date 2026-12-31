@@ -23,7 +23,7 @@ func topicScript(t *testing.T, session, topics string) string {
 	t.Helper()
 	answer := filepath.Join(t.TempDir(), "answer.json")
 	mustWrite(t, answer, `{"id":"cli:agent:list","result":{"type":"agent_list","agents":[`+
-		`{"agent":"omp","name":"keephair","pane_id":"w65:p72","agent_session":{"agent":"omp","kind":"path","source":"herdr:omp","value":"`+session+`"},`+
+		`{"agent":"omp","name":"keephair","pane_id":"w65:p72","cwd":"/root","agent_session":{"agent":"omp","kind":"path","source":"herdr:omp","value":"`+session+`"},`+
 		`"topic_sessions":`+topics+`}]}}`)
 	return "exec /bin/cat " + answer
 }

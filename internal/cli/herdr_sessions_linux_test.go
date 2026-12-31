@@ -46,9 +46,9 @@ func writeHerdrAnswer(t *testing.T, path, answer string) {
 // and one OMP agent of another machine.
 func herdrAgentList(transcripts ...string) string {
 	agents := []any{
-		map[string]any{"agent": "claude", "name": "discovery", "pane_id": "",
+		map[string]any{"agent": "claude", "name": "discovery", "pane_id": "", "cwd": "/root",
 			"agent_session": map[string]any{"agent": "claude", "kind": "id", "source": "herdr:claude", "value": "d3963389-8e73-4043-8a33-bb193a5bf5bb"}},
-		map[string]any{"agent": "omp", "name": "mac-seat", "pane_id": "w1:p2",
+		map[string]any{"agent": "omp", "name": "mac-seat", "pane_id": "w1:p2", "cwd": "/Users/jerry/work",
 			"agent_session": map[string]any{"agent": "omp", "kind": "path", "source": "herdr:omp", "value": "/Users/jerry/.omp/agent/sessions/-x/2026-09-23T12-34-59-978Z_01a0ce43.jsonl"}},
 	}
 	for i, transcript := range transcripts {
@@ -328,7 +328,7 @@ func TestHerdrArtifactNestedListedTopicStaysWhenTheAnswerIsRejected(t *testing.T
 			if rejected {
 				title, reason = `"title":"Topic","title":"Other"`, "herdr agent sessions are unknown"
 			}
-			writeHerdrAnswer(t, herdr, `{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","name":"seat","pane_id":"w1:p1",`+
+			writeHerdrAnswer(t, herdr, `{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","name":"seat","pane_id":"w1:p1","cwd":"/root",`+
 				`"agent_session":{"agent":"omp","kind":"path","source":"herdr:omp","value":"`+session+`.jsonl"},`+
 				`"topic_sessions":[{"path":"`+session+`/sub/Topic.jsonl",`+title+`,"topic_id":"Topic"}]}]}}`)
 			item := categoryItem(t, x.categories(t, false), session)
@@ -847,5 +847,294 @@ func TestHerdrFailureOnAStoreAncestorCandidateIsAFailure(t *testing.T) {
 	item := categoryItem(t, doc.Data, candidate)
 	if item.Status != categoryFailed || !strings.Contains(strings.Join(item.Reasons, ";"), "herdr") {
 		t.Fatalf("store ancestor candidate under a failing herdr not failed: %+v", item)
+	}
+}
+
+// attachFakeHerdr configures collectors.herdr on a categoryFixture and
+// returns the answer file the fake binary prints.
+func attachFakeHerdr(t *testing.T, x *categoryFixture) string {
+	t.Helper()
+	answer := filepath.Join(t.TempDir(), "herdr-answer.json")
+	writeHerdrAnswer(t, answer, `{"id":"cli:agent:list","result":{"type":"agent_list","agents":[]}}`)
+	binary := filepath.Join(t.TempDir(), "herdr")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexec /bin/cat "+answer+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessionsRoot := filepath.Join(x.home, ".omp", "agent", "sessions")
+	raw, err := os.ReadFile(x.paths(t).PolicyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.writePolicy(t, strings.Replace(string(raw), "collectors:\n",
+		"collectors:\n  herdr:\n    binary: "+binary+"\n    session_roots: ["+sessionsRoot+"]\n", 1))
+	return answer
+}
+
+func herdrSeatsJSON(t *testing.T, seats []map[string]any) string {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{
+		"id":     "cli:agent:list",
+		"result": map[string]any{"type": "agent_list", "agents": seats},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// Issue #414 (a), (b), (e): a hibernated Herdr seat with no live process
+// refuses category archiving of both its own folder and its parent folder;
+// an unrelated folder is still archived; and a seat with cwd /root (or the
+// category root itself) does not block unrelated children below it.
+func TestHerdrHibernatedSeatRefusesCategoryArchiveAndAllowsUnrelated(t *testing.T) {
+	x := newCategoryFixture(t)
+	answer := attachFakeHerdr(t, x)
+
+	parent := filepath.Join(x.work, "local-model-workspaces")
+	seatChild := filepath.Join(parent, "mac-qwen-2")
+	directSeat := filepath.Join(x.work, "direct-seat")
+	unrelated := filepath.Join(x.work, "unrelated-scratch")
+	for _, dir := range []string{seatChild, directSeat, unrelated} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("data\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dir := range []string{parent, directSeat, unrelated} {
+		backdate(t, dir, categoryIdleAge)
+	}
+
+	writeHerdrAnswer(t, answer, herdrSeatsJSON(t, []map[string]any{
+		{"agent": "omp", "name": "mac-qwen-2", "pane_id": "", "hibernated": true, "cwd": seatChild},
+		{"agent": "omp", "name": "direct", "pane_id": "", "hibernated": true, "cwd": directSeat},
+		{"agent": "omp", "name": "parent-root", "pane_id": "", "hibernated": true, "cwd": x.work},
+		{"agent": "omp", "name": "sys-root", "pane_id": "", "hibernated": true, "cwd": "/root"},
+	}))
+
+	report := x.categories(t, false)
+	for _, refused := range []struct {
+		path string
+		seat string
+	}{
+		{parent, `"mac-qwen-2"`},
+		{directSeat, `"direct"`},
+	} {
+		item := categoryItem(t, report, refused.path)
+		if item.Status != categoryRefused || !reasonsContain(item, string(core.ProtectRegisteredAgent)) || !reasonsContain(item, refused.seat) {
+			t.Fatalf("%s not refused by hibernated seat %s: %+v", refused.path, refused.seat, item)
+		}
+	}
+	item := categoryItem(t, report, unrelated)
+	if item.Status != categoryArchived {
+		t.Fatalf("unrelated folder %s not archived despite /root and root-parent seats: %+v", unrelated, item)
+	}
+}
+
+// Issue #414 (c): a Herdr seat that appears after selection/archiving is
+// caught again right before the original moves to quarantine and again
+// before the quarantined original is deleted.
+func TestHerdrSeatAppearsBeforeQuarantineAndBeforeDelete(t *testing.T) {
+	t.Run("before quarantine", func(t *testing.T) {
+		x := newCategoryFixture(t)
+		answer := attachFakeHerdr(t, x)
+
+		parent := filepath.Join(x.work, "local-model-workspaces")
+		seatChild := filepath.Join(parent, "mac-qwen-2")
+		if err := os.MkdirAll(seatChild, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(seatChild, "notes.txt"), []byte("data\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		backdate(t, parent, categoryIdleAge)
+
+		if item := categoryItem(t, x.categories(t, false), parent); item.Status != categoryArchived {
+			t.Fatalf("initial archive failed: %+v", item)
+		}
+		// Scan and plan while no seat names parent.
+		if _, stderr, code := x.runAgents(t, "--format", "json", "scan"); code != ExitOK {
+			t.Fatalf("scan failed: %s", stderr)
+		}
+		planOut, stderr, code := x.runAgents(t, "--format", "json", "plan", "--no-jev")
+		if code != ExitOK {
+			t.Fatalf("plan failed: %s", stderr)
+		}
+		var planDoc struct {
+			Data struct {
+				Plan core.Plan `json:"plan"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(planOut), &planDoc); err != nil {
+			t.Fatalf("decode plan: %v\n%s", err, planOut)
+		}
+		var actionID string
+		for _, act := range planDoc.Data.Plan.Actions {
+			if act.Path == parent && act.Kind == core.ActionQuarantine {
+				actionID = act.ID
+			}
+		}
+		if actionID == "" {
+			t.Fatalf("no quarantine action planned for %s: %+v", parent, planDoc.Data.Plan.Actions)
+		}
+		if _, stderr, code := x.runAgents(t, "plan", "--plan", planDoc.Data.Plan.ID, "--approve", actionID, "--no-jev"); code != ExitOK {
+			t.Fatalf("approve failed: %s", stderr)
+		}
+
+		// A hibernated seat now claims a subfolder before quarantine runs.
+		writeHerdrAnswer(t, answer, herdrSeatsJSON(t, []map[string]any{
+			{"agent": "omp", "name": "mac-qwen-2", "pane_id": "", "hibernated": true, "cwd": seatChild},
+		}))
+
+		out, stderr, code := x.runAgents(t, "--format", "json", "apply", "--quarantine",
+			"--plan", planDoc.Data.Plan.ID, "--action", actionID, "--dry-run=false", "--confirm")
+		if code == ExitOK {
+			t.Fatalf("quarantine succeeded after seat appeared: %s", out)
+		}
+		var applied struct {
+			Data cleanupReport `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(out), &applied); err != nil {
+			t.Fatalf("decode quarantine: %v\n%s\n%s", err, out, stderr)
+		}
+		if len(applied.Data.Refused) != 1 || !strings.Contains(applied.Data.Refused[0], string(core.ProtectRegisteredAgent)) {
+			t.Fatalf("quarantine not refused as registered_agent: %+v", applied.Data)
+		}
+		if _, err := os.Stat(parent); err != nil {
+			t.Fatalf("original %s was moved despite seat: %v", parent, err)
+		}
+	})
+
+	t.Run("before delete", func(t *testing.T) {
+		x := newCategoryFixture(t)
+		answer := attachFakeHerdr(t, x)
+
+		parent := filepath.Join(x.work, "local-model-workspaces")
+		seatChild := filepath.Join(parent, "mac-qwen-2")
+		if err := os.MkdirAll(seatChild, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(seatChild, "notes.txt"), []byte("data\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		backdate(t, parent, categoryIdleAge)
+
+		if item := categoryItem(t, x.categories(t, false), parent); item.Status != categoryArchived {
+			t.Fatalf("initial archive failed: %+v", item)
+		}
+		if _, stderr, code := x.runAgents(t, "--format", "json", "scan"); code != ExitOK {
+			t.Fatalf("scan failed: %s", stderr)
+		}
+		planOut, stderr, code := x.runAgents(t, "--format", "json", "plan", "--no-jev")
+		if code != ExitOK {
+			t.Fatalf("plan failed: %s", stderr)
+		}
+		var planDoc struct {
+			Data struct {
+				Plan core.Plan `json:"plan"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(planOut), &planDoc); err != nil {
+			t.Fatalf("decode plan: %v\n%s", err, planOut)
+		}
+		var actionID string
+		for _, act := range planDoc.Data.Plan.Actions {
+			if act.Path == parent && act.Kind == core.ActionQuarantine {
+				actionID = act.ID
+			}
+		}
+		if actionID == "" {
+			t.Fatalf("no quarantine action planned for %s", parent)
+		}
+		if _, stderr, code := x.runAgents(t, "plan", "--plan", planDoc.Data.Plan.ID, "--approve", actionID, "--no-jev"); code != ExitOK {
+			t.Fatalf("approve failed: %s", stderr)
+		}
+		if _, stderr, code := x.runAgents(t, "--format", "json", "apply", "--quarantine",
+			"--plan", planDoc.Data.Plan.ID, "--action", actionID, "--dry-run=false", "--confirm"); code != ExitOK {
+			t.Fatalf("quarantine failed: %s", stderr)
+		}
+		// Read the quarantined receipt so we can assert its copy stays intact.
+		db, err := store.Open(context.Background(), x.paths(t).DatabaseFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var items []core.CleanupItem
+		if err := db.Read(context.Background(), func(tx *store.Tx) error {
+			var err error
+			items, err = tx.CleanupItems(context.Background(), "")
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+		if len(items) != 1 {
+			t.Fatalf("cleanup items = %d, want 1", len(items))
+		}
+
+		// A hibernated seat now claims a subfolder of the original path before delete runs.
+		writeHerdrAnswer(t, answer, herdrSeatsJSON(t, []map[string]any{
+			{"agent": "omp", "name": "mac-qwen-2", "pane_id": "", "hibernated": true, "cwd": seatChild},
+		}))
+
+		out, stderr, code := x.runAgents(t, "--format", "json", "apply", "--expire", "--dry-run=false", "--confirm")
+		if code == ExitOK {
+			t.Fatalf("expiry succeeded after seat appeared: %s", out)
+		}
+		var expired struct {
+			Data cleanupReport `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(out), &expired); err != nil {
+			t.Fatalf("decode expiry: %v\n%s\n%s", err, out, stderr)
+		}
+		if len(expired.Data.Refused) != 1 || !strings.Contains(expired.Data.Refused[0], string(core.ProtectRegisteredAgent)) {
+			t.Fatalf("expiry not refused as registered_agent: %+v", expired.Data)
+		}
+		if _, err := os.Stat(items[0].Destination); err != nil {
+			t.Fatalf("quarantined copy %s was deleted despite seat: %v", items[0].Destination, err)
+		}
+	})
+}
+
+// Issue #414 (d): Herdr failure or a malformed/missing/null cwd fails
+// closed for directory category candidates so nothing is archived.
+func TestHerdrFailureAndMalformedCwdRefuseCategoryArchive(t *testing.T) {
+	cases := map[string]string{
+		"herdr error":    herdrNotRunning,
+		"missing cwd":    `{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","name":"s"}]}}`,
+		"null cwd":       `{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","name":"s","cwd":null}]}}`,
+		"empty cwd":      `{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","name":"s","cwd":""}]}}`,
+		"relative cwd":   `{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","name":"s","cwd":"local-model-workspaces/mac-qwen-2"}]}}`,
+		"non-string cwd": `{"id":"cli:agent:list","result":{"type":"agent_list","agents":[{"agent":"omp","name":"s","cwd":42}]}}`,
+	}
+	for name, payload := range cases {
+		t.Run(name, func(t *testing.T) {
+			x := newCategoryFixture(t)
+			answer := attachFakeHerdr(t, x)
+			candidate := filepath.Join(x.work, "local-model-workspaces")
+			if err := os.MkdirAll(candidate, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(candidate, "notes.txt"), []byte("data\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			backdate(t, candidate, categoryIdleAge)
+			writeHerdrAnswer(t, answer, payload)
+
+			out, stderr, code := x.runAgents(t, "--format", "json", "archive", "--categories", "--dry-run=false", "--confirm")
+			if code == ExitOK {
+				t.Fatalf("%s: category archive succeeded: %s", name, out)
+			}
+			var doc struct {
+				Data categoryArchiveReport `json:"data"`
+			}
+			if err := json.Unmarshal([]byte(out), &doc); err != nil {
+				t.Fatalf("%s: decode %v\n%s\n%s", name, err, out, stderr)
+			}
+			item := categoryItem(t, doc.Data, candidate)
+			if item.Status != categoryFailed || !strings.Contains(strings.Join(item.Reasons, ";"), "herdr") {
+				t.Fatalf("%s: candidate not failed closed: %+v", name, item)
+			}
+		})
 	}
 }
