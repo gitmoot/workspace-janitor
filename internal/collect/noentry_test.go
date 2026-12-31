@@ -378,6 +378,22 @@ func TestNeverEnterKeepsGitOutOfSubmodulesAndSpellings(t *testing.T) {
 	mustWrite(t, filepath.Join(ignored, "ignore"), "x\n")
 	git(t, home, filepath.Join(linked, "lib"), "config", "core.excludesFile", "../../../outside/ignored/ignore")
 
+	// The walk reaches this submodule's Git directory first without a checkout.
+	wrapped := mustMkdir(t, filepath.Join(outside, "wrapped"))
+	mustWrite(t, filepath.Join(wrapped, "attributes"), "x -text\n")
+	wrapper := filepath.Join(root, "wrapper")
+	mustWrite(t, wrapper, "[core]\n\tattributesFile = ../../../outside/wrapped/attributes\n")
+	git(t, home, filepath.Join(linked, "lib"), "config", "include.path", wrapper)
+
+	// Git changes to core.worktree, here the parent of the checkout, and reads
+	// relative values from there. It is absolute, so that it does not lead to
+	// the listed directory itself when read against the checkout.
+	lower := newIn("lower")
+	above := mustMkdir(t, filepath.Join(outside, "above"))
+	mustWrite(t, filepath.Join(above, "ignore"), "x\n")
+	git(t, home, lower, "config", "core.excludesFile", "../outside/above/ignore")
+	git(t, home, lower, "config", "core.worktree", repos)
+
 	depths := newIn("depths")
 	deeper := mustMkdir(t, filepath.Join(outside, "deeper"))
 	mustWrite(t, filepath.Join(deeper, "ignore"), "x\n")
@@ -418,14 +434,16 @@ func TestNeverEnterKeepsGitOutOfSubmodulesAndSpellings(t *testing.T) {
 	}
 
 	for name, c := range map[string]struct{ checkout, listed string }{
-		"submodule of a linked worktree": {linked, filepath.Join(library, ".git", "objects")},
-		"value relative to a submodule":  {linked, ignored},
-		"include shared by submodules":   {depths, deeper},
-		"embedded submodule":             {embedded, filepath.Join(library, ".git", "objects")},
-		"submodule that is a worktree":   {pointed, library},
-		"include without a slash":        {included, conf},
-		"comment after a semicolon":      {comment("semicolon", ";"), moved},
-		"comment after a hash":           {comment("hash", "#"), moved},
+		"submodule of a linked worktree":  {linked, filepath.Join(library, ".git", "objects")},
+		"value relative to a submodule":   {linked, ignored},
+		"include shared by submodules":    {depths, deeper},
+		"include of a linked submodule":   {linked, wrapped},
+		"value relative to core.worktree": {lower, above},
+		"embedded submodule":              {embedded, filepath.Join(library, ".git", "objects")},
+		"submodule that is a worktree":    {pointed, library},
+		"include without a slash":         {included, conf},
+		"comment after a semicolon":       {comment("semicolon", ";"), moved},
+		"comment after a hash":            {comment("hash", "#"), moved},
 	} {
 		if entry := entryFor(t, run(t, gitOptions(repos)), c.checkout); entry.Git == nil || strings.Contains(entry.Git.DegradedReason, "Git was not asked") {
 			t.Fatalf("%s: control: %+v", name, entry.Git)

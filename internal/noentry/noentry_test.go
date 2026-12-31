@@ -118,7 +118,7 @@ func TestGitlinksReadsEveryIndexVersion(t *testing.T) {
 			if err != nil || data[7] != version[0]-'0' {
 				t.Fatalf("index version %d, want %s (%v)", data[7], version, err)
 			}
-			w := gitWalk{seen: map[string]bool{}}
+			w := newGitWalk(Guard{})
 			names, ok := w.gitlinks(filepath.Join(dir, ".git", "index"), format == "sha256")
 			if !ok || !slices.Equal(names, []string{"b/sub", "z"}) {
 				t.Errorf("%s version %s: %v, %t", format, version, names, ok)

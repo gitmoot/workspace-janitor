@@ -48,7 +48,7 @@ func (g Guard) GitChecker() func(dir string) bool {
 // bound may lead anywhere, so it counts.
 type gitWalk struct {
 	guard Guard
-	seen  map[string]bool
+	seen  map[visit]bool
 	// trees and sha256 hold, by Git directory, each core.worktree and whether
 	// object names have 32 bytes.
 	trees  map[string][]string
@@ -58,16 +58,34 @@ type gitWalk struct {
 	shared map[string]bool
 }
 
-func newGitWalk(g Guard) *gitWalk {
-	return &gitWalk{guard: g, seen: map[string]bool{}, trees: map[string][]string{}, sha256: map[string]bool{}}
+// visit names one step of the walk by everything its verdict depends on.
+type visit struct {
+	kind             visitKind
+	path             string
+	gitDir, checkout string // what relative values are read against
 }
 
-// first reports whether path was not visited yet; ok is false over the bound.
-func (w *gitWalk) first(path string) (first, ok bool) {
-	if w.seen[path] {
+type visitKind int
+
+const (
+	visitCheckout visitKind = iota
+	visitGitDir
+	visitInclude
+	visitLinked
+	visitObjects
+	visitListed
+)
+
+func newGitWalk(g Guard) *gitWalk {
+	return &gitWalk{guard: g, seen: map[visit]bool{}, trees: map[string][]string{}, sha256: map[string]bool{}}
+}
+
+// first reports whether v was not made yet; ok is false over the bound.
+func (w *gitWalk) first(v visit) (first, ok bool) {
+	if w.seen[v] {
 		return false, true
 	}
-	w.seen[path] = true
+	w.seen[v] = true
 	return true, len(w.seen) <= maxGitDirs
 }
 
@@ -79,7 +97,7 @@ func (w *gitWalk) checkout(dir string) bool {
 		return true
 	}
 	marker := filepath.Join(dir, ".git")
-	if first, ok := w.first(marker + "/"); !first || !ok {
+	if first, ok := w.first(visit{kind: visitCheckout, path: dir}); !first || !ok {
 		return !ok
 	}
 	if w.guard.Leads(marker) {
@@ -108,7 +126,8 @@ func (w *gitWalk) checkout(dir string) bool {
 		return true
 	}
 	for _, tree := range append([]string{dir}, w.trees[marker]...) {
-		if tree, held = w.guard.follow(tree); held || w.guard.Leads(filepath.Join(tree, ".gitmodules")) {
+		// Git changes to core.worktree and reads relative values from there.
+		if tree, held = w.guard.follow(tree); held || w.gitDir(marker, tree) || w.guard.Leads(filepath.Join(tree, ".gitmodules")) {
 			return true
 		}
 		for _, submodule := range submodules {
@@ -127,7 +146,7 @@ func (w *gitWalk) gitDir(dir, checkout string) bool {
 		return true
 	}
 	// Relative values in its configuration depend on the checkout as well.
-	if first, ok := w.first(dir + "\x00" + checkout); !first || !ok {
+	if first, ok := w.first(visit{kind: visitGitDir, path: dir, checkout: checkout}); !first || !ok {
 		return !ok
 	}
 	common := dir
@@ -178,7 +197,7 @@ func (w *gitWalk) links(dir string, skip ...string) bool {
 // directory may lie anywhere, so each counts against the bound.
 func (w *gitWalk) linksIn(dir string, linked bool, skip ...string) bool {
 	if linked {
-		if first, ok := w.first(dir + "//"); !first || !ok {
+		if first, ok := w.first(visit{kind: visitLinked, path: dir}); !first || !ok {
 			return !ok
 		}
 	}
@@ -236,7 +255,7 @@ func (w *gitWalk) config(path string, in gitConfig) bool {
 		switch key {
 		case "path": // [include] and [includeIf]
 			included := under(path[:strings.LastIndexByte(path, '/')], value)
-			if first, ok := w.first(included + "\x00" + in.gitDir + "\x00" + in.checkout); !ok || first && w.config(included, in) {
+			if first, ok := w.first(visit{visitInclude, included, in.gitDir, in.checkout}); !ok || first && w.config(included, in) {
 				return true
 			}
 			continue
@@ -300,7 +319,7 @@ func (w *gitWalk) objects(store string) bool {
 	if held {
 		return true
 	}
-	if first, ok := w.first(store); !first || !ok {
+	if first, ok := w.first(visit{kind: visitObjects, path: store}); !first || !ok {
 		return !ok
 	}
 	if w.links(store) {
@@ -468,7 +487,7 @@ func (w *gitWalk) dirs(dir string) (names []string, ok bool) {
 		if entry.Type().IsRegular() {
 			continue
 		}
-		if _, bounded := w.first(path + "/"); !bounded || w.guard.Leads(path) {
+		if _, bounded := w.first(visit{kind: visitListed, path: path}); !bounded || w.guard.Leads(path) {
 			return nil, false
 		}
 		names = append(names, entry.Name())
