@@ -80,7 +80,8 @@ func (g gitRunner) runOutput(ctx context.Context, dir string, limit int, args ..
 	cmd.Dir = dir
 	cmd.Env = append([]string{
 		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + dir,
+		// No home: Git would read .config/git below it.
+		"HOME=/nonexistent",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_OPTIONAL_LOCKS=0",
 		"GIT_ASKPASS=true",

@@ -1,7 +1,10 @@
 package noentry
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,7 +29,10 @@ func (g Guard) LeadsGit(dir string) bool {
 		return false
 	}
 	marker := filepath.Join(dir, ".git")
-	if g.Leads(marker) {
+	if first, ok := w.first(marker + "/"); !first || !ok {
+		return !ok
+	}
+	if w.guard.Leads(marker) {
 		return true
 	}
 	info, err := os.Lstat(marker)

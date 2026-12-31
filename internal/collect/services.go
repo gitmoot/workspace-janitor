@@ -890,7 +890,7 @@ func gatherStagehand(ctx context.Context, opts *Options, report *core.CollectorR
 				continue
 			}
 			report.Visited++
-			refs = append(refs, stagehandSpecRefs(content, "used by stagehand pipeline "+file, runtime, runsDir, dir, file, prefixes, report)...)
+			refs = append(refs, stagehandSpecRefs(content, "used by stagehand pipeline "+file, runtime, runsDir, dir, file, prefixes, opts.noEntry, report)...)
 		}
 	}
 	refs = append(refs, gatherStagehandDatabase(ctx, opts, report, runtime, runsDir, prefixes)...)
@@ -949,7 +949,7 @@ func gatherStagehandDatabase(ctx context.Context, opts *Options, report *core.Co
 		} else if source != "" {
 			noteUnreadable(report, fmt.Sprintf("stagehand pipeline %s has a relative source_dir %q", name, source))
 		}
-		refs = append(refs, stagehandSpecRefs(spec, detail, runtime, runsDir, source, "stagehand pipeline "+name, prefixes, report)...)
+		refs = append(refs, stagehandSpecRefs(spec, detail, runtime, runsDir, source, "stagehand pipeline "+name, prefixes, opts.noEntry, report)...)
 	}
 	if err := rows.Err(); err != nil {
 		noteUnreadable(report, fmt.Sprintf("could not read stagehand pipelines: %v", err))
@@ -1027,7 +1027,7 @@ func isEnvMap(parent string) bool {
 // file field (prompt_file, env_file, ...) is resolved against source, the
 // directory stagehand resolves it against; without an absolute source it is
 // unresolved. label names the spec in unreadable notes.
-func stagehandSpecRefs(spec, detail string, runtime map[string]string, runsDir, source, label string, prefixes *stagehandPrefixes, report *core.CollectorReport) []Reference {
+func stagehandSpecRefs(spec, detail string, runtime map[string]string, runsDir, source, label string, prefixes *stagehandPrefixes, noEntry noentry.Guard, report *core.CollectorReport) []Reference {
 	var refs []Reference
 	var docs []any
 	decoder := yaml.NewDecoder(strings.NewReader(spec))
@@ -1054,10 +1054,6 @@ func stagehandSpecRefs(spec, detail string, runtime map[string]string, runsDir, 
 		}
 		refs = append(refs, Reference{Path: filepath.Join(source, value), Source: core.SourceService, Protection: core.ProtectServiceReference, Signal: "stagehand_path", Detail: detail + " (" + key + ")"})
 	})
-	var noEntry noentry.Guard
-	if prefixes != nil {
-		noEntry = prefixes.noEntry
-	}
 	found, unresolved, err := specPathReferences(spec, "stagehand_path", detail, runtime, stagehandFields, noEntry)
 	if err != nil {
 		noteUnreadable(report, fmt.Sprintf("could not parse %s: %v", label, err))

@@ -887,7 +887,7 @@ func TestStagehandDatabaseRejectsRelativeStateDir(t *testing.T) {
 func TestStagehandFileFieldsAreLiteral(t *testing.T) {
 	report := &core.CollectorReport{Status: core.CollectorRan}
 	spec := "stages:\n  - prompt_file: ../data/f$HOME\n  - env_file: ~x/e`y\n  - prompt_file: /abs/p$X.md\n"
-	refs := stagehandSpecRefs(spec, "d", nil, "/runs", "/work/source", "spec", nil, report)
+	refs := stagehandSpecRefs(spec, "d", nil, "/runs", "/work/source", "spec", nil, noentry.Guard{}, report)
 	want := map[string]bool{"/work/data/f$HOME": false, "/work/source/~x/e`y": false, "/abs/p$X.md": false}
 	for _, ref := range refs {
 		if _, ok := want[ref.Path]; ok {
@@ -907,7 +907,7 @@ func TestStagehandFileFieldsAreLiteral(t *testing.T) {
 func TestStagehandLiteralFileFieldsDoNotMarkPartial(t *testing.T) {
 	report := &core.CollectorReport{Status: core.CollectorRan}
 	spec := "stages:\n  - prompt_file: ../data/f$UNSET\n  - env_file: ../data/f`literal`\n"
-	refs := stagehandSpecRefs(spec, "d", nil, "/runs", "/work/source", "spec", nil, report)
+	refs := stagehandSpecRefs(spec, "d", nil, "/runs", "/work/source", "spec", nil, noentry.Guard{}, report)
 	if report.Status != core.CollectorRan || report.Unknowns != 0 {
 		t.Fatalf("literal file fields marked the source partial: %+v", report)
 	}

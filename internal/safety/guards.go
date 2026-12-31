@@ -152,6 +152,10 @@ func guardProtectedPaths(in Input) []core.Protection {
 		}
 		out = append(out, protect(core.ProtectPolicyProtected, core.SourcePolicy, reason))
 	}
+	if len(out) == 0 && in.Policy.NoEntry.Overlaps(in.Entry.Path) {
+		out = append(out, protect(core.ProtectPolicyProtected, core.SourcePolicy,
+			fmt.Sprintf("%s is, contains or leads into a directory that protect.never_enter closes", in.Entry.Path)))
+	}
 	return out
 }
 

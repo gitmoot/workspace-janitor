@@ -26,7 +26,7 @@ type Guard struct {
 }
 
 // New resolves the listed directories. One that does not exist is still held
-// by its path.
+// by its path and by where its existing parents lead.
 func New(listed []string) Guard {
 	var g Guard
 	if len(listed) == 0 {
@@ -35,9 +35,9 @@ func New(listed []string) Guard {
 	g.ids = make(map[core.FilesystemID]struct{}, len(listed))
 	for _, path := range listed {
 		g.add(filepath.Clean(path))
-		if resolved, err := filepath.EvalSymlinks(path); err == nil {
-			g.add(resolved)
-		}
+		// A directory that is created later is held at its real path too.
+		resolved, _ := Guard{}.follow(path)
+		g.add(resolved)
 		if info, err := os.Stat(path); err == nil {
 			if id, ok := identity(info); ok {
 				g.ids[id] = struct{}{}

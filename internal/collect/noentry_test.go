@@ -349,3 +349,85 @@ func TestNeverEnterStopsReferenceResolution(t *testing.T) {
 		t.Errorf("compose paths = %v, want a refusal to look inside", err)
 	}
 }
+
+// Layouts of the third review: each control run proves Git reads it normally.
+func TestNeverEnterKeepsGitOutOfSubmodulesAndSpellings(t *testing.T) {
+	requireGit(t)
+	home := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside, repos := mustMkdir(t, filepath.Join(root, "outside")), mustMkdir(t, filepath.Join(root, "repos"))
+	newIn := func(name string) string { return newRepo(t, home, filepath.Join(repos, name)) }
+	allow := []string{"-c", "protocol.file.allow=always"}
+	library := newRepo(t, home, filepath.Join(outside, "library"))
+	source := newRepo(t, home, filepath.Join(outside, "source"))
+	git(t, home, library, "worktree", "add", filepath.Join(root, "spare"), "-b", "spare")
+
+	super := newIn("super")
+	git(t, home, super, append(allow, "submodule", "add", source, "lib")...)
+	git(t, home, super, "commit", "-m", "submodule")
+	linked := filepath.Join(repos, "linked")
+	git(t, home, super, "worktree", "add", linked, "-b", "linked")
+	git(t, home, linked, append(allow, "submodule", "update", "--init", "--reference", library, "lib")...)
+
+	embedded := newIn("embedded")
+	git(t, home, embedded, "clone", "--shared", library, "lib")
+	git(t, home, embedded, "add", "lib")
+	git(t, home, embedded, "commit", "-m", "embedded")
+
+	pointed := newIn("pointed")
+	git(t, home, library, "worktree", "add", filepath.Join(pointed, "lib"), "-b", "pointed")
+	git(t, home, pointed, "add", "lib")
+	git(t, home, pointed, "commit", "-m", "pointed")
+
+	included := newIn("included")
+	conf := mustMkdir(t, filepath.Join(outside, "conf"))
+	mustWrite(t, filepath.Join(conf, "ignore"), "x\n")
+	mustWrite(t, filepath.Join(included, ".git", "extra"), "[core]\n\texcludesFile = "+filepath.Join(conf, "ignore")+"\n")
+	git(t, home, included, "config", "include.path", "extra")
+
+	moved := mustMkdir(t, filepath.Join(outside, "moved"))
+	comment := func(name, mark string) string {
+		repo := newIn(name)
+		config := filepath.Join(repo, ".git", "config")
+		data, err := os.ReadFile(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, config, string(data)+"[core]\n\tworktree = "+moved+" "+mark+" moved\n")
+		return repo
+	}
+
+	for name, c := range map[string]struct{ checkout, listed string }{
+		"submodule of a linked worktree": {linked, filepath.Join(library, ".git", "objects")},
+		"embedded submodule":             {embedded, filepath.Join(library, ".git", "objects")},
+		"submodule that is a worktree":   {pointed, library},
+		"include without a slash":        {included, conf},
+		"comment after a semicolon":      {comment("semicolon", ";"), moved},
+		"comment after a hash":           {comment("hash", "#"), moved},
+	} {
+		if entry := entryFor(t, run(t, gitOptions(repos)), c.checkout); entry.Git == nil || strings.Contains(entry.Git.DegradedReason, "Git was not asked") {
+			t.Fatalf("%s: control: %+v", name, entry.Git)
+		}
+		opts := gitOptions(repos)
+		opts.WorktreePolicy = neverEnterPolicy(c.listed)
+		if entry := entryFor(t, run(t, opts), c.checkout); entry.Git == nil || !strings.Contains(entry.Git.DegradedReason, "Git was not asked") {
+			t.Errorf("%s: Git was asked: %+v", name, entry.Git)
+		}
+	}
+}
+
+// Git reads .config/git/ignore below its home; the checkout must not be it.
+func TestGitDoesNotUseCheckoutAsHome(t *testing.T) {
+	requireGit(t)
+	home, root := t.TempDir(), t.TempDir()
+	repo := newRepo(t, home, filepath.Join(root, "app"))
+	mustWrite(t, filepath.Join(repo, ".git", "info", "exclude"), ".config\n")
+	mustWrite(t, filepath.Join(repo, ".config", "git", "ignore"), "dirty.txt\n")
+	mustWrite(t, filepath.Join(repo, "dirty.txt"), "")
+	if entry := entryFor(t, run(t, gitOptions(root)), repo); entry.Git == nil || entry.Git.DirtyFiles != 1 {
+		t.Fatalf("Git = %+v, want dirty.txt untracked", entry.Git)
+	}
+}

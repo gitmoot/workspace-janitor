@@ -971,3 +971,22 @@ func TestParsePolicyRefusesNeverEnterOverGitmootDatabase(t *testing.T) {
 		t.Fatalf("err = %v, want a gitmoot.database refusal", err)
 	}
 }
+
+func TestParsePolicyRefusesGitmootDatabaseHeldThroughLink(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "real"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][2]string{{"alias", "real"}, {"real", "alias"}} {
+		_, err := parse(t, fixturePaths(t), "version: 1\nroots:\n  - path: /repos\ngitmoot:\n  home: "+filepath.Join(root, "home")+"\n  database: "+filepath.Join(root, c[1], "db.sqlite")+"\nprotect:\n  never_enter: ["+filepath.Join(root, c[0])+"]\n")
+		if err == nil || !strings.Contains(err.Error(), "gitmoot.database") {
+			t.Errorf("listed %s, database in %s: err = %v", c[0], c[1], err)
+		}
+	}
+}

@@ -210,3 +210,50 @@ func TestPruneRefusesStoreWithHeldDirectoryListedThroughLink(t *testing.T) {
 		})
 	}
 }
+
+// The same store spelled through the link, the held directory by its real path.
+func TestPruneRefusesStoreSpelledThroughLink(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("held=%t", held), func(t *testing.T) {
+			r := newRecoveryFixture(t)
+			// A root may not be a link itself; its parent may.
+			alias := filepath.Join(t.TempDir(), "alias")
+			if err := os.Symlink(r.home, alias); err != nil {
+				t.Fatal(err)
+			}
+			root := filepath.Join(alias, filepath.Base(r.root))
+			cache := filepath.Join(root, ".cache", "go-build")
+			protect := ""
+			if held {
+				protect = "protect:\n  never_enter:\n    - " + filepath.Join(r.cache, "00") + "\n"
+			}
+			// Without a size limit no measurement stops the plan first.
+			r.writePolicy(t, "roots:\n  - path: "+root+"\n    max_depth: 2\n"+protect+"collectors:\n  git: false\n  processes: false\n  services: false\n  proc_root: "+r.proc+
+				"\n  systemd_dirs: ["+r.services+"]\n  cron_paths: []\n  pm2_dumps: []\ncaches:\n  - name: retired-build\n    path: "+cache+"\n    action: delete_candidate\n    dedicated: true\n    official_binary: "+r.binary+"\n")
+			if _, stderr, code := r.run(t, "scan"); code != ExitOK {
+				t.Fatalf("scan: %s", stderr)
+			}
+			out, stderr, code := r.run(t, "--format", "json", "plan", "--no-jev")
+			var doc struct {
+				Data struct {
+					Plan core.Plan `json:"plan"`
+				} `json:"data"`
+			}
+			if code != ExitOK || json.Unmarshal([]byte(out), &doc) != nil {
+				t.Fatalf("plan: %d %s %s", code, stderr, out)
+			}
+			for _, action := range doc.Data.Plan.Actions {
+				if action.Path != cache || action.Kind != core.ActionDeleteCandidate {
+					continue
+				}
+				if _, stderr, code := r.run(t, "plan", "--plan", doc.Data.Plan.ID, "--approve", action.ID, "--no-jev"); code != ExitOK {
+					t.Fatalf("approve: %s", stderr)
+				}
+				out, stderr, _ = r.run(t, "apply", "--prune", "--action", action.ID, "--confirm", "--dry-run=false")
+			}
+			if exists(t, r.payload) != held {
+				t.Fatalf("payload in place = %t, want %t: %s %s", !held, held, out, stderr)
+			}
+		})
+	}
+}

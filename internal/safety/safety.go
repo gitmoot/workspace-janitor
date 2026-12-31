@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/noentry"
 )
 
 // Policy is the subset of configuration the engine consults.
@@ -26,7 +27,10 @@ import (
 // core invariant: doing that would require a separately named unsafe build
 // mode, which this release does not provide.
 type Policy struct {
-	ProtectedPaths           []string
+	ProtectedPaths []string
+	// NoEntry holds protect.never_enter. An entry that is, contains or leads
+	// into a listed directory is refused however either path is spelled.
+	NoEntry                  noentry.Guard
 	NamePatterns             []string
 	StateDir                 string
 	QuarantineDir            string

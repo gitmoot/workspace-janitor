@@ -1243,9 +1243,9 @@ func (p *Policy) Validate() core.FieldErrors {
 				errs.Add(field, "contains the discovery root %q, which would list it", root.Path)
 			}
 		}
-		if p.Gitmoot.Database != "" && core.PathWithin(p.Gitmoot.Database, path) {
-			errs.Add(field, "contains gitmoot.database %q, which every scan reads", p.Gitmoot.Database)
-		}
+	}
+	if p.Gitmoot.Database != "" && p.Protect.Guard().Leads(p.Gitmoot.Database) {
+		errs.Add("gitmoot.database", "%q lies in a protect.never_enter directory, and every scan reads it", p.Gitmoot.Database)
 	}
 	for i, pattern := range p.Protect.NamePatterns {
 		if pattern == "" {
