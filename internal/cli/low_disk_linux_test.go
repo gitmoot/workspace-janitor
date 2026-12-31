@@ -17,6 +17,7 @@ import (
 
 	"github.com/gitmoot/workspace-janitor/internal/config"
 	"github.com/gitmoot/workspace-janitor/internal/core"
+	"github.com/gitmoot/workspace-janitor/internal/store"
 )
 
 // lineSink hands each JSON report line the watcher writes to lines. Tests
@@ -452,5 +453,108 @@ func TestCapacityNotifyCannotStallSampling(t *testing.T) {
 		if time.Now().After(wait) {
 			t.Fatalf("the notify command's child outlived it: %s", data)
 		}
+	}
+}
+
+// The emergency run measures everything it scans, however low the disk is;
+// a protect.never_enter directory stays closed to it.
+func TestLowDiskRunNeverEntersHeldDirectory(t *testing.T) {
+	x := newTrimFixture(t)
+	bounded := filepath.Join(x.root, "uv-cache")
+	held := filepath.Join(x.root, "held")
+	seat := filepath.Join(x.root, "seat")
+	open := filepath.Join(x.root, "open")
+	for _, path := range []string{filepath.Join(bounded, "payload"), filepath.Join(held, "deep", "sentinel"),
+		filepath.Join(held, "go.mod"), filepath.Join(seat, "held", "deep", "sentinel"), filepath.Join(open, "deep", "file")} {
+		writeFile(t, path, strings.Repeat("x", 8192))
+	}
+	x.writePolicy(t, fmt.Sprintf(`roots:
+  - path: %[1]s
+protect:
+  never_enter:
+    - %[2]s
+    - %[3]s
+collectors:
+  deep_size: false
+  git: false
+  processes: false
+  services: false
+  proc_root: %[4]s
+caches:
+  - name: uv
+    path: %[5]s
+    action: quarantine
+    retention: none
+    max_bytes: 1024
+retention:
+  delete_enabled: true
+prevention:
+  min_free_percent: 0
+  auto_quarantine: true
+  low_disk:
+    path: %[1]s
+    min_free_bytes: 9223372036854775807
+    check_interval: 1s
+    min_interval: 1h
+`, x.root, held, filepath.Join(seat, "held"), x.proc, bounded))
+	lines, stop := startWatch(t, x)
+	deadline := time.After(60 * time.Second)
+	scanID := ""
+	for scanID == "" {
+		select {
+		case line := <-lines:
+			var report struct {
+				Reason  string `json:"reason"`
+				LowDisk *struct {
+					Status string `json:"status"`
+					ScanID string `json:"scan_id"`
+				} `json:"low_disk"`
+			}
+			if err := json.Unmarshal(line, &report); err != nil {
+				t.Fatal(err)
+			}
+			if report.Reason == "low_disk" && report.LowDisk != nil && report.LowDisk.Status == "ran" {
+				if scanID = report.LowDisk.ScanID; scanID == "" {
+					t.Fatalf("the emergency run did not scan: %s", line)
+				}
+			}
+		case <-deadline:
+			t.Fatal("the watcher never made the emergency run")
+		}
+	}
+	stop()
+	e := &env{opts: &globalOpts{format: "json"}, stdout: io.Discard, stderr: io.Discard, lookup: config.MapLookup(x.env)}
+	paths, err := e.resolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.OpenReadOnly(context.Background(), paths.DatabaseFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	entries := map[string]core.Entry{}
+	if err := db.Read(context.Background(), func(tx *store.Tx) error {
+		list, err := tx.Entries(context.Background(), scanID)
+		for _, entry := range list {
+			entries[entry.Path] = entry
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if entry, ok := entries[held]; !ok || entry.SizeIsDeep {
+		t.Errorf("the held directory is missing or was measured: %+v", entry)
+	}
+	for _, evidence := range entries[held].Evidence {
+		if evidence.Signal == "project_marker" {
+			t.Errorf("a file name was probed inside the held directory: %+v", evidence)
+		}
+	}
+	if entry := entries[seat]; !entry.SizeIsDeep || !entry.SizeIsLowerBound || entry.SizeBytes >= 8192 {
+		t.Errorf("the parent of a held directory was measured through it: %+v", entry)
+	}
+	if entry := entries[open]; !entry.SizeIsDeep || entry.SizeIsLowerBound || entry.SizeBytes < 8192 {
+		t.Errorf("the open directory was not measured in full: %+v", entry)
 	}
 }

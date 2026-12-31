@@ -112,3 +112,24 @@ func TestNeverEnterKeepsGitOutOfCheckout(t *testing.T) {
 		t.Error("the uninspected checkout is not protected")
 	}
 }
+
+// A default scan looks for a few fixed file names at the top of every
+// directory; a held directory must not even be asked for those.
+func TestNeverEnterStopsProjectMarkerProbe(t *testing.T) {
+	root, seat, held := heldFixture(t)
+	for _, dir := range []string{held, filepath.Join(seat, "open")} {
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := fixtureOptions(seat)
+	opts.ProjectMarkers = []string{"go.mod"}
+	opts.WorktreePolicy = neverEnterPolicy(held)
+	entries := runHeld(t, opts)
+	if hasEvidenceDetail(entries[held], "project_marker", "go.mod") {
+		t.Errorf("a file name was probed inside the held directory under %s", root)
+	}
+	if !hasEvidenceDetail(entries[filepath.Join(seat, "open")], "project_marker", "go.mod") {
+		t.Error("the open sibling was not probed")
+	}
+}
