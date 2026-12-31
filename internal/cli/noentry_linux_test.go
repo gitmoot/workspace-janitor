@@ -139,11 +139,15 @@ func TestCycleKeepsParentOfHeldDirectoryListedThroughLink(t *testing.T) {
 	for _, held := range []bool{false, true} {
 		t.Run(fmt.Sprintf("held=%t", held), func(t *testing.T) {
 			f := newFixture(t)
-			root, proc := filepath.Join(f.home, "workspace"), filepath.Join(f.home, "empty-proc")
+			root, proc, units := filepath.Join(f.home, "workspace"), filepath.Join(f.home, "empty-proc"), filepath.Join(f.home, "units")
 			evidence := filepath.Join(root, "cache", "held", "evidence")
 			writeFile(t, evidence, strings.Repeat("x", 4096))
-			if err := os.MkdirAll(proc, 0o700); err != nil {
-				t.Fatal(err)
+			// The recheck before a move reads service sources even when the
+			// collector is off; the host's own must not decide this test.
+			for _, dir := range []string{proc, units} {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := os.Symlink(root, filepath.Join(f.home, "alias")); err != nil {
 				t.Fatal(err)
@@ -154,7 +158,7 @@ func TestCycleKeepsParentOfHeldDirectoryListedThroughLink(t *testing.T) {
 				protect = "protect:\n  never_enter:\n    - " + filepath.Join(f.home, "alias", "cache", "held") + "\n"
 			}
 			f.writePolicy(t, "roots:\n  - path: "+root+"\n"+protect+"collectors:\n  git: false\n  processes: false\n  services: false\n  proc_root: "+proc+
-				"\ncaches:\n  - name: c\n    path: "+filepath.Join(root, "cache")+"\n    action: quarantine\n    retention: none\nretention:\n  delete_enabled: true\nprevention:\n  auto_quarantine: true\n  auto_expire: true\n  min_free_percent: 0\n")
+				"\n  systemd_dirs: ["+units+"]\n  cron_paths: []\n  pm2_dumps: []\ncaches:\n  - name: c\n    path: "+filepath.Join(root, "cache")+"\n    action: quarantine\n    retention: none\nretention:\n  delete_enabled: true\nprevention:\n  auto_quarantine: true\n  auto_expire: true\n  min_free_percent: 0\n")
 			out, stderr, code := f.run(t, "cycle")
 			if exists(t, evidence) != held {
 				t.Fatalf("evidence in place = %t, want %t (exit %d)\n%s\n%s", !held, held, code, out, stderr)
@@ -178,7 +182,7 @@ func TestPruneRefusesStoreWithHeldDirectoryListedThroughLink(t *testing.T) {
 			}
 			// Without a size limit no measurement stops the plan first.
 			r.writePolicy(t, "roots:\n  - path: "+r.root+"\n    max_depth: 2\n"+protect+"collectors:\n  git: false\n  processes: false\n  services: false\n  proc_root: "+r.proc+
-				"\ncaches:\n  - name: retired-build\n    path: "+r.cache+"\n    action: delete_candidate\n    dedicated: true\n    official_binary: "+r.binary+"\n")
+				"\n  systemd_dirs: ["+r.services+"]\n  cron_paths: []\n  pm2_dumps: []\ncaches:\n  - name: retired-build\n    path: "+r.cache+"\n    action: delete_candidate\n    dedicated: true\n    official_binary: "+r.binary+"\n")
 			if _, stderr, code := r.run(t, "scan"); code != ExitOK {
 				t.Fatalf("scan: %s", stderr)
 			}
