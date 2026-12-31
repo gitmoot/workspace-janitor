@@ -13,21 +13,52 @@ import (
 const (
 	// maxGitFileBytes bounds one Git pointer or configuration file.
 	maxGitFileBytes = 1 << 20
+	// maxGitIndexBytes bounds the index read for its submodules.
+	maxGitIndexBytes = 256 << 20
 	// maxGitDirs bounds the Git directories and object stores of one checkout.
 	maxGitDirs = 4096
 )
 
 // LeadsGit reports whether Git, run in the checkout at dir, would open a
 // listed directory: through .git, a gitdir pointer, the common directory, a
-// path in its configuration, a submodule, another worktree of the repository
-// or borrowed objects. It enters none of them. A .git file that is no usable
-// pointer leads nowhere; Git cannot follow it either. A nested checkout
-// that is no submodule is not looked for: finding it takes a walk of the whole
-// checkout. docs/policy-reference.md names this limit.
+// link in its metadata, a path in its configuration, a submodule, another
+// worktree of the repository or borrowed objects. It enters none of them. A
+// .git file that is no usable pointer leads nowhere; Git cannot follow it
+// either. A nested checkout that is no submodule is not looked for: finding it
+// takes a walk of the whole checkout. docs/policy-reference.md names this
+// limit.
 func (g Guard) LeadsGit(dir string) bool {
 	if g.Empty() {
 		return false
 	}
+	w := gitWalk{guard: g, seen: map[string]bool{}, trees: map[string][]string{}, sha256: map[string]bool{}}
+	return w.checkout(dir)
+}
+
+// gitWalk follows every path of one repository's metadata. Its methods report
+// whether one leads into a listed directory; what cannot be read or exceeds a
+// bound may lead anywhere, so it counts.
+type gitWalk struct {
+	guard Guard
+	seen  map[string]bool
+	// trees and sha256 hold, by Git directory, each core.worktree and whether
+	// object names have 32 bytes.
+	trees  map[string][]string
+	sha256 map[string]bool
+}
+
+// first reports whether path was not visited yet; ok is false over the bound.
+func (w *gitWalk) first(path string) (first, ok bool) {
+	if w.seen[path] {
+		return false, true
+	}
+	w.seen[path] = true
+	return true, len(w.seen) <= maxGitDirs
+}
+
+// checkout checks the repository of the working tree at dir and, through its
+// index, every submodule Git would look into.
+func (w *gitWalk) checkout(dir string) bool {
 	marker := filepath.Join(dir, ".git")
 	if first, ok := w.first(marker + "/"); !first || !ok {
 		return !ok
@@ -40,7 +71,7 @@ func (g Guard) LeadsGit(dir string) bool {
 		return false
 	}
 	if info.Mode().IsRegular() {
-		lines, ok := gitLines(marker)
+		lines, ok := w.lines(marker)
 		if !ok || len(lines) == 0 {
 			return false
 		}
@@ -50,29 +81,25 @@ func (g Guard) LeadsGit(dir string) bool {
 		}
 		marker = under(dir, marker)
 	}
-	w := gitWalk{guard: g, checkout: dir, seen: map[string]bool{}}
-	return w.gitDir(marker)
-}
-
-// gitWalk follows every path of one repository's metadata. Its methods report
-// whether one leads into a listed directory; what cannot be read or exceeds a
-// bound may lead anywhere, so it counts.
-type gitWalk struct {
-	guard    Guard
-	checkout string
-	seen     map[string]bool
-}
-
-// first reports whether path was not visited yet; ok is false over the bound.
-func (w *gitWalk) first(path string) (first, ok bool) {
-	if w.seen[path] {
-		return false, true
+	if w.gitDir(marker, dir) {
+		return true
 	}
-	w.seen[path] = true
-	return true, len(w.seen) <= maxGitDirs
+	submodules, ok := w.gitlinks(filepath.Join(marker, "index"), w.sha256[marker])
+	if !ok {
+		return true
+	}
+	for _, tree := range append([]string{dir}, w.trees[marker]...) {
+		for _, submodule := range submodules {
+			if w.checkout(filepath.Join(tree, submodule)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-func (w *gitWalk) gitDir(dir string) bool {
+// gitDir checks one Git directory; checkout is its working tree when known.
+func (w *gitWalk) gitDir(dir, checkout string) bool {
 	if first, ok := w.first(dir); !first || !ok {
 		return !ok
 	}
@@ -80,84 +107,250 @@ func (w *gitWalk) gitDir(dir string) bool {
 		return true
 	}
 	common := dir
-	lines, ok := gitLines(filepath.Join(dir, "commondir"))
+	lines, ok := w.lines(filepath.Join(dir, "commondir"))
 	if !ok {
 		return true
 	}
 	if len(lines) != 0 {
 		common = under(dir, lines[0])
 	}
-	if w.guard.Overlaps(common) || w.guard.Leads(filepath.Join(common, "refs")) {
+	if w.guard.Overlaps(common) || w.links(dir) || w.links(common) {
 		return true
 	}
-	return w.config(filepath.Join(common, "config"), dir) || w.config(filepath.Join(dir, "config.worktree"), dir) ||
-		w.objects(filepath.Join(common, "objects")) || w.worktrees(filepath.Join(common, "worktrees")) ||
-		w.modules(filepath.Join(common, "modules"))
-}
-
-// config checks every path in a configuration file: core.worktree, includes,
-// exclude files and so on. Remote addresses are not opened by any command
-// that only reads the checkout.
-func (w *gitWalk) config(path, gitDir string) bool {
-	if w.guard.Leads(path) {
-		return true
-	}
-	lines, ok := gitLines(path)
-	if !ok {
-		return true
-	}
-	for _, line := range lines {
-		key, value, found := strings.Cut(line, "=")
-		if !found || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-			continue
-		}
-		// A key may follow its section header on the same line.
-		key = strings.ToLower(strings.TrimSpace(key[strings.LastIndex(key, "]")+1:]))
-		if key == "url" || key == "pushurl" || key == "fetch" || key == "push" {
-			continue
-		}
-		value = strings.TrimSpace(strings.ReplaceAll(value, `"`, ""))
-		if key != "worktree" && !strings.Contains(value, "/") {
-			continue
-		}
-		if strings.Contains(value, `\`) {
+	for _, name := range []string{"refs", "logs", "info"} {
+		if w.linksBelow(filepath.Join(dir, name)) || w.linksBelow(filepath.Join(common, name)) {
 			return true
 		}
-		// Janitor runs Git with the checkout as its home.
-		if rest, ok := strings.CutPrefix(value, "~/"); ok {
-			value = filepath.Join(w.checkout, rest)
-		}
-		if key == "path" { // [include] and [includeIf]
-			included := under(filepath.Dir(path), value)
-			if first, ok := w.first(included); !ok || first && w.config(included, gitDir) {
-				return true
-			}
-			continue
-		}
-		if w.guard.Overlaps(under(gitDir, value)) || w.guard.Overlaps(under(w.checkout, value)) {
+	}
+	config := gitConfig{gitDir: dir, checkout: checkout}
+	return w.config(filepath.Join(common, "config"), config) || w.config(filepath.Join(dir, "config.worktree"), config) ||
+		w.objects(filepath.Join(common, "objects")) || w.worktrees(filepath.Join(common, "worktrees")) ||
+		w.modules(filepath.Join(common, "modules")) || w.modules(filepath.Join(dir, "modules"))
+}
+
+// links reports whether a link directly in dir leads into a listed directory.
+func (w *gitWalk) links(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 && w.guard.Leads(filepath.Join(dir, entry.Name())) {
 			return true
 		}
 	}
 	return false
+}
+
+// linksBelow is links for dir and every directory in it.
+func (w *gitWalk) linksBelow(dir string) bool {
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.Type()&os.ModeSymlink != 0 && w.guard.Leads(path) {
+			return errors.New(Reason)
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	})
+	return err != nil
+}
+
+// gitConfig is what relative paths in a configuration file are read against.
+type gitConfig struct{ gitDir, checkout string }
+
+// config checks every value in a configuration file as a path: core.worktree,
+// includes, exclude files, local remotes and so on. A value that is no path
+// names nothing that exists.
+func (w *gitWalk) config(path string, in gitConfig) bool {
+	lines, ok := w.lines(path)
+	if !ok {
+		return true
+	}
+	for _, line := range lines {
+		key, value, ok := gitSetting(line)
+		switch {
+		case !ok:
+			return true
+		case value == "" || strings.HasPrefix(value, "~/"): // Janitor runs Git without a home
+			continue
+		case value[0] == '~' || strings.HasPrefix(value, "%("):
+			return true
+		}
+		value = strings.TrimPrefix(value, "file://")
+		switch key {
+		case "path": // [include] and [includeIf]
+			included := under(filepath.Dir(path), value)
+			if first, ok := w.first(included); !ok || first && w.config(included, in) {
+				return true
+			}
+			continue
+		case "objectformat":
+			w.sha256[in.gitDir] = strings.EqualFold(value, "sha256")
+		case "worktree":
+			w.trees[in.gitDir] = append(w.trees[in.gitDir], under(in.gitDir, value))
+		}
+		if w.guard.Overlaps(under(in.gitDir, value)) || in.checkout != "" && w.guard.Overlaps(under(in.checkout, value)) {
+			return true
+		}
+	}
+	return false
+}
+
+// gitSetting reads one configuration line. The key is in lower case, and
+// empty for a line that sets nothing. ok is false for a value with an escape
+// or a continued line, which is not interpreted.
+func gitSetting(line string) (key, value string, ok bool) {
+	if strings.HasPrefix(line, "[") { // a key may follow its section header
+		quoted, end := false, -1
+		for i := 1; i < len(line) && end < 0; i++ {
+			switch c := line[i]; {
+			case c == '\\' && quoted:
+				i++
+			case c == '"':
+				quoted = !quoted
+			case c == ']' && !quoted:
+				end = i
+			}
+		}
+		line = strings.TrimSpace(line[end+1:])
+		if end < 0 {
+			return "", "", false
+		}
+	}
+	key, raw, found := strings.Cut(line, "=")
+	if !found || strings.ContainsAny(key, "#;") {
+		return "", "", true
+	}
+	var plain strings.Builder
+	quoted := false
+scan:
+	for i := 0; i < len(raw); i++ {
+		switch c := raw[i]; {
+		case c == '\\':
+			return "", "", false
+		case c == '"':
+			quoted = !quoted
+		case (c == '#' || c == ';') && !quoted:
+			break scan
+		default:
+			plain.WriteByte(c)
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(key)), strings.TrimSpace(plain.String()), true
 }
 
 func (w *gitWalk) objects(store string) bool {
 	if first, ok := w.first(store); !first || !ok {
 		return !ok
 	}
-	if w.guard.Overlaps(store) {
+	if w.guard.Overlaps(store) || w.links(store) || w.links(filepath.Join(store, "info")) || w.links(filepath.Join(store, "pack")) {
 		return true
 	}
-	lines, ok := gitLines(filepath.Join(store, "info", "alternates"))
+	lines, ok := w.lines(filepath.Join(store, "info", "alternates"))
 	if !ok {
 		return true
 	}
 	for _, line := range lines {
-		if !strings.HasPrefix(line, "#") && w.objects(under(store, line)) {
+		// A quoted path may hold escapes; it is not interpreted.
+		if line[0] == '"' || line[0] != '#' && w.objects(under(store, line)) {
 			return true
 		}
 	}
 	return false
+}
+
+// gitlinks lists the submodules in an index, none when it does not exist. ok
+// is false for one that cannot be read whole, such as a split index.
+func (w *gitWalk) gitlinks(path string, sha256 bool) (names []string, ok bool) {
+	if w.guard.Leads(path) {
+		return nil, false
+	}
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, true
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxGitIndexBytes {
+		return nil, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	hash := 20
+	if sha256 {
+		hash = 32
+	}
+	return parseGitlinks(data, hash)
+}
+
+// parseGitlinks reads the index format of gitformat-index(5), versions 2 to 4.
+func parseGitlinks(data []byte, hash int) (names []string, ok bool) {
+	if len(data) < 12+hash || string(data[:4]) != "DIRC" {
+		return nil, false
+	}
+	version, count := binary.BigEndian.Uint32(data[4:]), binary.BigEndian.Uint32(data[8:])
+	if version < 2 || version > 4 {
+		return nil, false
+	}
+	data = data[12 : len(data)-hash]
+	var name []byte
+	for ; count > 0; count-- {
+		fixed := 40 + hash + 2
+		if len(data) < fixed {
+			return nil, false
+		}
+		mode := binary.BigEndian.Uint32(data[24:])
+		if data[fixed-2]&0x40 != 0 { // extended flags
+			fixed += 2
+		}
+		if len(data) < fixed {
+			return nil, false
+		}
+		rest, keep := data[fixed:], 0
+		if version == 4 { // the name replaces the end of the one before
+			strip, size := 0, 0
+			for more := true; more; size++ {
+				if size == len(rest) || size > 4 {
+					return nil, false
+				}
+				if size > 0 {
+					strip++
+				}
+				strip = strip<<7 | int(rest[size]&0x7f)
+				more = rest[size]&0x80 != 0
+			}
+			if rest = rest[size:]; strip > len(name) {
+				return nil, false
+			}
+			keep = len(name) - strip
+		}
+		end := bytes.IndexByte(rest, 0)
+		if end < 0 {
+			return nil, false
+		}
+		name = append(name[:keep], rest[:end]...)
+		if version == 4 {
+			data = rest[end+1:]
+		} else {
+			size := (fixed + end + 8) &^ 7
+			if size > len(data) {
+				return nil, false
+			}
+			data = data[size:]
+		}
+		if mode&0o170000 == 0o160000 {
+			names = append(names, string(name))
+		}
+	}
+	for len(data) >= 8 {
+		size := uint64(binary.BigEndian.Uint32(data[4:]))
+		if string(data[:4]) == "link" || size > uint64(len(data)-8) {
+			return nil, false
+		}
+		data = data[8+size:]
+	}
+	return names, true
 }
 
 // worktrees checks where the repository's linked worktrees lie: Git examines
@@ -168,8 +361,8 @@ func (w *gitWalk) worktrees(dir string) bool {
 		return true
 	}
 	for _, name := range names {
-		lines, ok := gitLines(filepath.Join(dir, name, "gitdir"))
-		if !ok || len(lines) != 0 && w.guard.Leads(under(filepath.Join(dir, name), lines[0])) {
+		lines, ok := w.lines(filepath.Join(dir, name, "gitdir"))
+		if !ok || w.links(filepath.Join(dir, name)) || len(lines) != 0 && w.guard.Leads(under(filepath.Join(dir, name), lines[0])) {
 			return true
 		}
 	}
@@ -191,7 +384,7 @@ func (w *gitWalk) modules(dir string) bool {
 			if w.modules(child) {
 				return true
 			}
-		case err != nil || w.gitDir(child):
+		case err != nil || w.gitDir(child, ""):
 			return true
 		}
 	}
@@ -232,9 +425,12 @@ func under(base, path string) string {
 	return base + "/" + path
 }
 
-// gitLines reads the non-empty lines of a small Git file; a file that does
-// not exist has none.
-func gitLines(path string) ([]string, bool) {
+// lines reads the non-empty lines of a small Git file; a file that does not
+// exist has none.
+func (w *gitWalk) lines(path string) ([]string, bool) {
+	if w.guard.Leads(path) {
+		return nil, false
+	}
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, true
