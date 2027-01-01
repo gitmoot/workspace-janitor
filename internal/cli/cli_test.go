@@ -37,7 +37,17 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	home := t.TempDir()
+	// Not t.TempDir, which adds the test's name: tests bind unix sockets below
+	// the home, and their paths must stay under 108 bytes.
+	home, err := os.MkdirTemp("", "cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(home); err != nil {
+			t.Error(err)
+		}
+	})
 	return &fixture{home: home, env: map[string]string{config.EnvHome: home}}
 }
 
