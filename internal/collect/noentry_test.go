@@ -345,10 +345,6 @@ func TestNeverEnterStopsReferenceResolution(t *testing.T) {
 			t.Errorf("spelled %t, resolved %t, want resolved %t", spelled, resolved, c.want)
 		}
 	}
-	mustWrite(t, filepath.Join(held, "a,"), "")
-	if _, err := composePaths(filepath.Join(held, "a")+",/b", noentry.New([]string{held})); err == nil || !strings.Contains(err.Error(), noentry.Reason) {
-		t.Errorf("compose paths = %v, want a refusal to look inside", err)
-	}
 }
 
 // Layouts of the third review: each control run proves Git reads it normally.

@@ -653,9 +653,9 @@ func TestDockerComposeCommaSplitsOnlyWhenCertain(t *testing.T) {
 		}
 	})
 	t.Run("in a directory closed to scans", func(t *testing.T) {
-		// Not looked up, even where the entry exists: the other reading
-		// stays inside the closed directory. A split outside it is still
-		// checked.
+		// Never looked up: "exists," is there, and seeing it would make the
+		// split uncertain. The other reading stays inside the closed
+		// directory. A split outside it is still checked.
 		closed := filepath.Join(base, "closed")
 		mkdirs(t, filepath.Join(closed, "exists,"))
 		symlink(t, closed, filepath.Join(base, "door"))
