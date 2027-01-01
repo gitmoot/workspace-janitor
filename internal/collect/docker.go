@@ -199,10 +199,15 @@ func composePaths(label string, noEntry noentry.Guard) ([]string, error) {
 // else (a directory that cannot be resolved, an entry that exists as
 // anything at all, any other error) is returned as the reason the split is
 // not certain.
+//
+// A directory closed to scans is not looked into. The other reading then
+// names an entry inside it, where nothing is moved or deleted, so the split
+// paths are all that needs a reference. As everywhere, a link inside a
+// closed directory is not seen.
 func commaSplitCertain(prev string, noEntry noentry.Guard) error {
 	entry := prev + ","
 	if noEntry.Leads(filepath.Dir(entry)) {
-		return fmt.Errorf("%q was not looked up: %s", entry, noentry.Reason)
+		return nil
 	}
 	parent, ok := config.ResolvePath(filepath.Dir(entry))
 	if !ok {
